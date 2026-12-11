@@ -1,0 +1,53 @@
+questions:
+  - text: 各教育程度客户的人均消费对比
+    spec:
+      intent: breakdown
+      source: customers
+      metrics: [avg_spend]
+      dimensions: [education_level]
+      sort: metric_desc
+      limit: 10
+      chart: bar
+
+  - text: 高收入客户对最近一轮营销活动的响应率
+    spec:
+      intent: kpi
+      source: customers
+      metrics: [response_rate]
+      filters:
+        - {field: income, op: gte, value: 80000}
+      chart: kpi
+
+  - text: 网站访问到下单的转化率是多少
+    spec:
+      intent: kpi
+      source: customers
+      metrics: [web_conversion]
+      chart: kpi
+
+  - text: 六个品类的消费金额构成
+    spec:
+      intent: breakdown
+      source: category_spend
+      metrics: [category_amount]
+      dimensions: [category]
+      sort: metric_desc
+      limit: 10
+      chart: pie
+
+  - text: 五轮营销活动的响应率对比
+    spec:
+      intent: breakdown
+      source: campaign_responses
+      metrics: [campaign_response_rate]
+      dimensions: [campaign_no]
+      sort: dim
+      limit: 10
+      chart: bar
+
+  - text: 复购客户占比与高流失风险客户占比
+    spec:
+      intent: kpi
+      source: customers
+      metrics: [repurchase_rate, churn_risk_rate]
+      chart: kpi

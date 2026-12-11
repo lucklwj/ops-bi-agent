@@ -1,0 +1,48 @@
+id: online_retail_ii
+name: 电商交易流水
+subtitle: Online Retail II（UCI #502）· 一行一条订单明细
+table: order_items
+grain: 一行一条订单明细（含取消与退货行）
+source: UCI Machine Learning Repository #502（Online Retail II）
+license: CC BY 4.0 · Daqing Chen, 2012
+unit: 英镑
+time:
+  field: invoice_ts
+  label: 下单时间
+  note: 数据止于 2011-12-09，相对时间以该日为锚点
+capabilities:
+  time_series: transaction
+  transaction_grain: true
+  customer_level: true
+  returns: true
+  category: false
+  rfm: true
+views:
+  customer_rfm:
+    row_grain: 一行一个客户（RFM 五等分）
+    columns: [customer_id, r_days, f_orders, m_spend, r_score, f_score, m_score]
+  customer_segments:
+    row_grain: 一行一个客户（含分层标签）
+    columns: [customer_id, r_days, f_orders, m_spend, r_score, f_score, m_score, segment]
+columns:
+  - {name: invoice_no, label: 订单号, type: varchar, synonyms: [订单号, 发票号, 单号]}
+  - {name: stock_code, label: 商品编码, type: varchar, synonyms: [商品编码, SKU]}
+  - {name: description, label: 商品名称, type: varchar, synonyms: [商品, 商品名称, 品名]}
+  - {name: quantity, label: 数量, type: integer, synonyms: [件数, 购买数量]}
+  - {name: invoice_ts, label: 下单时间, type: timestamp, synonyms: [下单时间, 交易时间, 日期]}
+  - {name: unit_price, label: 单价, type: double, synonyms: [单价, 价格]}
+  - {name: customer_id, label: 客户ID, type: varchar, synonyms: [客户, 用户]}
+  - {name: country, label: 国家, type: varchar, synonyms: [国家, 地区, 各国, 分国家]}
+  - {name: line_revenue, label: 明细金额, type: double, synonyms: [金额, 销售额]}
+  - {name: is_cancelled, label: 是否取消单, type: boolean, synonyms: [取消单, 取消]}
+  - {name: is_product, label: 是否商品行, type: boolean, synonyms: [商品行]}
+  - {name: order_date, label: 下单日期, type: date, synonyms: [日期]}
+  - {name: order_month, label: 下单月份, type: date, synonyms: [月份, 月度]}
+traps:
+  - invoice_no 以 C 开头是取消单，quantity < 0 是退货行；金额类指标必须排除（指标定义已内置）。
+  - customer_id 约 23% 为空（游客订单）：客群类指标必须排除空客户，GMV 可保留。
+  - stock_code 含 POST/D/M/BANK CHARGES/gift_* 等非商品码：商品类指标必须只算 is_product。
+  - 数据止于 2011-12-09：相对时间一律以该日为锚点，禁止使用当前日期。
+  - 没有品类字段：不要臆造"品类"，商品维度只能用 description 或 stock_code。
+  - 存在 0 或负单价调整行，价格类分析需注意。
+  - 英国占绝对多数，按国家分组时注意长尾国家样本量很小。

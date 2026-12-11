@@ -1,0 +1,204 @@
+"""Result-quality checks and insight number grounding.
+
+Two different questions:
+* is the result *plausible* (empty, negative revenue, ratio out of range, too many
+  categories)?  -> caveats the user sees
+* is every number in the written insight *traceable* to the result? -> otherwise
+  the sentence is dropped before it reaches the user
+"""
+
+from __future__ import annotations
+
+import calendar
+import logging
+import re
+from dataclasses import dataclass
+from statistics import mean
+
+from .models import DatasetMeta, MetricRef, QuerySpec, ResultSet
+
+LOGGER = logging.getLogger("bi.grounding")
+
+NUMBER_RE = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
+DATE_LIKE_RE = re.compile(r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?")
+# "前 20 国家", "第 3 名", "Top 10" are ordinals, not measured values.
+STRUCTURAL_RE = re.compile(r"(?:前|第|Top|TOP|top)\s*\d+")
+
+
+def _numbers_in(text: str) -> list[str]:
+    """Numeric tokens, ignoring date labels and ordinal markers such as 前 20."""
+    cleaned = STRUCTURAL_RE.sub(" ", DATE_LIKE_RE.sub(" ", text or ""))
+    return NUMBER_RE.findall(cleaned)
+
+
+@dataclass
+class Issue:
+    level: str  # warning | error
+    code: str
+    message: str
+
+
+def validate_result(
+    spec: QuerySpec,
+    metrics: list[MetricRef],
+    result: ResultSet,
+    meta: DatasetMeta | None = None,
+) -> list[Issue]:
+    issues: list[Issue] = []
+    if result.row_count == 0:
+        issues.append(
+            Issue(
+                "error",
+                "EMPTY_RESULT",
+                "当前条件下没有数据；可以放宽时间范围、去掉过滤条件或换个维度再看",
+            )
+        )
+        return issues
+
+    by_name = {metric.id: metric for metric in metrics}
+    for column_index, column in enumerate(result.columns):
+        metric = by_name.get(column)
+        if metric is None:
+            continue
+        values = [row[column_index] for row in result.rows if row[column_index] is not None]
+        if not values:
+            issues.append(Issue("warning", "ALL_NULL", f"{metric.name} 在所有分组上都为空"))
+            continue
+        numeric = [float(value) for value in values if isinstance(value, (int, float))]
+        if not numeric:
+            continue
+        if metric.format == "percent":
+            out_of_range = [value for value in numeric if value < -0.001 or value > 1.001]
+            if out_of_range:
+                issues.append(
+                    Issue("warning", "RATIO_OUT_OF_RANGE", f"{metric.name} 出现超出 0–100% 的取值，请核对口径")
+                )
+        if metric.id in {"gmv", "total_spend", "category_amount"} and min(numeric) < 0:
+            issues.append(Issue("warning", "NEGATIVE_AMOUNT", f"{metric.name} 出现负值，可能混入了退货或调整行"))
+
+    for dimension in spec.dimensions:
+        if dimension in result.columns:
+            if result.row_count > 60:
+                issues.append(
+                    Issue("warning", "HIGH_CARDINALITY", f"按 {dimension} 拆出了 {result.row_count} 个分组，建议看 Top N")
+                )
+            break
+
+    # A month-anchored trend whose anchor sits mid-month has an incomplete final period.
+    if meta is not None and meta.anchor is not None and spec.intent == "trend":
+        grain = (spec.time.grain if spec.time else None) or "month"
+        anchor = meta.anchor
+        if grain == "month":
+            last_day = calendar.monthrange(anchor.year, anchor.month)[1]
+            if anchor.day < last_day:
+                issues.append(
+                    Issue(
+                        "warning",
+                        "PERIOD_INCOMPLETE",
+                        f"最后一个月份只统计到 {anchor.isoformat()}，末月不完整，趋势末段与环比请谨慎解读",
+                    )
+                )
+
+    # Filtering on a field the metric already conditions on makes the metric degenerate.
+    for flt in spec.filters:
+        for metric in metrics:
+            try:
+                expression = metric.expression()
+            except Exception:  # noqa: BLE001
+                continue
+            if flt.field in expression:
+                issues.append(
+                    Issue(
+                        "warning",
+                        "FILTER_OVERLAPS_METRIC",
+                        f"过滤条件 {flt.field} 已包含在指标「{metric.name}」的口径里，结果可能退化为 0% 或 100%",
+                    )
+                )
+                break
+    return issues
+
+
+def _candidates(result: ResultSet) -> set[float]:
+    values: set[float] = {float(result.row_count)}
+    numeric_columns: dict[int, list[float]] = {}
+    for row in result.rows:
+        for index, cell in enumerate(row):
+            if isinstance(cell, bool) or cell is None:
+                continue
+            if isinstance(cell, (int, float)):
+                number = float(cell)
+                numeric_columns.setdefault(index, []).append(number)
+                values.update({abs(number), abs(number) * 100})
+    for numbers in numeric_columns.values():
+        if len(numbers) > 1:
+            values.update({abs(sum(numbers)), abs(mean(numbers)), abs(max(numbers)), abs(min(numbers))})
+            values.add(abs(max(numbers) - min(numbers)))
+            first, last = numbers[0], numbers[-1]
+            values.add(abs(last - first))
+            if first:
+                values.add(abs((last - first) / first * 100))
+            for previous, current in zip(numbers, numbers[1:]):
+                values.add(abs(current - previous))
+                if previous:
+                    values.add(abs((current - previous) / previous * 100))
+            # "约 2 倍""占总量 40%" are derived but still traceable to the result.
+            sample = numbers if len(numbers) <= 40 else [first, last, max(numbers), min(numbers)]
+            total = sum(numbers)
+            for value in sample:
+                if total:
+                    values.add(abs(value / total * 100))
+                for other in sample:
+                    if other and other != value:
+                        values.add(abs(value / other))
+    return values
+
+
+def _matches(token: float, raw: str, candidates: set[float]) -> bool:
+    """Match with the precision actually printed (8.3 accepts 8.334)."""
+    decimals = len(raw.split(".")[1]) if "." in raw else 0
+    tolerance = 0.5 * (10 ** -decimals) + 1e-9
+    for candidate in candidates:
+        if abs(token - candidate) <= tolerance:
+            return True
+        if candidate and abs(token - candidate) / abs(candidate) <= 1e-3:
+            return True
+    return False
+
+
+def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
+    """Numbers in ``text`` that cannot be traced to the result set."""
+    candidates = _candidates(result)
+    missing: list[str] = []
+    for raw in _numbers_in(text):
+        token = raw.replace(",", "")
+        try:
+            value = float(token)
+        except ValueError:
+            continue
+        if abs(value) <= 12 and value == int(value):
+            # structural numbers: Top 10, campaign 5, 3 个渠道
+            continue
+        if _matches(abs(value), raw, candidates):
+            continue
+        missing.append(raw)
+    return missing
+
+
+def strip_ungrounded(insight, result: ResultSet):
+    """Drop headline/bullets whose numbers cannot be traced to the result."""
+    kept_bullets = []
+    dropped: list[str] = []
+    for bullet in insight.bullets:
+        if ungrounded_numbers(bullet.text, result):
+            dropped.append(bullet.text)
+        else:
+            kept_bullets.append(bullet)
+    headline = insight.headline
+    if ungrounded_numbers(headline, result):
+        headline = "按当前查询结果生成了图表，详见下方数据"
+    insight.bullets = kept_bullets
+    insight.headline = headline
+    if dropped:
+        LOGGER.info("dropped ungrounded claims: %s", [item[:80] for item in dropped[:3]])
+        insight.caveats.append("部分自动生成的结论因数字无法回溯到结果集，已被移除")
+    return insight

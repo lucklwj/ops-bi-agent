@@ -1,0 +1,105 @@
+metrics:
+  - id: gmv
+    name: GMV（销售额）
+    synonyms: [GMV, 销售额, 营收, 流水, 销售金额, 成交额, 销售]
+    source: order_items
+    kind: simple
+    expr: SUM(line_revenue)
+    required_where: ['quantity > 0', 'NOT is_cancelled', 'is_product']
+    format: currency
+    default_chart: line
+    caveats: [已排除取消单、退货行与非商品行]
+
+  - id: orders
+    name: 订单数
+    synonyms: [订单数, 单量, 订单量, 客单数]
+    source: order_items
+    kind: simple
+    expr: COUNT(DISTINCT invoice_no)
+    required_where: ['quantity > 0', 'NOT is_cancelled', 'is_product']
+    format: integer
+    default_chart: line
+    caveats: [已排除取消单与非商品行]
+
+  - id: aov
+    name: 客单价
+    synonyms: [客单价, 平均订单金额, 单均金额]
+    source: order_items
+    kind: ratio
+    numerator: SUM(line_revenue)
+    denominator: NULLIF(COUNT(DISTINCT invoice_no), 0)
+    required_where: ['quantity > 0', 'NOT is_cancelled', 'is_product']
+    format: currency
+    default_chart: line
+
+  - id: active_customers
+    name: 活跃客户数
+    synonyms: [活跃客户, 客户数, 买家数, 下单客户数]
+    source: order_items
+    kind: simple
+    expr: COUNT(DISTINCT customer_id)
+    required_where: ['customer_id IS NOT NULL', 'quantity > 0', 'NOT is_cancelled']
+    format: integer
+    default_chart: line
+    caveats: [已排除游客订单（无客户ID）]
+
+  - id: items_per_order
+    name: 单均件数
+    synonyms: [单均件数, 平均件数, 客单件数]
+    source: order_items
+    kind: ratio
+    numerator: SUM(quantity)
+    denominator: NULLIF(COUNT(DISTINCT invoice_no), 0)
+    required_where: ['quantity > 0', 'NOT is_cancelled']
+    format: number
+    default_chart: line
+
+  - id: return_rate
+    name: 退货率（金额）
+    synonyms: [退货率, 退款率, 取消率]
+    source: order_items
+    kind: ratio
+    numerator: 'SUM(CASE WHEN quantity < 0 THEN -line_revenue ELSE 0 END)'
+    denominator: 'NULLIF(SUM(CASE WHEN quantity > 0 THEN line_revenue ELSE 0 END), 0)'
+    format: percent
+    default_chart: kpi
+    caveats: [含取消单与负数量退货行，按金额口径计算]
+
+  - id: repurchase_rate
+    name: 复购客户占比
+    synonyms: [复购率, 复购客户占比, 重复购买率]
+    source: customer_rfm
+    kind: simple
+    expr: 'AVG(CASE WHEN f_orders >= 2 THEN 1.0 ELSE 0.0 END)'
+    format: percent
+    default_chart: kpi
+    caveats: [统计期内订单数 ≥ 2 的客户占比]
+
+  - id: repeat_revenue_share
+    name: 复购客户销售贡献占比
+    synonyms: [复购贡献, 复购客户贡献, 复购销售占比, 销售贡献]
+    source: customer_rfm
+    kind: ratio
+    numerator: 'SUM(CASE WHEN f_orders >= 2 THEN m_spend ELSE 0 END)'
+    denominator: 'NULLIF(SUM(m_spend), 0)'
+    format: percent
+    default_chart: kpi
+
+  - id: rfm_customers
+    name: 分层客户数
+    synonyms: [分层客户数, 客群规模, 各层人数]
+    source: customer_segments
+    kind: simple
+    expr: COUNT(*)
+    format: integer
+    default_chart: bar
+
+  - id: avg_customer_spend
+    name: 客户人均消费
+    synonyms: [客户人均消费, 人均贡献, ARPU]
+    source: customer_rfm
+    kind: simple
+    expr: AVG(m_spend)
+    format: currency
+    default_chart: bar
+    caveats: [仅统计有客户ID且正向成交的客户]

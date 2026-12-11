@@ -1,0 +1,544 @@
+"""Model client: DeepSeek (OpenAI-compatible) with a deterministic offline fallback.
+
+Two calls per turn:
+1. ``plan_spec``   -- natural language -> QuerySpec (structured, JSON mode)
+2. ``write_insight`` -- spec + result -> headline / bullets / caveats
+
+When no API key is configured the app falls back to ``MockLLM``, a rule engine
+that maps the demo questions to specs. It is deterministic, so the product stays
+demoable (and testable) offline; the UI labels the mode explicitly.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from .config import SETTINGS, Settings
+from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet
+from .prompt_loader import load_prompt
+from .timeanchor import detect_relative
+
+
+class ModelError(RuntimeError):
+    def __init__(self, message: str, code: str = "MODEL_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class LLMResult:
+    data: dict[str, Any]
+    tokens_in: int = 0
+    tokens_out: int = 0
+    model: str = "mock"
+    latency_ms: int = 0
+    notes: list[str] = field(default_factory=list)
+
+
+PLANNER_SYSTEM = load_prompt("planner")
+
+INSIGHT_SYSTEM = load_prompt("insight")
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers (shared by the mock and by prompts)
+# ---------------------------------------------------------------------------
+
+
+def format_value(value: Any, kind: str) -> str:
+    if value is None:
+        return "—"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if kind == "percent":
+        return f"{number * 100:.1f}%"
+    if kind == "currency":
+        return f"{number:,.0f}" if abs(number) >= 100 else f"{number:,.2f}"
+    if kind == "integer":
+        return f"{number:,.0f}"
+    return f"{number:,.2f}"
+
+
+def format_period(value: Any) -> str:
+    text = str(value or "")
+    if len(text) >= 7 and text[4] in {"-", "/"}:
+        return text[:7]
+    return text
+
+
+def _clean_json(text: str) -> dict[str, Any]:
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.S)
+        if not match:
+            raise ModelError("模型返回的不是 JSON", "MODEL_BAD_JSON") from None
+        return json.loads(match.group(0))
+
+
+# ---------------------------------------------------------------------------
+# Offline rule engine
+# ---------------------------------------------------------------------------
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
+def _dimension_candidates(meta: DatasetMeta) -> list[tuple[str, list[str]]]:
+    candidates: list[tuple[str, list[str]]] = []
+    skip = {"customer_id", "invoice_no", "stock_code", "z_cost_contact", "z_revenue"}
+    for column in meta.columns:
+        name = column["name"]
+        if name in skip or column.get("is_constant"):
+            continue
+        distinct = column.get("distinct") or 0
+        if distinct > 5000:
+            continue
+        labels = [column.get("label", ""), *column.get("synonyms", [])]
+        candidates.append((name, [label for label in labels if label]))
+    extra_labels = {
+        "segment": ["客户分层", "分层", "RFM分层", "客群"],
+        "campaign_no": ["活动轮次", "第几轮", "轮次"],
+        "category": ["品类", "品类构成"],
+    }
+    for view in meta.views.values():
+        for column in view.get("columns", []):
+            if column in skip:
+                continue
+            labels = [column, *extra_labels.get(column, [])]
+            candidates.append((column, labels))
+    seen: set[str] = set()
+    unique = []
+    for name, labels in candidates:
+        if name in seen:
+            continue
+        seen.add(name)
+        unique.append((name, labels))
+    return unique
+
+
+class MockLLM:
+    """Deterministic question -> spec mapper. Not a language model; a fixture-grade engine."""
+
+    name = "mock"
+
+    def _match_metrics(self, text: str, metrics: dict[str, MetricRef]) -> list[str]:
+        scored: list[tuple[int, str]] = []
+        for metric in metrics.values():
+            hits = [synonym for synonym in [metric.name, *metric.synonyms] if synonym and synonym in text]
+            if hits:
+                scored.append((max(len(hit) for hit in hits), metric.id))
+        scored.sort(reverse=True)
+        return [metric_id for _, metric_id in scored[:2]]
+
+    def _match_dimensions(self, text: str, meta: DatasetMeta) -> list[str]:
+        matched: list[tuple[int, str]] = []
+        for name, labels in _dimension_candidates(meta):
+            hits = [label for label in labels if label and label in text]
+            if hits:
+                matched.append((max(len(hit) for hit in hits), name))
+        matched.sort(reverse=True)
+        # a dimension explicitly introduced by 各/按/分 wins over incidental mentions
+        structured = [
+            name for _, name in matched if re.search(rf"(各|按|分|每)(的)?{name}", text) or f"按{name}" in text
+        ]
+        ordered = structured + [name for _, name in matched if name not in structured]
+        return ordered[:2]
+
+    def _filters_from_text(self, text: str, meta: DatasetMeta, source: str) -> list[dict[str, Any]]:
+        filters: list[dict[str, Any]] = []
+        fields = meta.view_columns(source) if source in meta.views else meta.column_names()
+        if re.search(r"高收入|收入(大于|超过|高于|>)\s*(\d+)", text):
+            if "income" in fields:
+                amount = 80000
+                match = re.search(r"(\d+(?:\.\d+)?)\s*万", text)
+                if match:
+                    amount = int(float(match.group(1)) * 10000)
+                elif match := re.search(r"(\d{4,})", text):
+                    amount = int(match.group(1))
+                filters.append({"field": "income", "op": "gte", "value": amount})
+        if "英国" in text and "country" in fields:
+            filters.append({"field": "country", "op": "eq", "value": "United Kingdom"})
+        if re.search(r"有复购|复购用户|复购客户", text):
+            if "f_orders" in fields:
+                filters.append({"field": "f_orders", "op": "gte", "value": 2})
+            elif "total_purchases" in fields:
+                filters.append({"field": "total_purchases", "op": "gte", "value": 2})
+        return filters
+
+    def _chart_from_text(self, text: str) -> str | None:
+        if "饼图" in text or "占比" in text or "构成" in text:
+            return "pie"
+        if "折线" in text or "趋势" in text or "走势" in text:
+            return "line"
+        if "柱状" in text or "条形" in text:
+            return "bar"
+        if "指标卡" in text:
+            return "kpi"
+        return None
+
+    def plan_spec(
+        self,
+        meta: DatasetMeta,
+        metrics: dict[str, MetricRef],
+        question: str,
+        previous: QuerySpec | None = None,
+    ) -> LLMResult:
+        text = _norm(question)
+        if previous is not None and re.search(r"只看|只要|再看|其中|另外|改成|换成|去掉|取消|近\d|最近", text):
+            spec = previous.model_copy(deep=True)
+            self._patch(spec, text, meta, metrics)
+            return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：在上一轮查询上做增量修改"])
+
+        metric_ids = self._match_metrics(text, metrics)
+        if not metric_ids:
+            raise ModelError(self._unsupported_message(meta, text), "UNSUPPORTED_QUESTION")
+
+        source = metrics[metric_ids[0]].source
+        dims = self._match_dimensions(text, meta)
+        dims = [dimension for dimension in dims if dimension in _allowed(meta, source)]
+
+        relative = detect_relative(question)
+        wants_trend = bool(re.search(r"趋势|走势|月度|每月|按天|按周|变化", text))
+        intent = "kpi"
+        if relative and wants_trend:
+            intent = "trend"
+        elif dims and re.search(r"对比|比较|排名|最高|最低|构成|分布|分层|各|按|分", text):
+            intent = "breakdown"
+        elif dims:
+            intent = "breakdown"
+
+        chart = self._chart_from_text(text)
+        if chart is None:
+            chart = "line" if intent == "trend" else ("kpi" if intent == "kpi" else None)
+
+        limit = 20
+        if match := re.search(r"top\s*(\d+)|前(\d+)", text):
+            limit = int(match.group(1) or match.group(2))
+        if chart == "pie":
+            limit = max(limit, 8)
+
+        spec = QuerySpec(
+            dataset_id=meta.id,
+            source=source,
+            intent=intent,
+            metrics=metric_ids,
+            dimensions=dims if intent in {"breakdown", "compare", "segment"} else [],
+            filters=[_filter_model(item) for item in self._filters_from_text(text, meta, source)],
+            time={"relative": relative, "grain": "month"} if relative else None,
+            limit=min(max(limit, 5), 50),
+            chart=chart,
+            title=question.strip()[:40],
+        )
+        return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：按关键词映射指标与维度"])
+
+    def _patch(self, spec: QuerySpec, text: str, meta: DatasetMeta, metrics: dict[str, MetricRef]) -> None:
+        from .models import TimeSpec
+
+        relative = detect_relative(text)
+        if relative:
+            spec.time = TimeSpec(relative=relative, grain="month")
+        new_metrics = self._match_metrics(text, metrics)
+        if new_metrics and set(new_metrics) != set(spec.metrics):
+            source = metrics[new_metrics[0]].source
+            if source == spec.source:
+                spec.metrics = new_metrics
+        allowed = _allowed(meta, spec.source)
+        for flt in self._filters_from_text(text, meta, spec.source):
+            if flt["field"] in allowed and all(existing.field != flt["field"] for existing in spec.filters):
+                spec.filters.append(_filter_model(flt))
+        if "去掉" in text or "取消" in text:
+            for flt in list(spec.filters):
+                if flt.field in text or (flt.field == "income" and "收入" in text):
+                    spec.filters.remove(flt)
+        chart = self._chart_from_text(text)
+        if chart:
+            spec.chart = chart
+
+    def _unsupported_message(self, meta: DatasetMeta, text: str) -> str:
+        if meta.id == "online_retail_ii":
+            return (
+                "这个问题需要的字段（例如渠道、转化率、品类）不在该交易数据集里。"
+                "可以试：近 12 个月 GMV 趋势 / 销售额 Top 10 商品 / 各国销售占比 / 复购客户占比 / RFM 分层。"
+            )
+        return (
+            "这个问题需要的字段不在客户画像数据集里。"
+            "可以试：各教育程度的人均消费 / 高收入客户的响应率 / 网站访问转化率 / 品类消费构成 / 复购客户占比。"
+        )
+
+    def write_insight(
+        self,
+        meta: DatasetMeta,
+        spec: QuerySpec,
+        metrics: list[MetricRef],
+        result: ResultSet,
+        issues: list[Any],
+    ) -> LLMResult:
+        columns = result.columns
+        metric_ids = [metric.id for metric in metrics if metric.id in columns]
+        dims = [column for column in columns if column not in metric_ids and column != "period"]
+        labels = {column["name"]: column.get("label", column["name"]) for column in meta.columns}
+        bullets: list[dict[str, str]] = []
+        headline = ""
+
+        def cell(row: list[Any], name: str) -> Any:
+            return row[columns.index(name)]
+
+        if spec.intent == "trend" or "period" in columns:
+            metric = metrics[0]
+            index = columns.index(metric.id) if metric.id in columns else None
+            if index is not None and len(result.rows) >= 2:
+                first, last = result.rows[0], result.rows[-1]
+                first_value, last_value = first[index], last[index]
+                change = (
+                    f"，较期初 {(last_value - first_value) / abs(first_value) * 100:.1f}%"
+                    if first_value not in (None, 0)
+                    else ""
+                )
+                headline = (
+                    f"{metric.name}从 {format_period(first[columns.index('period')])} 的 "
+                    f"{format_value(first_value, metric.format)} 变为 "
+                    f"{format_period(last[columns.index('period')])} 的 {format_value(last_value, metric.format)}{change}"
+                )
+                bullets.append(
+                    {"text": f"期初 {format_value(first_value, metric.format)}，期末 {format_value(last_value, metric.format)}"}
+                )
+                peak = max(
+                    result.rows,
+                    key=lambda row: row[index] if isinstance(row[index], (int, float)) else float("-inf"),
+                )
+                bullets.append(
+                    {
+                        "text": f"峰值出现在 {format_period(peak[columns.index('period')])}，为 {format_value(peak[index], metric.format)}",
+                    }
+                )
+            else:
+                headline = f"已按时间汇总 {metric.name}，见下图"
+        elif spec.intent == "kpi" or not dims:
+            parts = []
+            for metric in metrics:
+                if metric.id not in columns:
+                    continue
+                value = result.rows[0][columns.index(metric.id)]
+                parts.append(f"{metric.name} {format_value(value, metric.format)}")
+            headline = "本次结果：" + "；".join(parts) if parts else "本次结果为空"
+            for metric in metrics:
+                if metric.id in columns:
+                    bullets.append(
+                        {
+                            "text": f"{metric.name}为 {format_value(result.rows[0][columns.index(metric.id)], metric.format)}，"
+                            f"口径：{metric.expression()}"
+                        }
+                    )
+        elif dims:
+            metric = metrics[0]
+            metric_index = columns.index(metric.id) if metric.id in columns else None
+            dim_index = columns.index(dims[0])
+            if metric_index is not None and result.rows:
+                ordered = [row for row in result.rows if isinstance(row[metric_index], (int, float))]
+                if ordered:
+                    best = max(ordered, key=lambda row: row[metric_index])
+                    worst = min(ordered, key=lambda row: row[metric_index])
+                    dim_label = labels.get(dims[0], spec.dimensions[0] if spec.dimensions else dims[0])
+                    headline = (
+                        f"{dim_label}「{best[dim_index]}」的{metric.name}最高，"
+                        f"为 {format_value(best[metric_index], metric.format)}；"
+                        f"最低是「{worst[dim_index]}」的 {format_value(worst[metric_index], metric.format)}"
+                    )
+                    bullets.append(
+                        {
+                            "text": f"最高：{best[dim_index]}（{format_value(best[metric_index], metric.format)}）；"
+                            f"最低：{worst[dim_index]}（{format_value(worst[metric_index], metric.format)}）"
+                        }
+                    )
+                    if len(ordered) > 2:
+                        gap = best[metric_index] - worst[metric_index]
+                        bullets.append(
+                            {
+                                "text": f"最高与最低相差 {format_value(gap, metric.format)}，共 {len(ordered)} 个分组",
+                            }
+                        )
+        else:
+            headline = f"已返回 {result.row_count} 行结果"
+
+        caveats = [caveat for metric in metrics for caveat in metric.caveats]
+        for issue in issues:
+            if getattr(issue, "level", "") == "warning":
+                caveats.append(getattr(issue, "message", ""))
+        if spec.time and spec.time.range:
+            caveats.append(f"时间口径：{spec.time.range.start} 至 {spec.time.range.end}（以数据锚点 {meta.anchor} 解析）")
+
+        payload = {
+            "headline": headline or "已生成图表，详见下方数据",
+            "bullets": bullets[:3],
+            "caveats": caveats[:4],
+            "next_suggestions": self._next_suggestions(meta, spec),
+        }
+        return LLMResult(payload, model="mock", notes=["离线规则模式：洞察由结果集直接生成"])
+
+    def _next_suggestions(self, meta: DatasetMeta, spec: QuerySpec) -> list[str]:
+        current = (spec.title or "").strip()
+        items = [
+            item.get("text", "")
+            for item in meta.questions
+            if item.get("text") and (not current or (current[:10] not in item["text"] and item["text"][:10] not in current))
+        ]
+        if spec.dimensions:
+            items.append(f"按 {spec.dimensions[0]} 看趋势")
+        return [item for item in items if item][:2]
+
+
+def _allowed(meta: DatasetMeta, source: str) -> set[str]:
+    if source == meta.table:
+        return meta.column_names()
+    return meta.view_columns(source)
+
+
+def _filter_model(raw: dict[str, Any]):
+    from .models import FilterSpec
+
+    return FilterSpec(**raw)
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek client
+# ---------------------------------------------------------------------------
+
+
+class DeepSeekLLM:
+    name = "deepseek"
+
+    def __init__(self, settings: Settings = SETTINGS) -> None:
+        from openai import OpenAI
+
+        self.settings = settings
+        self.client = OpenAI(
+            api_key=settings.llm_api_key,
+            base_url=settings.llm_base_url,
+            timeout=settings.llm_timeout,
+            max_retries=1,
+        )
+
+    def _chat(self, system: str, user: str, *, json_mode: bool = True) -> LLMResult:
+        started = time.time()
+        kwargs: dict[str, Any] = {
+            "model": self.settings.llm_model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": self.settings.llm_temperature,
+            "max_tokens": self.settings.llm_max_tokens,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        if self.settings.llm_thinking_disabled:
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+        except Exception as first_error:  # noqa: BLE001
+            # A non-DeepSeek OpenAI-compatible endpoint may reject extra_body.
+            kwargs.pop("extra_body", None)
+            try:
+                response = self.client.chat.completions.create(**kwargs)
+            except Exception:  # noqa: BLE001
+                raise ModelError(f"模型调用失败：{first_error}", "MODEL_CALL_FAILED") from first_error
+        content = response.choices[0].message.content or ""
+        usage = getattr(response, "usage", None)
+        return LLMResult(
+            data=_clean_json(content),
+            tokens_in=getattr(usage, "prompt_tokens", 0) or 0,
+            tokens_out=getattr(usage, "completion_tokens", 0) or 0,
+            model=self.settings.llm_model,
+            latency_ms=int((time.time() - started) * 1000),
+        )
+
+    def plan_spec(
+        self,
+        meta: DatasetMeta,
+        metrics: dict[str, MetricRef],
+        question: str,
+        previous: QuerySpec | None = None,
+    ) -> LLMResult:
+        from .metadata import DatasetRegistry
+
+        schema = DatasetRegistry().describe_for_prompt(meta.id)
+        history = ""
+        if previous is not None:
+            history = (
+                "\n上一轮查询计划（若本轮是追问，请在此基础上只改用户明确提到的部分）：\n"
+                + json.dumps(previous.model_dump(mode="json"), ensure_ascii=False)
+            )
+        user = (
+            f"{schema}\n\n数据锚点：{meta.anchor}\n\n用户问题：{question}{history}\n\n"
+            "请输出 JSON：{\"spec\": {...}, \"assumptions\": [...]}"
+        )
+        return self._chat(PLANNER_SYSTEM, user)
+
+    def write_insight(
+        self,
+        meta: DatasetMeta,
+        spec: QuerySpec,
+        metrics: list[MetricRef],
+        result: ResultSet,
+        issues: list[Any],
+    ) -> LLMResult:
+        payload = {
+            "dataset": meta.name,
+            "data_anchor": str(meta.anchor),
+            "spec": spec.model_dump(mode="json"),
+            "metrics": [
+                {
+                    "id": metric.id,
+                    "name": metric.name,
+                    "expression": metric.expression(),
+                    "format": metric.format,
+                    "caveats": metric.caveats,
+                    "required_filters": metric.required_where,
+                }
+                for metric in metrics
+            ],
+            "columns": result.columns,
+            "rows": result.rows[:60],
+            "row_count": result.row_count,
+            "quality_issues": [getattr(issue, "message", str(issue)) for issue in issues],
+        }
+        return self._chat(
+            INSIGHT_SYSTEM,
+            json.dumps(payload, ensure_ascii=False, default=str),
+        )
+
+
+def build_llm(settings: Settings = SETTINGS):
+    if settings.resolved_provider == "mock":
+        return MockLLM()
+    return DeepSeekLLM(settings)
+
+
+def llm_mode_banner(settings: Settings = SETTINGS, fallback_reason: str | None = None) -> dict[str, Any]:
+    mode = settings.resolved_provider
+    message = (
+        "已连接 DeepSeek，可用自然语言提问"
+        if mode == "deepseek"
+        else "未配置 DEEPSEEK_API_KEY：当前为离线规则模式（推荐问题与固定问法可用，自由提问能力受限）"
+    )
+    if fallback_reason:
+        message = fallback_reason
+    return {
+        "mode": mode,
+        "model": settings.llm_model if mode == "deepseek" else "mock",
+        "message": message,
+        "fallback_reason": fallback_reason,
+    }

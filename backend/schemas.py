@@ -1,0 +1,281 @@
+"""HTTP contracts: every route declares its response model and error envelope.
+
+The handbook requires each API to define request, response and error shapes, and
+requires one uniform error structure: ``{"error": {"code": ..., "message": ...}}``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from .models import ChartSpec, Insight
+
+# ---------------------------------------------------------------------------
+# Error envelope
+# ---------------------------------------------------------------------------
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: dict[str, Any] | None = None
+
+
+class ErrorEnvelope(BaseModel):
+    error: ErrorBody
+
+
+ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {"model": ErrorEnvelope, "description": "请求不合法"},
+    404: {"model": ErrorEnvelope, "description": "资源不存在"},
+    409: {"model": ErrorEnvelope, "description": "资源未就绪"},
+    422: {"model": ErrorEnvelope, "description": "参数校验失败"},
+    500: {"model": ErrorEnvelope, "description": "服务内部错误"},
+}
+
+
+# ---------------------------------------------------------------------------
+# LLM / datasets
+# ---------------------------------------------------------------------------
+
+
+class LlmModeOut(BaseModel):
+    mode: Literal["mock", "deepseek"]
+    model: str
+    message: str
+    fallback_reason: str | None = None
+
+
+class DatasetColumnOut(BaseModel):
+    name: str
+    label: str
+    type: str = ""
+    null_ratio: float = 0.0
+    distinct: int = 0
+    samples: list[str] = Field(default_factory=list)
+    is_constant: bool = False
+
+
+class MetricOut(BaseModel):
+    id: str
+    name: str
+    format: str
+    expression: str
+    caveats: list[str] = Field(default_factory=list)
+    source: str
+    default_chart: str
+
+
+class QuestionOut(BaseModel):
+    text: str
+    spec: dict[str, Any]
+
+
+class DatasetCardOut(BaseModel):
+    id: str
+    name: str
+    subtitle: str = ""
+    table: str
+    views: list[str] = Field(default_factory=list)
+    rows: int
+    anchor: str | None = None
+    capabilities: dict[str, Any] = Field(default_factory=dict)
+    time_field: str = ""
+    time_label: str = ""
+    grain: str = ""
+    unit: str = ""
+    source: str = ""
+    license: str = ""
+    ready: bool
+    missing_reason: str | None = None
+    traps: list[str] = Field(default_factory=list)
+    columns: list[DatasetColumnOut] = Field(default_factory=list)
+    questions: list[QuestionOut] = Field(default_factory=list)
+    metrics: list[MetricOut] = Field(default_factory=list)
+
+
+class DatasetHealthOut(BaseModel):
+    id: str
+    ready: bool
+    rows: int
+
+
+class HealthOut(BaseModel):
+    status: str
+    llm: LlmModeOut
+    datasets: list[DatasetHealthOut]
+
+
+class DatasetListOut(BaseModel):
+    mode: LlmModeOut
+    datasets: list[DatasetCardOut]
+
+
+# ---------------------------------------------------------------------------
+# Requests
+# ---------------------------------------------------------------------------
+
+
+class CreateSessionRequest(BaseModel):
+    dataset_id: str = Field(min_length=1, max_length=64)
+
+
+class ChatRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=64)
+    question: str = Field(min_length=1, max_length=500)
+    spec: dict[str, Any] | None = None
+
+
+class FeedbackRequest(BaseModel):
+    value: Literal["up", "down"]
+
+
+class PinRequest(BaseModel):
+    turn_id: str = Field(min_length=1, max_length=64)
+    title: str | None = Field(default=None, max_length=80)
+
+
+# ---------------------------------------------------------------------------
+# Sessions / uploads
+# ---------------------------------------------------------------------------
+
+
+class SessionOut(BaseModel):
+    session_id: str
+    dataset: DatasetCardOut
+    mode: LlmModeOut
+
+
+class UploadOut(BaseModel):
+    upload_id: str
+    dataset: DatasetCardOut
+
+
+class OkOut(BaseModel):
+    status: str
+
+
+class PinOut(BaseModel):
+    card_id: str
+
+
+# ---------------------------------------------------------------------------
+# Turns
+# ---------------------------------------------------------------------------
+
+
+class ResultPayloadOut(BaseModel):
+    columns: list[str]
+    rows: list[list[Any]]
+
+
+class TurnChartOut(BaseModel):
+    turn_id: str
+    chart: ChartSpec
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int
+    truncated: bool = False
+    sql: str
+    spec: dict[str, Any]
+    metric_names: list[str] = Field(default_factory=list)
+
+
+class TurnOut(BaseModel):
+    turn_id: str
+    session_id: str | None = None
+    question: str
+    spec: dict[str, Any] | None = None
+    sql: str | None = None
+    chart: TurnChartOut | None = None
+    insight: Insight | None = None
+    result: ResultPayloadOut | None = None
+    status: str
+    error: str | None = None
+    repairs: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_ms: int = 0
+    mode: str | None = None
+    feedback: str | None = None
+    created_at: str
+
+
+# ---------------------------------------------------------------------------
+# Boards
+# ---------------------------------------------------------------------------
+
+
+class BoardCardOut(BaseModel):
+    card_id: str
+    title: str
+    dataset_id: str | None = None
+    dataset_name: str | None = None
+    spec: dict[str, Any] | None = None
+    sql: str | None = None
+    chart: ChartSpec | None = None
+    insight: Insight | None = None
+    result: ResultPayloadOut | None = None
+    created_at: str
+
+
+class BoardListOut(BaseModel):
+    cards: list[BoardCardOut]
+    count: int
+
+
+class RefreshOut(BaseModel):
+    card_id: str
+    sql: str
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int
+    chart: ChartSpec
+    generated_at: str
+
+
+# ---------------------------------------------------------------------------
+# Monitor
+# ---------------------------------------------------------------------------
+
+
+class LatencyOut(BaseModel):
+    p50: int
+    p95: int
+    max: int
+
+
+class StageLatencyOut(BaseModel):
+    p50: int
+    p95: int
+    count: int
+
+
+class DailyOut(BaseModel):
+    turns: int
+    tokens_in: int
+    tokens_out: int
+
+
+class FailureOut(BaseModel):
+    turn_id: str
+    question: str
+    status: str
+    error: str | None = None
+    created_at: str
+
+
+class MonitorOut(BaseModel):
+    range_days: int
+    total_turns: int
+    ok_rate: float
+    latency: LatencyOut
+    tokens: dict[str, int]
+    first_pass_rate: float
+    self_heal_rate: float
+    stage_latency: dict[str, StageLatencyOut]
+    errors: dict[str, int]
+    daily: dict[str, DailyOut]
+    recent_failures: list[FailureOut]

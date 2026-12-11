@@ -1,0 +1,359 @@
+"""Uploaded CSV -> session database + generic dataset metadata.
+
+An uploaded file has no curated metrics, so we derive a small generic metric set
+(row count, sums and averages of numeric columns) and template questions from the
+profile. Everything else - compiler, guard, validation - is shared with the
+built-in datasets.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import polars as pl
+
+from .config import SETTINGS
+from .duck import create_upload_database
+from .models import DatasetMeta, MetricRef
+from .prepare import _column_profile
+
+UPLOAD_ROOT = SETTINGS.data_dir / "uploads"
+
+
+class UploadError(ValueError):
+    pass
+
+
+def _slug(name: str) -> str:
+    text = (name or "").strip().lstrip("\ufeff")
+    text = re.sub(r"[^\w\u4e00-\u9fff]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    if not text:
+        text = "col"
+    if text[0].isdigit():
+        text = f"c_{text}"
+    return text.lower() if text.isascii() else text
+
+
+def _dedupe(names: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for name in names:
+        count = seen.get(name, 0)
+        seen[name] = count + 1
+        out.append(name if count == 0 else f"{name}_{count + 1}")
+    return out
+
+
+def _detect_encoding(path: Path) -> str:
+    """Sniff the file encoding; polars would silently mojibake a GBK file as UTF-8."""
+    import codecs
+
+    sample = path.read_bytes()[:262144]
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        decoder.decode(sample)
+        return "utf8"
+    except UnicodeDecodeError:
+        return "gbk"
+
+
+XLSX_MAGIC = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+
+
+def _validate_content(payload: bytes, suffix: str) -> None:
+    """Reject a renamed binary masquerading as a table file."""
+    if suffix in {".xlsx", ".xls"}:
+        if not payload.startswith(XLSX_MAGIC):
+            raise UploadError("文件内容不是有效的 Excel（扩展名与实际类型不符）")
+        return
+    head = payload[:8192]
+    if b"\x00" in head:
+        raise UploadError("文件内容疑似二进制，不是文本表格")
+    decoded = False
+    for encoding in ("utf-8", "gbk"):
+        try:
+            head.decode(encoding)
+            decoded = True
+            break
+        except UnicodeDecodeError:
+            continue
+    if not decoded:
+        raise UploadError("无法识别文件编码，请另存为 UTF-8 或 GBK 的 CSV")
+
+
+def _read_table(path: Path) -> pl.DataFrame:
+    errors: list[str] = []
+    fallback: pl.DataFrame | None = None
+    primary = _detect_encoding(path)
+    encodings = [primary, "gbk" if primary == "utf8" else "utf8", "utf8-lossy"]
+    for separator in (",", ";", "\t", "|"):
+        for encoding in encodings:
+            try:
+                frame = pl.read_csv(
+                    path,
+                    separator=separator,
+                    encoding=encoding,
+                    infer_schema_length=2000,
+                    try_parse_dates=True,
+                    null_values=["", "NA", "N/A", "null", "NULL"],
+                )
+                if frame.width >= 2:
+                    return frame
+                fallback = fallback or frame
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{separator!r}/{encoding}: {type(exc).__name__}")
+    if fallback is not None:
+        return fallback
+    raise UploadError(f"无法解析该文件（{'；'.join(errors[:3])}）")
+
+
+def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
+    clean = _dedupe([_slug(column) for column in frame.columns])
+    frame = frame.rename(dict(zip(frame.columns, clean)))
+    casts = []
+    for name, dtype in frame.schema.items():
+        if dtype in (pl.Date, pl.Datetime) or dtype.is_temporal():
+            continue
+        if name in {"date", "dt", "time", "日期", "时间", "月份"} or re.search(r"(日期|时间|date|time)$", name):
+            casts.append(pl.col(name).cast(pl.Utf8, strict=False).alias(name))
+        elif dtype.is_numeric():
+            casts.append(pl.col(name).cast(pl.Float64, strict=False).alias(name))
+        else:
+            casts.append(pl.col(name).cast(pl.Utf8, strict=False).alias(name))
+    frame = frame.with_columns(casts)
+
+    for name in list(frame.columns):
+        dtype = frame.schema[name]
+        if dtype == pl.Utf8 and re.search(r"(日期|时间|date|time)", name):
+            parsed = frame.select(
+                pl.coalesce(
+                    [
+                        pl.col(name).str.strptime(pl.Datetime, "%Y-%m-%d %H:%M:%S", strict=False),
+                        pl.col(name).str.strptime(pl.Datetime, "%Y-%m-%d", strict=False),
+                        pl.col(name).str.strptime(pl.Datetime, "%Y/%m/%d", strict=False),
+                        pl.col(name).str.strptime(pl.Datetime, "%d/%m/%Y", strict=False),
+                        pl.col(name).str.strptime(pl.Datetime, "%Y%m%d", strict=False),
+                    ]
+                ).alias(name)
+            )[name]
+            if parsed.null_count() < max(1, int(frame.height * 0.5)):
+                frame = frame.with_columns(parsed)
+    return frame
+
+
+def _generic_meta(
+    upload_id: str,
+    filename: str,
+    table: str,
+    conn: duckdb.DuckDBPyConnection,
+    row_count: int,
+) -> tuple[DatasetMeta, dict[str, MetricRef]]:
+    profile = _column_profile(conn, table)
+    for column in profile:
+        column["label"] = column["name"]
+        column["synonyms"] = []
+    numeric = [
+        column
+        for column in profile
+        if column["distinct"] > 2 and str(column["type"]).lower() in {"double", "bigint", "integer", "float"}
+    ]
+    temporal = [column for column in profile if "date" in str(column["type"]).lower() or "time" in str(column["type"]).lower()]
+    anchor = date.today()
+    time_field = ""
+    if temporal:
+        time_field = temporal[0]["name"]
+        try:
+            value = conn.execute(f'SELECT max("{time_field}") FROM {table}').fetchone()[0]
+            if isinstance(value, (date, datetime)):
+                anchor = value.date() if isinstance(value, datetime) else value
+        except Exception:  # noqa: BLE001
+            pass
+
+    metrics: dict[str, MetricRef] = {
+        "rows": MetricRef(
+            id="rows",
+            name="行数",
+            source=table,
+            kind="simple",
+            expr="COUNT(*)",
+            format="integer",
+            default_chart="kpi",
+        )
+    }
+    for column in numeric[:6]:
+        name = column["name"]
+        column_format = "integer" if str(column["type"]).lower() in {"bigint", "integer", "int"} else "number"
+        metrics[f"sum_{name}"] = MetricRef(
+            id=f"sum_{name}",
+            name=f"{name}合计",
+            source=table,
+            kind="simple",
+            expr=f'SUM("{name}")',
+            format=column_format,
+            default_chart="bar",
+            synonyms=[name, f"{name}合计"],
+        )
+        metrics[f"avg_{name}"] = MetricRef(
+            id=f"avg_{name}",
+            name=f"{name}均值",
+            source=table,
+            kind="simple",
+            expr=f'AVG("{name}")',
+            format=column_format,
+            default_chart="bar",
+            synonyms=[f"{name}均值", f"{name}平均"],
+        )
+
+    dimensions = [column for column in profile if 1 < column["distinct"] <= 200 and column["name"] not in time_field]
+    questions: list[dict[str, Any]] = []
+    if numeric and dimensions:
+        dim, metric = dimensions[0], numeric[0]
+        questions.append(
+            {
+                "text": f"各{dim['name']}的{metric['name']}对比",
+                "spec": {
+                    "intent": "breakdown",
+                    "source": table,
+                    "metrics": [f"sum_{metric['name']}"],
+                    "dimensions": [dim["name"]],
+                    "limit": 15,
+                    "chart": "bar",
+                },
+            }
+        )
+        questions.append(
+            {
+                "text": f"{metric['name']}最高的 10 个{dim['name']}",
+                "spec": {
+                    "intent": "breakdown",
+                    "source": table,
+                    "metrics": [f"sum_{metric['name']}"],
+                    "dimensions": [dim["name"]],
+                    "limit": 10,
+                    "sort": "metric_desc",
+                    "chart": "bar",
+                },
+            }
+        )
+    if numeric:
+        questions.append(
+            {
+                "text": f"{numeric[0]['name']}的整体合计与均值",
+                "spec": {
+                    "intent": "kpi",
+                    "source": table,
+                    "metrics": [f"sum_{numeric[0]['name']}", f"avg_{numeric[0]['name']}"],
+                    "chart": "kpi",
+                },
+            }
+        )
+
+    meta = DatasetMeta(
+        id=upload_id,
+        name=filename,
+        subtitle=f"上传文件 · {row_count:,} 行 × {len(profile)} 列",
+        table=table,
+        views={},
+        rows=row_count,
+        anchor=anchor,
+        capabilities={
+            "time_series": "transaction" if time_field else "none",
+            "transaction_grain": bool(time_field),
+            "customer_level": False,
+            "returns": False,
+            "category": bool(dimensions),
+            "rfm": False,
+            "upload": True,
+        },
+        time_field=time_field,
+        time_label="时间字段" if time_field else "",
+        grain="一行一条记录",
+        columns=profile,
+        traps=[
+            "上传数据未做业务口径校验：指标是通用的行数/求和/均值，业务含义需自行确认",
+            "列名已规范化为英文/下划线，原始列名请对照源文件",
+        ],
+        source_note=f"本地上传：{filename}",
+        license="用户提供的数据，仅在本机会话内使用",
+        ready=True,
+        metrics=[metric.model_dump() for metric in metrics.values()],
+        questions=questions,
+    )
+    return meta, metrics
+
+
+def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    upload_id = "up_" + uuid.uuid4().hex[:8]
+    folder = UPLOAD_ROOT / upload_id
+    folder.mkdir(parents=True, exist_ok=True)
+
+    original = Path(raw_name or "upload.csv")
+    suffix = original.suffix.lower() or ".csv"
+    if suffix not in {".csv", ".tsv", ".txt", ".xlsx", ".xls"}:
+        raise UploadError("只支持 CSV / TSV / XLSX 文件")
+    if len(payload) > SETTINGS.max_upload_mb * 1024 * 1024:
+        raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
+    if not payload:
+        raise UploadError("文件为空")
+    _validate_content(payload, suffix)
+
+    raw_path = folder / f"raw{suffix}"
+    raw_path.write_bytes(payload)
+
+    if suffix in {".xlsx", ".xls"}:
+        frame = pl.read_excel(raw_path, engine="calamine")
+        if isinstance(frame, dict):
+            frame = next(iter(frame.values()))
+    else:
+        frame = _read_table(raw_path)
+
+    if frame.height > SETTINGS.max_upload_rows:
+        frame = frame.head(SETTINGS.max_upload_rows)
+    frame = _coerce_frame(frame)
+
+    parquet = folder / "data.parquet"
+    frame.write_parquet(parquet, compression="zstd")
+    duck_path = folder / "session.duckdb"
+    create_upload_database(duck_path, parquet, table="upload")
+
+    loader = duckdb.connect(str(duck_path))
+    try:
+        row_count = loader.execute("SELECT count(*) FROM upload").fetchone()[0]
+        meta, metrics = _generic_meta(upload_id, original.name, "upload", loader, int(row_count))
+    finally:
+        loader.close()
+
+    (folder / "meta.json").write_text(
+        json.dumps(
+            {"meta": meta.model_dump(mode="json"), "metrics": [m.model_dump() for m in metrics.values()]},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "upload_id": upload_id,
+        "meta": meta,
+        "metrics": metrics,
+        "duck_path": duck_path,
+        "rows": int(row_count),
+    }
+
+
+def load_upload(upload_id: str) -> dict[str, Any] | None:
+    folder = UPLOAD_ROOT / upload_id
+    meta_path = folder / "meta.json"
+    if not meta_path.exists():
+        return None
+    payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta = DatasetMeta(**payload["meta"])
+    metrics = {entry["id"]: MetricRef(**entry) for entry in payload.get("metrics", [])}
+    return {"upload_id": upload_id, "meta": meta, "metrics": metrics, "duck_path": folder / "session.duckdb"}

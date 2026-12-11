@@ -1,0 +1,55 @@
+questions:
+  - text: 近 12 个月 GMV 月度趋势
+    spec:
+      intent: trend
+      source: order_items
+      metrics: [gmv]
+      time: {relative: 近12个月, grain: month}
+      limit: 24
+      chart: line
+
+  - text: 销售额 Top 10 的商品
+    spec:
+      intent: breakdown
+      source: order_items
+      metrics: [gmv]
+      dimensions: [description]
+      filters:
+        - {field: description, op: not_null}
+      sort: metric_desc
+      limit: 10
+      chart: bar
+
+  - text: 各国销售占比
+    spec:
+      intent: breakdown
+      source: order_items
+      metrics: [gmv]
+      dimensions: [country]
+      sort: metric_desc
+      limit: 8
+      chart: pie
+
+  - text: 复购客户占比与销售贡献
+    spec:
+      intent: kpi
+      source: customer_rfm
+      metrics: [repurchase_rate, repeat_revenue_share]
+      chart: kpi
+
+  - text: RFM 分层客群规模
+    spec:
+      intent: segment
+      source: customer_segments
+      metrics: [rfm_customers]
+      dimensions: [segment]
+      sort: metric_desc
+      limit: 10
+      chart: bar
+
+  - text: 整体退货率是多少
+    spec:
+      intent: kpi
+      source: order_items
+      metrics: [return_rate]
+      chart: kpi

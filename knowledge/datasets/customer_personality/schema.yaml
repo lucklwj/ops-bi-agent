@@ -1,0 +1,71 @@
+id: customer_personality
+name: 客户画像与活动响应
+subtitle: Customer Personality Analysis · 一行一个客户
+table: customers
+grain: 一行一个客户（快照，非交易流水）
+source: Kaggle Customer Personality Analysis（imakash3011）
+license: Kaggle 数据集，按原页面条款使用，仓库不分发
+unit: 美元
+time:
+  field: signup_date
+  label: 注册日期
+  note: 客户快照无逐笔交易时间；Recency 是距快照的天数
+capabilities:
+  time_series: cohort
+  transaction_grain: false
+  customer_level: true
+  returns: false
+  category: true
+  rfm: false
+views:
+  campaign_responses:
+    row_grain: 客户 × 活动轮次
+    columns: [customer_id, campaign_no, accepted]
+  category_spend:
+    row_grain: 客户 × 品类
+    columns: [customer_id, category, amount]
+columns:
+  - {name: customer_id, label: 客户ID, type: integer, synonyms: [客户, 用户, 客户id]}
+  - {name: birth_year, label: 出生年份, type: integer, synonyms: [出生年, 生日年份]}
+  - {name: age, label: 年龄, type: integer, synonyms: [年龄, 岁数]}
+  - {name: education, label: 原始学历, type: varchar, synonyms: [学历]}
+  - {name: education_level, label: 学历层级, type: varchar, synonyms: [学历, 教育程度, 教育水平]}
+  - {name: marital_status, label: 原始婚姻状态, type: varchar, synonyms: [婚姻]}
+  - {name: marital_group, label: 婚姻状态分组, type: varchar, synonyms: [婚姻状态, 婚否]}
+  - {name: income, label: 年收入, type: double, synonyms: [收入, 年收入, 薪资]}
+  - {name: kid_home, label: 小孩数, type: integer, synonyms: [儿童数]}
+  - {name: teen_home, label: 青少年数, type: integer, synonyms: [少年数]}
+  - {name: children, label: 孩子总数, type: integer, synonyms: [孩子数, 子女数]}
+  - {name: household_size, label: 家庭人数, type: integer, synonyms: [家庭规模]}
+  - {name: signup_date, label: 注册日期, type: date, synonyms: [注册时间, 入会日期]}
+  - {name: recency_days, label: 最近购买距今天数, type: integer, synonyms: [recency, 最近购买]}
+  - {name: mnt_wines, label: 葡萄酒消费, type: double, synonyms: [酒类消费]}
+  - {name: mnt_fruits, label: 水果消费, type: double, synonyms: []}
+  - {name: mnt_meat, label: 肉类消费, type: double, synonyms: []}
+  - {name: mnt_fish, label: 鱼类消费, type: double, synonyms: []}
+  - {name: mnt_sweet, label: 甜食消费, type: double, synonyms: []}
+  - {name: mnt_gold, label: 金饰消费, type: double, synonyms: []}
+  - {name: total_spend, label: 总消费额, type: double, synonyms: [消费额, 总消费, 累计消费]}
+  - {name: num_deals_purchases, label: 折扣购买次数, type: integer, synonyms: [折扣单数]}
+  - {name: num_web_purchases, label: 网站购买次数, type: integer, synonyms: [线上购买, 网站下单]}
+  - {name: num_catalog_purchases, label: 目录购买次数, type: integer, synonyms: [目录下单]}
+  - {name: num_store_purchases, label: 门店购买次数, type: integer, synonyms: [门店下单]}
+  - {name: num_web_visits_month, label: 月均网站访问次数, type: integer, synonyms: [访问次数, 网站访问]}
+  - {name: total_purchases, label: 累计购买次数, type: integer, synonyms: [购买次数, 下单次数]}
+  - {name: accepted_cmp1, label: 接受活动1, type: integer, synonyms: []}
+  - {name: accepted_cmp2, label: 接受活动2, type: integer, synonyms: []}
+  - {name: accepted_cmp3, label: 接受活动3, type: integer, synonyms: []}
+  - {name: accepted_cmp4, label: 接受活动4, type: integer, synonyms: []}
+  - {name: accepted_cmp5, label: 接受活动5, type: integer, synonyms: []}
+  - {name: response, label: 最近一轮活动是否响应, type: integer, synonyms: [响应, 转化]}
+  - {name: complain, label: 是否投诉, type: integer, synonyms: [投诉]}
+  - {name: z_cost_contact, label: 常量列Z_CostContact, type: integer, synonyms: []}
+  - {name: z_revenue, label: 常量列Z_Revenue, type: integer, synonyms: []}
+traps:
+  - 收入有缺失：任何涉及 income 的指标都必须过滤 income IS NOT NULL（指标定义已内置）。
+  - birth_year 存在 1893/1899/1900 等异常值，age 已置空，按年龄分组会自动排除。
+  - marital_status 含 Absurd/YOLO 等极少数类，分析时用 marital_group。
+  - z_cost_contact / z_revenue 是常量，没有任何分析价值。
+  - 本数据集是客户快照，没有逐笔交易时间：不能做"近 N 天复购"，也不能做交易趋势；时间只能用于 signup_date。
+  - 复购 = 累计购买次数 ≥ 2（快照口径），与交易型"窗口内复购"不同，必须说明。
+  - total_purchases 可能为 0（只访问未购买），客单价需分母保护。

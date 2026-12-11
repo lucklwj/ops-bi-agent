@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import { buildChartOption } from "../src/charts/option";
+import type { ChartSpec } from "../src/lib/types";
+
+const base: ChartSpec = {
+  type: "bar",
+  x: "channel",
+  y: ["orders"],
+  series: null,
+  title: "订单数",
+  number_format: { orders: "integer" },
+  labels: { channel: "渠道", orders: "订单数" },
+  unit: "美元",
+  note: null,
+};
+
+describe("buildChartOption", () => {
+  it("maps a bar chart to a category axis and one series", () => {
+    const option = buildChartOption(base, ["channel", "orders"], [
+      ["抖音", 12],
+      ["搜索", 9],
+    ]);
+    expect(option).not.toBeNull();
+    const series = option!.series as any[];
+    expect(series[0].type).toBe("bar");
+    expect(series[0].name).toBe("订单数");
+    expect(series[0].data).toEqual([12, 9]);
+    expect((option!.xAxis as any).data).toEqual(["抖音", "搜索"]);
+  });
+
+  it("returns null for kpi and table charts", () => {
+    expect(buildChartOption({ ...base, type: "kpi" }, ["channel", "orders"], [["抖音", 1]])).toBeNull();
+    expect(buildChartOption({ ...base, type: "table" }, ["channel", "orders"], [["抖音", 1]])).toBeNull();
+  });
+
+  it("adds an average mark line when the compiler provided an annotation", () => {
+    const option = buildChartOption(
+      { ...base, annotations: [{ kind: "avg_line", value: 10 }] },
+      ["channel", "orders"],
+      [["抖音", 12], ["搜索", 8]],
+    );
+    const series = option!.series as any[];
+    expect(series[0].markLine.data[0].yAxis).toBe(10);
+  });
+
+  it("formats period categories as year-month", () => {
+    const option = buildChartOption(
+      { ...base, type: "line", x: "period", labels: { period: "期间" } },
+      ["period", "orders"],
+      [["2011-01-01 00:00:00", 10], ["2011-02-01 00:00:00", 20]],
+    );
+    expect((option!.xAxis as any).data).toEqual(["2011-01", "2011-02"]);
+  });
+});

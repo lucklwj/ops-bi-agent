@@ -1,0 +1,507 @@
+"""HTTP API: datasets, sessions, streaming chat, turns, boards, monitor.
+
+Every route declares a response model and the shared ``ErrorEnvelope``; the
+streaming route follows the documented SSE contract
+``stage*/chart/insight/notice -> done | error``.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import PlainTextResponse, StreamingResponse
+
+from . import schemas
+from .agent import TurnContext, run_turn, sse
+from .charts import build_chart
+from .compile import compile_spec, resolve_spec
+from .config import SETTINGS
+from .duck import DuckSession
+from .llm import MockLLM, build_llm, llm_mode_banner
+from .metadata import DatasetRegistry
+from .models import DatasetMeta, MetricRef, QuerySpec
+from .sqlguard import allowed_tables_for, guard_sql
+from .store import STORE
+from .uploads import UploadError, load_upload, save_upload
+
+ROUTER = APIRouter(prefix="/api")
+
+
+# ---------------------------------------------------------------------------
+# Runtime state
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SessionState:
+    session_id: str
+    meta: DatasetMeta
+    metrics: dict[str, MetricRef]
+    duck: DuckSession
+    kind: str
+    last_spec: QuerySpec | None = None
+
+
+@dataclass
+class AppState:
+    registry: DatasetRegistry
+    llm: Any
+    llm_fallback_reason: str | None = None
+    sessions: dict[str, SessionState] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_STATE: AppState | None = None
+
+
+def get_state() -> AppState:
+    global _STATE
+    if _STATE is None:
+        fallback_reason = None
+        try:
+            llm = build_llm()
+        except Exception as exc:  # noqa: BLE001 - SDK init must never break startup
+            llm = MockLLM()
+            fallback_reason = f"模型客户端初始化失败（{type(exc).__name__}），已回退离线规则模式"
+        _STATE = AppState(
+            registry=DatasetRegistry(),
+            llm=llm,
+            llm_fallback_reason=fallback_reason,
+        )
+        interrupted = STORE.mark_stale_running()
+        if interrupted:
+            STORE.audit("system", "resume", f"把 {interrupted} 个中断轮次标记为 interrupted")
+    return _STATE
+
+
+def _mode(state: AppState) -> dict[str, Any]:
+    return llm_mode_banner(fallback_reason=state.llm_fallback_reason)
+
+
+# ---------------------------------------------------------------------------
+# Serialization helpers
+# ---------------------------------------------------------------------------
+
+
+def _metric_payload(metric: MetricRef) -> dict[str, Any]:
+    try:
+        expression = metric.expression()
+    except Exception:  # noqa: BLE001
+        expression = ""
+    return {
+        "id": metric.id,
+        "name": metric.name,
+        "format": metric.format,
+        "expression": expression,
+        "caveats": metric.caveats,
+        "source": metric.source,
+        "default_chart": metric.default_chart,
+    }
+
+
+def dataset_payload(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> dict[str, Any]:
+    return {
+        "id": meta.id,
+        "name": meta.name,
+        "subtitle": meta.subtitle,
+        "table": meta.table,
+        "views": list(meta.views),
+        "rows": meta.rows,
+        "anchor": meta.anchor.isoformat() if meta.anchor else None,
+        "capabilities": meta.capabilities,
+        "time_field": meta.time_field,
+        "time_label": meta.time_label,
+        "grain": meta.grain,
+        "unit": meta.unit,
+        "source": meta.source_note,
+        "license": meta.license,
+        "ready": meta.ready,
+        "missing_reason": meta.missing_reason,
+        "traps": meta.traps,
+        "columns": [
+            {
+                "name": column["name"],
+                "label": column.get("label", column["name"]),
+                "type": column.get("type", ""),
+                "null_ratio": column.get("null_ratio", 0),
+                "distinct": column.get("distinct", 0),
+                "samples": column.get("samples", []),
+                "is_constant": column.get("is_constant", False),
+            }
+            for column in meta.columns
+        ],
+        "questions": [
+            {"text": question.get("text", ""), "spec": question.get("spec") or {}}
+            for question in meta.questions
+        ],
+        "metrics": [_metric_payload(metric) for metric in metrics.values()],
+    }
+
+
+def _session_payload(state: AppState, session: SessionState) -> dict[str, Any]:
+    return {
+        "session_id": session.session_id,
+        "dataset": dataset_payload(session.meta, session.metrics),
+        "mode": _mode(state),
+    }
+
+
+def _resolve_dataset(dataset_id: str) -> tuple[DatasetMeta, dict[str, MetricRef], Path, str]:
+    """Built-in datasets come from the registry; uploads from their meta file."""
+    if dataset_id.startswith("up_"):
+        upload = load_upload(dataset_id)
+        if upload is None:
+            raise HTTPException(404, "上传数据集不存在或已被清理")
+        return upload["meta"], upload["metrics"], upload["duck_path"], "upload"
+    registry = get_state().registry
+    try:
+        meta = registry.get(dataset_id)
+    except KeyError as exc:
+        raise HTTPException(404, "数据集不存在") from exc
+    if not meta.ready:
+        raise HTTPException(409, meta.missing_reason or "数据集未就绪")
+    return meta, registry.metrics(dataset_id), registry.template_path(dataset_id), "builtin"
+
+
+def _load_session(session_id: str) -> SessionState | None:
+    """Memory first, then rebuild from SQLite so a restart does not lose the conversation."""
+    state = get_state()
+    session = state.sessions.get(session_id)
+    if session is not None:
+        return session
+    row = STORE.get_session(session_id)
+    if row is None:
+        return None
+    try:
+        meta, metrics, duck_path, kind = _resolve_dataset(row["dataset_id"])
+    except HTTPException:
+        return None
+    last_spec = None
+    if row.get("last_spec"):
+        try:
+            last_spec = QuerySpec(**json.loads(row["last_spec"]))
+        except Exception:  # noqa: BLE001 - a corrupt spec must not block the session
+            last_spec = None
+    session = SessionState(
+        session_id=session_id,
+        meta=meta,
+        metrics=metrics,
+        duck=DuckSession(duck_path, read_only=True),
+        kind=kind,
+        last_spec=last_spec,
+    )
+    with state.lock:
+        state.sessions.setdefault(session_id, session)
+    return state.sessions[session_id]
+
+
+# ---------------------------------------------------------------------------
+# Health & datasets
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.get("/health", response_model=schemas.HealthOut, responses=schemas.ERROR_RESPONSES)
+def health() -> dict[str, Any]:
+    state = get_state()
+    return {
+        "status": "ok",
+        "llm": _mode(state),
+        "datasets": [
+            {"id": meta.id, "ready": meta.ready, "rows": meta.rows} for meta in state.registry.list()
+        ],
+    }
+
+
+@ROUTER.get("/datasets", response_model=schemas.DatasetListOut, responses=schemas.ERROR_RESPONSES)
+def list_datasets() -> dict[str, Any]:
+    state = get_state()
+    return {
+        "mode": _mode(state),
+        "datasets": [
+            dataset_payload(meta, state.registry.metrics(meta.id)) for meta in state.registry.list()
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Uploads & sessions
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.post("/uploads", response_model=schemas.UploadOut, responses=schemas.ERROR_RESPONSES)
+async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    payload = await file.read()
+    try:
+        result = save_upload(file.filename or "upload.csv", payload)
+    except UploadError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"文件解析失败：{type(exc).__name__}") from exc
+
+    meta: DatasetMeta = result["meta"]
+    metrics: dict[str, MetricRef] = result["metrics"]
+    return {"upload_id": result["upload_id"], "dataset": dataset_payload(meta, metrics)}
+
+
+@ROUTER.post("/sessions", response_model=schemas.SessionOut, responses=schemas.ERROR_RESPONSES)
+def create_session(request: schemas.CreateSessionRequest) -> dict[str, Any]:
+    state = get_state()
+    meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id)
+    session_id = STORE.add_session(meta.id, meta.name, kind)
+    duck = DuckSession(duck_path, read_only=True)
+    session = SessionState(session_id=session_id, meta=meta, metrics=metrics, duck=duck, kind=kind)
+    with state.lock:
+        state.sessions[session_id] = session
+    STORE.audit(session_id, "create_session", f"{kind}:{meta.id}")
+    return _session_payload(state, session)
+
+
+@ROUTER.get(
+    "/sessions/{session_id}",
+    response_model=schemas.SessionOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_session(session_id: str) -> dict[str, Any]:
+    session = _load_session(session_id)
+    if session is None:
+        raise HTTPException(404, "会话不存在或已过期")
+    return _session_payload(get_state(), session)
+
+
+# ---------------------------------------------------------------------------
+# Chat (SSE)
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.post(
+    "/chat/stream",
+    responses={
+        200: {
+            "description": "SSE：stage*/chart/insight/notice → done | error",
+            "content": {"text/event-stream": {}},
+        },
+        **schemas.ERROR_RESPONSES,
+    },
+)
+def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
+    state = get_state()
+    session = _load_session(request.session_id)
+    if session is None:
+        raise HTTPException(404, "会话不存在或已过期")
+
+    def generate():
+        context = TurnContext(
+            session_id=session.session_id,
+            meta=session.meta,
+            metrics=session.metrics,
+            duck=session.duck,
+            store=STORE,
+            llm=state.llm,
+            mode=getattr(state.llm, "name", "mock"),
+        )
+        current_turn_id: str | None = None
+        try:
+            for event in run_turn(
+                context,
+                request.question.strip(),
+                spec_override=request.spec,
+                previous=session.last_spec,
+            ):
+                data = event.get("data") or {}
+                if data.get("turn_id"):
+                    current_turn_id = str(data["turn_id"])
+                if event.get("event") == "chart":
+                    try:
+                        spec = QuerySpec(**data["spec"])
+                    except Exception:  # noqa: BLE001
+                        spec = None
+                    if spec is not None:
+                        session.last_spec = spec
+                        STORE.update_session_spec(
+                            session.session_id,
+                            json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
+                        )
+                yield sse(event)
+        except Exception as exc:  # noqa: BLE001 - the stream must always terminate cleanly
+            if current_turn_id:
+                try:
+                    STORE.update_turn(current_turn_id, status="interrupted", error=f"流式响应异常：{type(exc).__name__}")
+                except Exception:  # noqa: BLE001
+                    pass
+            yield sse(
+                {
+                    "event": "error",
+                    "data": {
+                        "error": {
+                            "code": "INTERNAL",
+                            "message": f"服务异常：{type(exc).__name__}",
+                        },
+                        "suggestions": [item.get("text", "") for item in session.meta.questions[:3]],
+                    },
+                }
+            )
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Turns
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.get("/turns/{turn_id}", response_model=schemas.TurnOut, responses=schemas.ERROR_RESPONSES)
+def get_turn(turn_id: str) -> dict[str, Any]:
+    record = STORE.get_turn(turn_id)
+    if record is None:
+        raise HTTPException(404, "查询不存在")
+    return record
+
+
+@ROUTER.post(
+    "/turns/{turn_id}/feedback",
+    response_model=schemas.OkOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def feedback(turn_id: str, request: schemas.FeedbackRequest) -> dict[str, str]:
+    if STORE.get_turn(turn_id) is None:
+        raise HTTPException(404, "查询不存在")
+    STORE.update_turn(turn_id, feedback=request.value)
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Boards
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.post("/boards", response_model=schemas.PinOut, responses=schemas.ERROR_RESPONSES)
+def pin(request: schemas.PinRequest) -> dict[str, Any]:
+    turn = STORE.get_turn(request.turn_id)
+    if turn is None:
+        raise HTTPException(404, "查询不存在")
+    session = STORE.get_session(turn["session_id"] or "")
+    chart = turn.get("chart") or {}
+    card_id = STORE.add_card(
+        {
+            "title": request.title or (turn.get("question") or "分析卡片")[:40],
+            "dataset_id": (session or {}).get("dataset_id"),
+            "dataset_name": (session or {}).get("dataset_name"),
+            "spec": turn.get("spec"),
+            "sql": turn.get("sql"),
+            "chart": chart.get("chart") if isinstance(chart, dict) else chart,
+            "insight": turn.get("insight"),
+            "result": turn.get("result"),
+        }
+    )
+    return {"card_id": card_id}
+
+
+@ROUTER.get("/boards", response_model=schemas.BoardListOut, responses=schemas.ERROR_RESPONSES)
+def list_boards() -> dict[str, Any]:
+    cards = STORE.list_cards()
+    return {"cards": cards, "count": len(cards)}
+
+
+@ROUTER.delete("/boards/{card_id}", response_model=schemas.OkOut, responses=schemas.ERROR_RESPONSES)
+def delete_card(card_id: str) -> dict[str, str]:
+    if STORE.get_card(card_id) is None:
+        raise HTTPException(404, "卡片不存在")
+    STORE.delete_card(card_id)
+    STORE.audit("", "delete_card", card_id)
+    return {"status": "deleted"}
+
+
+@ROUTER.post(
+    "/boards/{card_id}/refresh",
+    response_model=schemas.RefreshOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def refresh_card(card_id: str) -> dict[str, Any]:
+    card = STORE.get_card(card_id)
+    if card is None:
+        raise HTTPException(404, "卡片不存在")
+    meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"])
+    spec = QuerySpec(**card["spec"])
+    resolved = resolve_spec(spec, meta, metrics)
+    compiled = compile_spec(resolved, meta, metrics)
+    guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+    if not guard.ok:
+        raise HTTPException(400, guard.reason)
+    duck = DuckSession(duck_path, read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    chart = build_chart(resolved, meta, [metrics[metric_id] for metric_id in resolved.metrics], result)
+    return {
+        "card_id": card_id,
+        "sql": compiled.sql,
+        "columns": result.columns,
+        "rows": result.rows,
+        "row_count": result.row_count,
+        "chart": chart.model_dump(mode="json"),
+        "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+@ROUTER.get("/boards/{card_id}/export.md", response_class=PlainTextResponse)
+def export_card(card_id: str) -> PlainTextResponse:
+    card = STORE.get_card(card_id)
+    if card is None:
+        raise HTTPException(404, "卡片不存在")
+    chart = card.get("chart") or {}
+    result = card.get("result") or {}
+    columns = result.get("columns", [])
+    rows = result.get("rows", [])[:50]
+    insight = card.get("insight") or {}
+
+    lines = [f"# {card['title']}", ""]
+    lines.append(f"- 数据集：{card.get('dataset_name') or card.get('dataset_id')}")
+    if chart.get("note"):
+        lines.append(f"- 口径：{chart['note']}")
+    lines.append("")
+    if insight.get("headline"):
+        lines.extend(["## 结论", "", insight["headline"], ""])
+    if insight.get("bullets"):
+        lines.extend(["## 关键发现", ""])
+        lines.extend(f"- {bullet.get('text', '')}" for bullet in insight["bullets"])
+        lines.append("")
+    if insight.get("caveats"):
+        lines.extend(["## 口径与局限", ""])
+        lines.extend(f"- {caveat}" for caveat in insight["caveats"])
+        lines.append("")
+    if columns and rows:
+        labels = chart.get("labels", {})
+        header = "| " + " | ".join(labels.get(column, column) for column in columns) + " |"
+        divider = "|" + "|".join(["---"] * len(columns)) + "|"
+        lines.extend(["## 数据", "", header, divider])
+        for row in rows:
+            lines.append("| " + " | ".join("" if cell is None else str(cell) for cell in row) + " |")
+        lines.append("")
+    if card.get("sql"):
+        lines.extend(["## SQL（只读）", "", "```sql", card["sql"], "```", ""])
+    lines.append("> 由「运营对话式自助 BI 助手」导出；数字与 SQL 可复核。")
+    return PlainTextResponse(
+        "\n".join(lines),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{card_id}.md"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Monitor
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.get("/monitor/summary", response_model=schemas.MonitorOut, responses=schemas.ERROR_RESPONSES)
+def monitor(days: int = Query(default=7, ge=1, le=90)) -> dict[str, Any]:
+    return STORE.monitor_summary(days)

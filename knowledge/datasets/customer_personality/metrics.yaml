@@ -1,0 +1,121 @@
+metrics:
+  - id: avg_spend
+    name: 人均消费
+    synonyms: [人均消费, 平均消费, 人均花费, 客均消费, 平均消费额]
+    source: customers
+    kind: simple
+    expr: AVG(total_spend)
+    format: currency
+    default_chart: bar
+    caveats: [按客户快照计算，未限定注册时间窗]
+
+  - id: total_spend
+    name: 总消费额
+    synonyms: [总消费, 消费总额, 销售额]
+    source: customers
+    kind: simple
+    expr: SUM(total_spend)
+    format: currency
+    default_chart: kpi
+
+  - id: aov
+    name: 客单价
+    synonyms: [客单价, 平均订单金额, 单均消费]
+    source: customers
+    kind: ratio
+    numerator: SUM(total_spend)
+    denominator: NULLIF(SUM(total_purchases), 0)
+    format: currency
+    default_chart: kpi
+    caveats: [客户快照口径：总消费 ÷ 累计购买次数]
+
+  - id: response_rate
+    name: 活动响应率
+    synonyms: [响应率, 活动响应率, 活动转化, 接受率]
+    source: customers
+    kind: simple
+    expr: AVG(response)
+    format: percent
+    default_chart: kpi
+    caveats: [统计的是最近一轮活动（第 6 轮）]
+
+  - id: campaign_response_rate
+    name: 各轮活动响应率
+    synonyms: [各轮响应率, 活动响应, 五轮活动]
+    source: campaign_responses
+    kind: simple
+    expr: AVG(accepted)
+    format: percent
+    default_chart: bar
+    caveats: [1–5 轮历史活动；第 6 轮见活动响应率]
+
+  - id: web_conversion
+    name: 网站访问下单转化率
+    synonyms: [网站转化率, 访问转化, 线上转化率, 下单转化率, 网站访问]
+    source: customers
+    kind: ratio
+    numerator: SUM(num_web_purchases)
+    denominator: NULLIF(SUM(num_web_visits_month), 0)
+    format: percent
+    default_chart: kpi
+    caveats: [分子是购买次数、分母是月访问次数，量纲不完全对齐，适合趋势与客户群对比，不宜当绝对转化率]
+
+  - id: repurchase_rate
+    name: 复购客户占比
+    synonyms: [复购率, 复购客户占比, 重复购买率]
+    source: customers
+    kind: simple
+    expr: 'AVG(CASE WHEN total_purchases >= 2 THEN 1.0 ELSE 0.0 END)'
+    format: percent
+    default_chart: kpi
+    caveats: [快照口径：累计购买次数 ≥ 2，不是时间窗内复购]
+
+  - id: churn_risk_rate
+    name: 高流失风险客户占比
+    synonyms: [流失率, 流失风险, 沉睡客户占比]
+    source: customers
+    kind: simple
+    expr: 'AVG(CASE WHEN recency_days > 90 THEN 1.0 ELSE 0.0 END)'
+    format: percent
+    default_chart: kpi
+    caveats: [以最近购买距今 > 90 天近似流失]
+
+  - id: avg_income
+    name: 平均收入
+    synonyms: [平均收入, 人均收入, 收入水平]
+    source: customers
+    kind: simple
+    expr: AVG(income)
+    format: currency
+    default_chart: bar
+    required_where: ['income IS NOT NULL']
+    caveats: [收入缺失客户已排除]
+
+  - id: category_amount
+    name: 品类消费额
+    synonyms: [品类消费, 品类销售, 品类金额]
+    source: category_spend
+    kind: simple
+    expr: SUM(amount)
+    format: currency
+    default_chart: pie
+    caveats: [六个品类来自原始六个消费字段的展开]
+
+  - id: avg_age
+    name: 平均年龄
+    synonyms: [平均年龄, 客户年龄]
+    source: customers
+    kind: simple
+    expr: AVG(age)
+    format: number
+    default_chart: bar
+    required_where: ['age IS NOT NULL']
+
+  - id: customers
+    name: 客户数
+    synonyms: [客户数, 人数, 客群规模]
+    source: customers
+    kind: simple
+    expr: COUNT(*)
+    format: integer
+    default_chart: kpi

@@ -1,0 +1,163 @@
+"""Dataset registry: merge prepared-data facts (manifest) with curated semantics (YAML)."""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .config import SETTINGS, Settings
+from .models import DatasetMeta, MetricRef
+
+BUILTIN_IDS = ("customer_personality", "online_retail_ii")
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8") as handle:
+        return yaml.safe_load(handle) or {}
+
+
+class DatasetRegistry:
+    def __init__(self, settings: Settings = SETTINGS) -> None:
+        self.settings = settings
+        self._datasets: dict[str, DatasetMeta] = {}
+        self._metrics: dict[str, dict[str, MetricRef]] = {}
+        self.refresh()
+
+    # -- loading ---------------------------------------------------------
+    def _manifest(self) -> dict[str, Any]:
+        path = self.settings.prepared_dir / "manifest.json"
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8")).get("datasets", {})
+        except json.JSONDecodeError:
+            return {}
+
+    def refresh(self) -> None:
+        manifest = self._manifest()
+        self._datasets.clear()
+        self._metrics.clear()
+        for dataset_id in BUILTIN_IDS:
+            record = manifest.get(dataset_id)
+            self._load_one(dataset_id, record)
+
+    def _load_one(self, dataset_id: str, record: dict[str, Any] | None) -> None:
+        folder = self.settings.knowledge_dir / "datasets" / dataset_id
+        schema = _read_yaml(folder / "schema.yaml")
+        metrics_doc = _read_yaml(folder / "metrics.yaml")
+        questions_doc = _read_yaml(folder / "questions.yaml")
+
+        if not schema:
+            return
+
+        stats = {column["name"]: column for column in (record or {}).get("columns", [])}
+        columns: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for column in schema.get("columns", []):
+            merged = dict(column)
+            live = stats.get(column["name"], {})
+            for key in ("type", "nulls", "null_ratio", "distinct", "samples", "is_constant"):
+                if key in live:
+                    merged[key] = live[key]
+            columns.append(merged)
+            seen.add(column["name"])
+        for name, live in stats.items():
+            if name not in seen:
+                columns.append({**live, "label": name, "synonyms": []})
+
+        metrics: dict[str, MetricRef] = {}
+        for entry in metrics_doc.get("metrics", []):
+            try:
+                metrics[entry["id"]] = MetricRef(**entry)
+            except Exception:  # noqa: BLE001 - a broken metric must not take the app down
+                continue
+        self._metrics[dataset_id] = metrics
+
+        ready = bool(record) and (self.settings.prepared_dir / f"{dataset_id}.duckdb").exists()
+        reason = None
+        if not record:
+            reason = "数据文件未就绪：请运行 scripts/fetch_datasets.py 与 scripts/prepare_datasets.py"
+        elif not ready:
+            reason = "模板库缺失，请重新运行 scripts/prepare_datasets.py"
+
+        anchor_value = record.get("anchor") if record else schema.get("anchor")
+        try:
+            anchor = date.fromisoformat(anchor_value) if anchor_value else None
+        except (TypeError, ValueError):
+            anchor = None
+
+        meta = DatasetMeta(
+            id=dataset_id,
+            name=schema.get("name", dataset_id),
+            subtitle=schema.get("subtitle", ""),
+            table=schema.get("table", ""),
+            views=schema.get("views", {}) or {},
+            rows=int(record.get("rows", 0)) if record else 0,
+            anchor=anchor,
+            capabilities=schema.get("capabilities", {}) or {},
+            time_field=schema.get("time", {}).get("field", ""),
+            time_label=schema.get("time", {}).get("label", ""),
+            grain=schema.get("grain", ""),
+            columns=columns,
+            traps=schema.get("traps", []) or [],
+            source_note=(record or {}).get("source", schema.get("source", "")),
+            license=(record or {}).get("license", schema.get("license", "")),
+            unit=schema.get("unit", ""),
+            ready=ready,
+            missing_reason=reason,
+            metrics=[metric.model_dump() for metric in metrics.values()],
+            questions=questions_doc.get("questions", []) or [],
+        )
+        self._datasets[dataset_id] = meta
+
+    # -- access ----------------------------------------------------------
+    def list(self) -> list[DatasetMeta]:
+        return [self._datasets[key] for key in BUILTIN_IDS if key in self._datasets]
+
+    def get(self, dataset_id: str) -> DatasetMeta:
+        if dataset_id not in self._datasets:
+            raise KeyError(f"unknown dataset: {dataset_id}")
+        return self._datasets[dataset_id]
+
+    def metrics(self, dataset_id: str) -> dict[str, MetricRef]:
+        self.get(dataset_id)
+        return self._metrics.get(dataset_id, {})
+
+    def template_path(self, dataset_id: str) -> Path:
+        return self.settings.prepared_dir / f"{dataset_id}.duckdb"
+
+    def describe_for_prompt(self, dataset_id: str) -> str:
+        """Compact schema + metric catalogue injected into the planning prompt."""
+        meta = self.get(dataset_id)
+        lines = [
+            f"数据集：{meta.name}（{meta.id}）",
+            f"粒度：{meta.grain}；表：{meta.table}；视图：{', '.join(meta.views) or '无'}",
+            f"数据截至：{meta.anchor}；时间字段：{meta.time_field}（{meta.time_label}）",
+            f"能力：{json.dumps(meta.capabilities, ensure_ascii=False)}",
+            "",
+            "字段（规范名 | 业务含义 | 类型）：",
+        ]
+        for column in meta.columns:
+            if column.get("is_constant"):
+                continue
+            lines.append(
+                f"- {column['name']} | {column.get('label', '')} | {column.get('type', '')}"
+            )
+        for view_name, view in meta.views.items():
+            lines.append(f"视图 {view_name}：{', '.join(view.get('columns', []))}")
+        lines.append("")
+        lines.append("指标（id | 名称 | 口径 | 需要的前置过滤）：")
+        for metric in self._metrics.get(dataset_id, {}).values():
+            where = " AND ".join(metric.required_where) or "-"
+            lines.append(f"- {metric.id} | {metric.name} | {metric.expression()} | {where}")
+        if meta.traps:
+            lines.append("")
+            lines.append("陷阱（必须遵守）：")
+            lines.extend(f"- {trap}" for trap in meta.traps)
+        return "\n".join(lines)

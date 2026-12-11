@@ -1,0 +1,25 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Third-party datasets and their derivatives are fetched, never committed.
+data/raw/
+data/prepared/
+data/sessions/
+data/uploads/
+data/trajectories/
+data/*.duckdb
+data/*.sqlite3
+data/_smoke/
+data/smoke-*.json
+data/smoke-output.txt
+data/_recovery_state.json
+logs/
+screens/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
