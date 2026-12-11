@@ -1,0 +1,127 @@
+"use client";
+
+import { AlertTriangle, Check, Download, Pin, ThumbsDown, ThumbsUp } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { ChartCard } from "@/features/workbench/components/chart-card";
+import { InsightBlock } from "@/features/workbench/components/insight-block";
+import { StageTimeline } from "@/features/workbench/components/stage-timeline";
+import { downloadBrief } from "@/features/workbench/export";
+import type { UiTurn } from "@/lib/state/turn-machine";
+
+export function ChatTurn({
+  turn,
+  onAsk,
+  onOpenSql,
+  onPin,
+  onFeedback,
+  onLoad,
+}: {
+  turn: UiTurn;
+  onAsk: (text: string) => void;
+  onOpenSql: (turn: UiTurn) => void;
+  onPin: (turn: UiTurn) => void;
+  onFeedback: (turn: UiTurn, value: "up" | "down") => void;
+  onLoad?: (turn: UiTurn) => void;
+}) {
+  const waiting = turn.status === "submitting" && !turn.chart;
+  const hasResult = Boolean(turn.chart);
+
+  return (
+    <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
+      <p className="ml-auto max-w-[85%] rounded-[14px] rounded-br-[4px] bg-primary px-3.5 py-2.5 text-[13.5px] text-white shadow-md shadow-primary/20">
+        {turn.question}
+      </p>
+
+      <Card className="overflow-hidden">
+        {turn.stages.length ? <StageTimeline stages={turn.stages} /> : null}
+
+        <div className="space-y-3 px-4 py-3.5">
+          {turn.status === "cancelled" ? (
+            <p className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-[12.5px] text-muted">
+              已停止等待。后端可能仍在执行；刷新页面可以看到最终状态。
+            </p>
+          ) : null}
+
+          {turn.status === "interrupted" ? (
+            <p className="flex items-start gap-2 rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+              <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+              上次分析被中断（刷新或网络断开）。可以重新提问，或先刷新查看最新状态。
+            </p>
+          ) : null}
+
+          {turn.error ? (
+            <div role="alert" className="rounded-lg border border-[#fecaca] bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
+              <p className="font-semibold">{turn.error.message}</p>
+              {turn.error.suggestions?.length ? (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {turn.error.suggestions.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => onAsk(suggestion)}
+                      className="rounded-full border border-[#fecaca] bg-white px-2.5 py-0.5 text-[12px]"
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {turn.notice && !turn.chart ? (
+            <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+              {turn.notice.text}
+            </p>
+          ) : null}
+
+          {turn.chart ? (
+            <ChartCard chart={turn.chart.chart} columns={turn.chart.columns} rows={turn.chart.rows} />
+          ) : null}
+
+          {!turn.chart && !turn.error && (turn.status === "succeeded" || turn.status === "empty") && onLoad ? (
+            <Button onClick={() => onLoad(turn)}>加载历史结果</Button>
+          ) : null}
+
+          {waiting || (turn.status === "streaming" && !turn.chart) ? (
+            <div className="space-y-2.5" aria-hidden>
+              <Skeleton className="h-4 w-1/2" />
+              <Skeleton className="h-56 w-full" />
+            </div>
+          ) : null}
+
+          {turn.insight ? <InsightBlock insight={turn.insight} onAsk={onAsk} /> : null}
+        </div>
+
+        {hasResult ? (
+          <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
+            <Button onClick={() => onOpenSql(turn)}>查看 SQL 与数据明细</Button>
+            <Button onClick={() => onPin(turn)} disabled={turn.pinned}>
+              <Pin aria-hidden className="h-3.5 w-3.5" />
+              {turn.pinned ? "已固定" : "固定到看板"}
+            </Button>
+            <Button onClick={() => downloadBrief(turn)} disabled={!turn.insight}>
+              <Download aria-hidden className="h-3.5 w-3.5" />
+              导出简报
+            </Button>
+            <span className="flex-1" />
+            <Button variant="ghost" aria-label="结论准确" title="结论准确" onClick={() => onFeedback(turn, "up")}>
+              <ThumbsUp aria-hidden className="h-4 w-4" />
+            </Button>
+            <Button variant="ghost" aria-label="结论不准确" title="结论不准确" onClick={() => onFeedback(turn, "down")}>
+              <ThumbsDown aria-hidden className="h-4 w-4" />
+            </Button>
+            {turn.done ? (
+              <span className="self-center text-[11.5px] text-faint">
+                <Check aria-hidden className="mr-1 inline h-3 w-3" />
+                {turn.done.latency_ms} ms · {turn.done.repairs} 次修正
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </Card>
+    </article>
+  );
+}

@@ -23,3 +23,11 @@ screens/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/.next/
+frontend/out/
+frontend/test-results/
+frontend/playwright-report/
+frontend/.env.local
+
+# TypeScript build cache
+*.tsbuildinfo

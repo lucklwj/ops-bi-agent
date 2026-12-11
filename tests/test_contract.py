@@ -43,6 +43,32 @@ def _dataset(client: TestClient, dataset_id: str = "online_retail_ii") -> dict:
 # ---------------------------------------------------------------------------
 
 
+def test_session_turns_endpoint_rebuilds_conversation(client: TestClient):
+    dataset = _dataset(client)
+    if not dataset["ready"]:
+        pytest.skip("dataset not prepared")
+    session = client.post("/api/sessions", json={"dataset_id": dataset["id"]}).json()
+    sid = session["session_id"]
+    spec = dataset["questions"][0]["spec"]
+    events = _stream(client, sid, dataset["questions"][0]["text"], spec)
+    assert "chart" in events
+
+    listed = client.get(f"/api/sessions/{sid}/turns")
+    assert listed.status_code == 200
+    payload = listed.json()
+    assert payload["session_id"] == sid
+    assert len(payload["turns"]) == 1
+    summary = payload["turns"][0]
+    assert summary["question"] == dataset["questions"][0]["text"]
+    assert summary["status"] == "ok"
+    assert summary["has_chart"] is True
+    assert summary["turn_id"]
+
+    missing = client.get("/api/sessions/does-not-exist/turns")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "NOT_FOUND"
+
+
 def test_http_errors_use_the_shared_envelope(client: TestClient):
     missing_dataset = client.post("/api/sessions", json={"dataset_id": "nope"})
     assert missing_dataset.status_code == 404

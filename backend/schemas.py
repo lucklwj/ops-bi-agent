@@ -148,6 +148,23 @@ class SessionOut(BaseModel):
     mode: LlmModeOut
 
 
+class TurnSummaryOut(BaseModel):
+    turn_id: str
+    question: str
+    status: str
+    created_at: str
+    latency_ms: int = 0
+    repairs: int = 0
+    error: str | None = None
+    mode: str | None = None
+    has_chart: bool = False
+
+
+class SessionTurnsOut(BaseModel):
+    session_id: str
+    turns: list[TurnSummaryOut]
+
+
 class UploadOut(BaseModel):
     upload_id: str
     dataset: DatasetCardOut

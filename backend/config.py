@@ -45,7 +45,9 @@ class Settings:
     db_path: Path = field(
         default_factory=lambda: ROOT / "data" / os.getenv("BI_DB_FILE", "app.sqlite3")
     )
-    frontend_dist: Path = ROOT / "frontend" / "dist"
+    frontend_url: str = field(
+        default_factory=lambda: os.getenv("FRONTEND_URL", "http://127.0.0.1:3000").strip()
+    )
     knowledge_dir: Path = ROOT / "knowledge"
 
     llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "auto").strip().lower())

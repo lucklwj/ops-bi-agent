@@ -9,8 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import ROUTER, get_state
@@ -45,10 +44,16 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="运营对话式自助 BI 助手", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="运营对话式自助 BI 助手", version="0.3.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+    ],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -79,28 +84,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     return JSONResponse(status_code=500, content=error_payload("INTERNAL", "服务内部错误，请稍后重试"))
 
 
-DIST = SETTINGS.frontend_dist
-if DIST.exists():
-    assets = DIST / "assets"
-    if assets.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
-
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def spa(full_path: str):
-        candidate = (DIST / full_path).resolve()
-        if full_path and candidate.is_file() and DIST.resolve() in candidate.parents:
-            return FileResponse(candidate)
-        index = DIST / "index.html"
-        if index.exists():
-            return FileResponse(index)
-        return JSONResponse(status_code=404, content=error_payload("NOT_FOUND", "前端尚未构建"))
-else:
-
-    @app.get("/", include_in_schema=False)
-    def placeholder():
-        return JSONResponse(
-            {
-                "detail": "前端尚未构建。开发模式请运行 `cd frontend && npm run dev`（代理到 8000）。",
-                "api": "/api/health",
-            }
-        )
+@app.get("/", include_in_schema=False)
+def home() -> RedirectResponse:
+    """The frontend is a separate Next.js app; keep :8000 as a friendly entry."""
+    return RedirectResponse(SETTINGS.frontend_url, status_code=307)

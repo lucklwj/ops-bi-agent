@@ -273,6 +273,22 @@ def get_session(session_id: str) -> dict[str, Any]:
     return _session_payload(get_state(), session)
 
 
+@ROUTER.get(
+    "/sessions/{session_id}/turns",
+    response_model=schemas.SessionTurnsOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_session_turns(
+    session_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Chronological turn summaries so a refreshed page can rebuild the conversation."""
+    if STORE.get_session(session_id) is None:
+        raise HTTPException(404, "会话不存在或已过期")
+    turns = list(reversed(STORE.list_turns(session_id, limit)))
+    return {"session_id": session_id, "turns": turns}
+
+
 # ---------------------------------------------------------------------------
 # Chat (SSE)
 # ---------------------------------------------------------------------------
@@ -305,6 +321,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
             mode=getattr(state.llm, "name", "mock"),
         )
         current_turn_id: str | None = None
+        finished = False
         try:
             for event in run_turn(
                 context,
@@ -327,6 +344,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                             json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
                         )
                 yield sse(event)
+            finished = True
         except Exception as exc:  # noqa: BLE001 - the stream must always terminate cleanly
             if current_turn_id:
                 try:
@@ -345,6 +363,18 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                     },
                 }
             )
+            finished = True
+        finally:
+            # Client disconnect raises GeneratorExit, which skips the except above.
+            if not finished and current_turn_id:
+                try:
+                    STORE.update_turn(
+                        current_turn_id,
+                        status="interrupted",
+                        error="客户端断开连接，分析已中止",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
     return StreamingResponse(
         generate(),

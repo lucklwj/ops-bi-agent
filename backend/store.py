@@ -219,8 +219,9 @@ class Store:
 
     def list_turns(self, session_id: str, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.execute(
-            "SELECT turn_id, question, status, created_at, latency_ms FROM turns "
-            "WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+            "SELECT turn_id, question, status, error, repairs, latency_ms, mode, created_at, "
+            "CASE WHEN chart IS NOT NULL THEN 1 ELSE 0 END AS has_chart "
+            "FROM turns WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
             (session_id, limit),
         )
         return [dict(row) for row in rows]

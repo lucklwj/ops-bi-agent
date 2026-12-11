@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildChartOption } from "../src/charts/option";
-import type { ChartSpec } from "../src/lib/types";
+import { buildChartOption } from "@/lib/charts/option";
+import type { ChartSpec } from "@/lib/api/types";
 
 const base: ChartSpec = {
   type: "bar",
@@ -37,7 +37,10 @@ describe("buildChartOption", () => {
     const option = buildChartOption(
       { ...base, annotations: [{ kind: "avg_line", value: 10 }] },
       ["channel", "orders"],
-      [["抖音", 12], ["搜索", 8]],
+      [
+        ["抖音", 12],
+        ["搜索", 8],
+      ],
     );
     const series = option!.series as any[];
     expect(series[0].markLine.data[0].yAxis).toBe(10);
@@ -47,7 +50,10 @@ describe("buildChartOption", () => {
     const option = buildChartOption(
       { ...base, type: "line", x: "period", labels: { period: "期间" } },
       ["period", "orders"],
-      [["2011-01-01 00:00:00", 10], ["2011-02-01 00:00:00", 20]],
+      [
+        ["2011-01-01 00:00:00", 10],
+        ["2011-02-01 00:00:00", 20],
+      ],
     );
     expect((option!.xAxis as any).data).toEqual(["2011-01", "2011-02"]);
   });

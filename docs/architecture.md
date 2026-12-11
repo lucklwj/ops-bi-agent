@@ -126,7 +126,7 @@ Harness = 会话级只读数据沙箱（工具 + 行动）
 
 ```mermaid
 flowchart TB
-  subgraph L1["① 交互层 — React 工作台"]
+  subgraph L1["① 交互层 — Next.js 工作台"]
     UI["数据集卡 / 上传 / 预览 / 推荐问题 / 对话流"]
     CARD["结果卡：图表 + 洞察 + 口径胶囊"]
     DRW["SQL 与明细抽屉"]
@@ -339,14 +339,14 @@ caveats 写口径与局限；只输出 JSON。
 
 | 层 | 选型 | 说明 |
 |---|---|---|
-| 前端 | React 19 + TypeScript + Vite 6 + ECharts 5（按需引入） | 三页：工作台/看板/监控；样式为原生 CSS 变量，无 UI 框架 |
+| 前端 | Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide + ECharts 5（按需，`next/dynamic` 懒加载） | 三路由：`/workbench` /board /monitor；语义 token 走 `@theme`；SSE 用 fetch streaming + AbortController；任务状态机与 URL 恢复在 `lib/state` |
 | 图表 | **前端 `ChartSpec → ECharts option`** | 切图型 0 请求；主题统一在前端；纯函数有单测 |
 | 后端 | Python 3.12 + FastAPI 0.116 + Starlette 0.48 + SSE（手写，无 sse-starlette） | 单进程；`StreamingResponse` 推事件 |
 | 模型 | DeepSeek `deepseek-flash`（OpenAI SDK，`/chat/completions` + JSON 模式 + 关 thinking） | 无 Key 时自动切离线规则引擎 |
 | 查询 | DuckDB 2.0.1（嵌入式，只读模板库） | 100 万行聚合 12~35ms |
 | 数据准备 | polars 2.2 + fastexcel（xlsx）+ PyYAML | 一次性离线 |
 | 存储 | SQLite（会话/轮次/看板/审计/遥测）+ 文件 | 无外部服务 |
-| 部署 | `uvicorn backend.app:app`；生产由 FastAPI 托管 `frontend/dist` | `.env` 外置 |
+| 部署 | 两个应用：`next start`（3000，standalone）+ `uvicorn`（8000，纯 API）；Next `rewrites` 把 `/api/*` 同源代理到后端 | `BACKEND_URL` 在构建时注入；`run.ps1` 一键起两个 |
 
 ### 4.11 核心契约
 
@@ -441,10 +441,12 @@ ops-bi-agent/
   backend/{app,api,agent,compile,charts,validate,llm,metadata,models,duck,sqlguard,store,uploads,prepare,timeanchor,config}.py
   knowledge/datasets/{customer_personality,online_retail_ii}/{schema,metrics,questions}.yaml
   scripts/{fetch_datasets,prepare_datasets,smoke,e2e}.py
-  frontend/src/{App,main}.tsx · pages/{Workbench,Board,Monitor}.tsx
-             components/{DatasetPicker,ProfilePanel,QuestionChips,ChatTurn,ChartCard,InsightBlock,SqlDrawer,StageTimeline}.tsx
-             charts/{option,register}.ts · lib/{api,types,format,exportBrief}.ts
-  tests/{test_core,test_upload_api}.py · frontend/tests/option.test.ts
+  frontend/
+    app/{layout,page,error,loading,not-found}.tsx · workbench/page.tsx · board/page.tsx · monitor/page.tsx
+    components/{ui,layout,charts}/ · features/{workbench,board,monitor}/
+    lib/{api,stream,state,charts,format} · styles/globals.css
+    tests/{turn-machine,errors,option,components}.test.ts(x) · e2e/core.spec.ts
+  tests/{test_core,test_contract,test_upload_api}.py
   data/{raw,prepared,sessions,uploads,app.sqlite3}
 ```
 
@@ -452,7 +454,7 @@ ops-bi-agent/
 
 | 层 | 内容 | 状态 |
 |---|---|---|
-| M1 | 两数据集预处理 + 编译器 + 阶段机 + 图表 + React 工作台 | ✅ 跑通 D1/D4 |
+| M1 | 两数据集预处理 + 编译器 + 阶段机 + 图表 + Next.js 工作台 | ✅ 跑通 D1/D4 |
 | M2 | 守卫 + 18 条校验 + 修复循环 + 监控页 + 降级 | ✅ |
 | M3 | 上传、推荐问题、多轮 patch、看板、导出、测试、README | ✅ |
 
@@ -463,8 +465,8 @@ ops-bi-agent/
 | 可运行 | `pip install -r requirements.txt` → `fetch → prepare → uvicorn`，一条命令起 |
 | 可容错 | §4.8 降级矩阵 + 上传/空结果/修复失败路径 |
 | 可观测 | `turn_stage` + 监控页（耗时/Token/自愈率/错误） |
-| 可测试 | 18 项 pytest + 4 项前端 vitest（图表映射） |
-| 可部署 | 单进程 + 静态前端，`.env` 外置 |
+| 可测试 | 33 项 pytest + 25 项前端 vitest（状态机/错误/图表/组件）+ 4 条 Playwright E2E |
+| 可部署 | 双应用（Next standalone + FastAPI）+ `.env` 外置 |
 | 可度量 | 监控页与 `manifest` 提供 TTFV/时延/通过率/自愈率 |
 
 ### 5.4 已验证项

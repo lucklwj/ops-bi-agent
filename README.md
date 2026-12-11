@@ -4,52 +4,72 @@
 
 - 无需任何数据库配置（DuckDB 嵌入式，会话级只读沙箱）
 - 提问会被**编译成结构化 `QuerySpec`**，再由代码生成只读 SQL；模型不写 SQL
+- 每个阶段真实可见：拆解口径 → 生成查询 → 校验计算（异常自动修正）→ 产出洞察
 - 每张图都能展开 **SQL 与数据明细**，口径可逐行核对
-- 多轮追问基于 spec 增量修改，图表即时刷新
+- 多轮追问基于 spec 增量修改；刷新页面可恢复会话与最近结果
 - 内置可观测性面板：耗时 / Token / **自愈率**
+
+## 技术栈
+
+| 层 | 选型 |
+|---|---|
+| 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
+| 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
+| 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
+| 测试 | pytest 33 · Vitest + RTL 25 · Playwright 4（系统 Chrome） |
 
 ## 快速开始
 
-```bash
+```powershell
+# 1) 后端依赖与数据（首次）
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.lock.txt   # 精确版本；或 requirements.txt
+.venv\Scripts\python -m pip install -r requirements.lock.txt
+copy .env.example .env        # 填 DEEPSEEK_API_KEY；不填则离线规则模式
+.venv\Scripts\python scripts/fetch_datasets.py
+.venv\Scripts\python scripts/prepare_datasets.py
 
-copy .env.example .env        # 在 .env 里填 DEEPSEEK_API_KEY；不填则进入离线规则模式
-.venv\Scripts\python scripts/fetch_datasets.py     # 下载两个数据集到 data/raw
-.venv\Scripts\python scripts/prepare_datasets.py   # 生成 parquet + DuckDB 模板 + manifest
-.venv\Scripts\python -m uvicorn backend.app:app --port 8000
-# 打开 http://127.0.0.1:8000
+# 2) 一键起前后端（首次会自动 npm install + next build）
+.\run.ps1
+# 前端 http://127.0.0.1:3000/workbench
+# API  http://127.0.0.1:8000/api/health（:8000 根路径会 307 到前端）
 ```
 
-Windows 上也可以直接用脚本（自动优先 `.venv`，首次会顺带准备数据）：
+分开启动：
 
 ```powershell
-.\run.ps1              # 默认 8000 端口
-```
+# 终端 A：API
+.venv\Scripts\python -m uvicorn backend.app:app --port 8000
 
-前端开发（热更新，代理 /api 到 8000）：
-
-```bash
+# 终端 B：前端
 cd frontend
 npm install
-npm run dev            # http://localhost:5173
+npm run dev            # http://localhost:3000，/api 由 Next rewrites 代理到 8000
 ```
 
-生产构建：`cd frontend && npm run build`（构建前自动跑 ESLint），之后 `uvicorn` 直接托管 `frontend/dist`。
+生产构建：
+
+```powershell
+cd frontend
+$env:BACKEND_URL="http://127.0.0.1:8000"   # rewrites 在构建时固化
+npm run build
+npm run start          # 3000
+```
 
 ## 文档
 
-按《AI Agent 产品 Vibe Coding 通用技术栈手册 V2.1》补齐的过程产物都在 [`docs/`](docs/)：
+按《AI Agent 产品 Vibe Coding 通用技术栈手册 V2.1》与《通用前端技术栈手册 V1.0》补齐的过程产物都在 [`docs/`](docs/)：
 
 | 文件 | 内容 |
 |---|---|
 | [`docs/prd.md`](docs/prd.md) | 产品 PRD |
-| [`docs/handbook-v2.1.md`](docs/handbook-v2.1.md) | 技术栈手册副本 |
+| [`docs/handbook-v2.1.md`](docs/handbook-v2.1.md) | 后端技术栈手册副本 |
 | [`docs/adaptation-statement.md`](docs/adaptation-statement.md) | 技术适配声明（默认项 / 按需模块 / 偏离与恢复条件 / 底线检查） |
-| [`docs/stage-01.md`](docs/stage-01.md) | 第 1 阶段技术开发文档（含可勾选验收清单） |
-| [`docs/audit-2026-12-11.md`](docs/audit-2026-12-11.md) | 手册符合性审计报告与整改记录 |
+| [`docs/frontend-adaptation.md`](docs/frontend-adaptation.md) | 前端技术适配声明（V1.0 §23） |
+| [`docs/stage-01.md`](docs/stage-01.md) | 第 1 阶段技术开发文档（含真实冒烟 S1–S6） |
+| [`docs/stage-02-frontend.md`](docs/stage-02-frontend.md) | 第 2 阶段前端开发文档（§24 状态矩阵 / 验收结果） |
+| [`docs/audit-2026-12-11.md`](docs/audit-2026-12-11.md) | 两份手册的符合性审计与整改记录 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
-| [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.5 |
+| [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
 ## 内置数据集
 
@@ -63,19 +83,19 @@ npm run dev            # http://localhost:5173
 **已内置的口径护栏（结构性保证，不靠提示词自觉）**
 
 - 客户画像：涉及收入的指标强制 `income IS NOT NULL`；异常出生年份（1893/1899/1900）的 age 置空；常量列 `z_*` 在概览中隐藏。
-- 交易流水：金额类指标强制排除取消单（`invoice_no` 以 `C` 开头）与退货行（`quantity < 0`）及非商品行（`POST`/`BANK CHARGES`/`gift_*` 等）；客群类指标强制排除无 `customer_id` 的游客订单。
+- 交易流水：金额类指标强制排除取消单（`invoice_no` 以 `C` 开头）、退货行（`quantity < 0`）与非商品行；客群类指标强制排除无 `customer_id` 的游客订单。
 - **时间锚点**：交易数据止于 2011-12-09，「近 12 个月」一律解析为 2010-12 ~ 2011-12-09，不使用当前日期。
 - RFM 视图（`customer_rfm` / `customer_segments`）用 `NTILE(5)` 纯 SQL 实现，不引入聚类模型。
 
 ## 架构
 
 ```
-React (Vite + ECharts)  ──SSE──▶  FastAPI
-                                    ├─ agent/  计划 → 编译 → 执行 → 校验 → 呈现
-                                    ├─ compile/  QuerySpec → 只读 SQL（代码生成）
-                                    ├─ sandbox/  只读 DuckDB（外部文件访问关闭）
-                                    ├─ knowledge/ 数据集语义层与指标口径（YAML）
-                                    └─ SQLite   会话 / 看板 / 审计 / turn_stage
+Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
+  App Router / RSC 壳                      ├─ agent/  计划 → 编译 → 执行 → 校验 → 呈现
+  Tailwind + Lucide                        ├─ compile/  QuerySpec → 只读 SQL（代码生成）
+  fetch streaming + AbortController        ├─ sandbox/  只读 DuckDB（外部文件访问关闭）
+  URL ?session= 恢复                       ├─ knowledge/ 数据集语义层与指标口径（YAML）
+                                           └─ SQLite   会话 / 看板 / 审计 / turn_stage
 ```
 
 一次提问的正常路径只调用模型 **2 次**（生成 QuerySpec、写洞察），失败才追加修复调用；四个进度阶段由真实事件驱动。
@@ -88,6 +108,8 @@ React (Vite + ECharts)  ──SSE──▶  FastAPI
 | GET | `/api/datasets` | 数据集卡片、字段概览、指标口径、推荐问题 |
 | POST | `/api/uploads` | 上传 CSV/TSV/XLSX，返回 upload_id 与通用数据集元信息 |
 | POST | `/api/sessions` | 按 dataset_id 开会话 |
+| GET | `/api/sessions/{id}` | 会话详情（数据集 + 模型模式） |
+| GET | `/api/sessions/{id}/turns` | 轮次摘要列表（刷新恢复用） |
 | POST | `/api/chat/stream` | SSE：stage / chart / insight / notice / error / done |
 | GET | `/api/turns/{id}` | 单轮详情（SQL、结果、洞察） |
 | POST | `/api/turns/{id}/feedback` | 👍/👎 反馈 |
@@ -96,74 +118,83 @@ React (Vite + ECharts)  ──SSE──▶  FastAPI
 | GET | `/api/boards/{id}/export.md` | 导出 Markdown 简报 |
 | GET | `/api/monitor/summary?days=7` | 耗时 / Token / 自愈率 / 错误分布 |
 
-所有接口都声明了响应模型（`backend/schemas.py`）与错误响应，OpenAPI 在 `/docs` 可查。
+所有接口都声明了响应模型（`backend/schemas.py`）与错误响应，OpenAPI 在 `http://127.0.0.1:8000/docs` 可查。
 
 ## 离线规则模式
 
-没有 `DEEPSEEK_API_KEY` 时自动进入 `mock` 模式：推荐问题、固定问法与常见自由提问仍可跑通（规则引擎把问题映射到 QuerySpec），页面顶部会明确标注「离线规则模式」。若 Key 存在但客户端初始化失败（例如凭证格式错误），服务不会崩溃，而是回退到离线模式并在 `/api/health` 的 `llm.fallback_reason` 说明原因。配置正确 Key 后自动切换到 DeepSeek，无需改代码。
+没有 `DEEPSEEK_API_KEY` 时自动进入 `mock` 模式：推荐问题、固定问法与常见自由提问仍可跑通（规则引擎把问题映射到 QuerySpec），页面顶部会明确标注「离线规则模式」。若 Key 存在但客户端初始化失败，服务不会崩溃，而是回退到离线模式并在 `/api/health` 的 `llm.fallback_reason` 说明原因。
 
 ## 测试
 
-```bash
-python -m pytest tests -q          # 后端 28 项：编译/守卫/锚点/契约/恢复/上传/HTTP/模型请求形状
-cd frontend && npm run lint        # ESLint + TypeScript
-cd frontend && npm test            # 前端：ChartSpec → ECharts option 映射
-cd frontend && npm run verify      # lint + test + build 一次跑完
+```powershell
+# 后端
+.venv\Scripts\python -m pytest tests -q      # 33 项
+
+# 前端
+cd frontend
+npm run lint        # ESLint
+npm run typecheck   # tsc --noEmit
+npm test            # Vitest + RTL，25 项
+npm run build       # Next 生产构建
+npm run verify      # lint + typecheck + test + build
+
+# 真实浏览器（先起 8000 + 3000；使用系统 Chrome）
+npm run e2e         # 4 条：核心闭环 / 刷新恢复 / 移动端 / 监控
+node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ```
 
-浏览器端快速走查（需要本机 Chrome，仅开发用）：
+重启恢复验证（后端）：
 
-```bash
-cd frontend && npm run e2e         # 首页 → 数据集 → 趋势 → KPI → 多轮 → SQL → 看板 → 监控 → 上传
-cd frontend && npm run responsive  # 390 / 768 / 1440 三档截图 + 横向溢出检查
-```
-
-重启恢复验证（手册「重要状态可恢复」）：
-
-```bash
-python scripts/verify_recovery.py before   # 建会话 + 跑一轮 + 造一个 running 轮次
+```powershell
+.venv\Scripts\python scripts/verify_recovery.py before
 # 重启 uvicorn
-python scripts/verify_recovery.py after    # 会话可续、running 变 interrupted、错误信封
+.venv\Scripts\python scripts/verify_recovery.py after
 ```
 
 `data/samples/渠道日报_样例.csv` 是一份可直接拖入体验上传路径的样例数据。
 
 ## 运行契约
 
-- **统一错误结构**：所有非 2xx 响应为 `{"error":{"code","message","details"}}`（含 422 参数校验）；堆栈只进服务端日志。
-- **SSE 事件**：`stage* → chart → insight →（notice 可选）→ done | error`，二者必居其一；`error` 使用同一错误结构。
-- **会话可恢复**：会话与上一版 `QuerySpec` 落 SQLite，服务重启后同一 `session_id` 仍可继续追问；重启时遗留的 `running` 轮次会被标记为 `interrupted`。
-- **状态受控**：`turns.status ∈ {running, ok, error, empty, interrupted}`，写库时校验。
+- **统一错误结构**：所有非 2xx 响应为 `{"error":{"code","message","details"}}`（含 422）；堆栈只进服务端日志。
+- **SSE 事件**：`stage* → chart → insight →（notice 可选）→ done | error`，二者必居其一；`error` 使用同一结构。
+- **会话可恢复**：会话与上一版 `QuerySpec` 落 SQLite；前端用 `?session=` + `/turns` 重建设对话。
+- **状态受控**：`turns.status ∈ {running, ok, error, empty, interrupted}`；客户端断开时标记 `interrupted`。
+- **时间锚点**：相对时间一律以数据集最大日期为准，禁止 `CURRENT_DATE/NOW`。
 
 ## 界面
 
 | 截图 | 说明 |
 |---|---|
 | `screens/01-home.png` | 数据集选择与上传 |
-| `screens/03-trend.png` | GMV 月度趋势（1,033,036 行，12 个月） |
-| `screens/04-kpi.png` | 指标卡 + 末月不完整口径提醒 |
-| `screens/05-multiturn.png` | 多轮下钻（「只看近三个月有复购的用户」） |
-| `screens/06-sql.png` | SQL 与明细抽屉 |
-| `screens/07-board.png` | 固定看板 |
+| `screens/03-trend.png` | GMV 月度趋势 + 阶段进度 + 洞察 |
+| `screens/06-sql.png` | SQL 与明细抽屉（原生 dialog，焦点可回收） |
+| `screens/07-board.png` | 固定看板（重算 / 导出 / 删除确认） |
 | `screens/08-monitor.png` | 耗时 / Token / 自愈率 |
-| `screens/09-upload.png` | 上传 CSV 后的字段概览与推荐问题 |
+| `screens/rwd-workbench-390.png` | 移动端：侧栏收进抽屉，核心流程可用 |
 
 ## 安全边界
 
 - 只允许单条 `SELECT`；表名白名单；禁用 `read_csv/read_parquet/attach/install/copy/pragma` 等函数；必须带 `LIMIT`；解析失败即拒绝（fail closed）。
 - 会话以**只读**方式打开模板库，并关闭 DuckDB 外部文件访问：`FROM 'x.csv'` 与 `ATTACH` 都会被引擎拒绝。
 - 上传文件仅存本地 `data/uploads/`，限制 50MB / 200 万行；每轮 SQL 均写审计。
-- 洞察中的数字会做**接地校验**：无法回溯到结果集的断言会被移除，而不是照发。
+- 洞察中的数字做**接地校验**：无法回溯到结果集的断言会被移除，而不是照发。
+- 前端不持有任何 API Key；Next 只做同源代理。
 
 ## 已知限制
 
-- **真实时延**：DeepSeek 模式下单轮 p50 ≈ 4.2s、p95 ≈ 9.2s（7 轮样本，含首轮冷启动；两次模型调用）；离线规则模式 0.1~0.2s。要压到 3s 内需做洞察流式或缓存，列入 v1.5。
-- **接地会移除模型的部分断言**：模型偶尔写结果集之外的派生数字，系统会删掉该条并加统一提示，这是刻意的取舍（不给无法回溯的数字）。
-- **Git 暂未初始化**：按你的要求暂缓提交；`.gitignore` 已覆盖 `.env`、`data/`、`screens/`、`node_modules/`、`.venv/`。
+- **真实时延**：DeepSeek 模式单轮 p50 ≈ 4.2s、p95 ≈ 9.2s（含首轮冷启动）；离线规则模式 0.1~0.2s。要压到 3s 内需洞察流式或缓存，列入 v1.5。
+- **接地会移除部分断言**：模型偶尔写结果集之外的派生数字，系统会删掉该条并加提示（刻意取舍）。
+- **未做登录鉴权**：本地单用户 MVP；上线前需补。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。
 - 客户画像是快照数据，不能做「近 N 天复购」这类窗口口径，只能用累计购买次数近似（会显式标注）。
 - 交易数据没有品类字段，商品维度只能用 `description` / `stock_code`。
 - 上传数据集只提供通用指标（行数、数值列求和/均值），业务口径需自行确认。
+
+## Git
+
+- 主分支：`feature/mvp-v1`（含标签 `v1.0-mvp`，Vite 版本可回退）
+- 前端迁移分支：`feature/frontend-nextjs`
+- `.gitignore` 已覆盖 `.env`、`data/`、`screens/`、`node_modules/`、`.venv/`、`.next/`
 
 ## 数据来源与许可
 
