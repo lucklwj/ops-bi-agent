@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param(
   [int]$BackendPort = 8000,
   [int]$FrontendPort = 3000,

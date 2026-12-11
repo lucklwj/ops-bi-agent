@@ -30,6 +30,8 @@ copy .env.example .env        # 填 DEEPSEEK_API_KEY；不填则离线规则模�
 
 # 2) 一键起前后端（首次会自动 npm install + next build）
 .\run.ps1
+# 若双击、或从 cmd 里运行，请用 run.cmd（Windows 默认把 .ps1 关联到记事本）
+# .\run.cmd
 # 前端 http://127.0.0.1:3000/workbench
 # API  http://127.0.0.1:8000/api/health（:8000 根路径会 307 到前端）
 ```
