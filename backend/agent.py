@@ -8,6 +8,7 @@ driven by real work, not a timer.
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
 from .validate import Issue, strip_ungrounded, validate_result
+
+LOG = logging.getLogger("bi.agent")
 
 
 @dataclass
@@ -149,7 +152,22 @@ def run_turn(
             result = ctx.duck.query(compiled.sql, SETTINGS.max_result_rows)
             ctx.store.audit(ctx.session_id, "run_sql", compiled.sql)
             break
-        except (SpecError, ValidationError, duckdb.Error, TypeError, ValueError, ModelError) as exc:
+        except TypeError as exc:
+            # A TypeError means our own code got an unexpected shape; retrying the
+            # model cannot fix it, so fail fast and keep the stack in the server log.
+            LOG.exception("internal TypeError while building the query")
+            message = "分析引擎内部错误（已记录日志），请换一种问法或稍后重试。"
+            yield record("plan", "拆解指标口径", "error", detail=message, error_code="INTERNAL")
+            persist("error", error=str(exc).splitlines()[0][:300], question=question)
+            yield {
+                "event": "error",
+                "data": {
+                    "error": {"code": "INTERNAL", "message": message},
+                    "suggestions": _suggestions(ctx.meta),
+                },
+            }
+            return
+        except (SpecError, ValidationError, duckdb.Error, ValueError, ModelError) as exc:
             if isinstance(exc, ModelError) and exc.code == "UNSUPPORTED_QUESTION":
                 yield record("plan", "拆解指标口径", "error", detail=str(exc), error_code=exc.code)
                 persist("error", error=str(exc), question=question)

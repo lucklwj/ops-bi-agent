@@ -260,7 +260,11 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         prev_start = prev_end - timedelta(days=span)
         first = _aggregate_block(resolved, refs, meta, where, period="current")
         prev_spec = resolved.model_copy(
-            update={"time": resolved.time.model_copy(update={"range": TimeRange(prev_start, prev_end)})}
+            update={
+                "time": resolved.time.model_copy(
+                    update={"range": TimeRange(start=prev_start, end=prev_end)}
+                )
+            }
         )
         prev_where = _where_parts(prev_spec, refs, meta)
         second = _aggregate_block(resolved, refs, meta, prev_where, period="previous")

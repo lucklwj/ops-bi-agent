@@ -130,7 +130,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 33 项
+.venv\Scripts\python -m pytest tests -q      # 34 项
 
 # 前端
 cd frontend

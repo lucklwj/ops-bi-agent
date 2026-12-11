@@ -79,6 +79,23 @@ def test_cancellation_filter_is_injected():
     assert "quantity > 0" in compiled.sql
 
 
+@pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
+def test_compare_period_uses_previous_window():
+    compiled, _ = compile_case(
+        "customer_personality",
+        {
+            "intent": "kpi",
+            "source": "customers",
+            "metrics": ["total_spend"],
+            "time": {"relative": "最近一个月", "grain": "month"},
+            "compare": True,
+        },
+    )
+    assert "UNION ALL" in compiled.sql
+    assert "'current'" in compiled.sql
+    assert "'previous'" in compiled.sql
+
+
 @pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
 def test_trend_orders_by_period():
     compiled, _ = compile_case(
