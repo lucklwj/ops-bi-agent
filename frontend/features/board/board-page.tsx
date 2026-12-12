@@ -60,6 +60,7 @@ export default function BoardPage() {
                 sql: result.sql,
                 chart: result.chart,
                 result: { columns: result.columns, rows: result.rows },
+                insight: null,
               }
             : item,
         ),

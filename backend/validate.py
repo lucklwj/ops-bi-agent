@@ -23,6 +23,19 @@ NUMBER_RE = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
 DATE_LIKE_RE = re.compile(r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?")
 # "前 20 国家", "第 3 名", "Top 10" are ordinals, not measured values.
 STRUCTURAL_RE = re.compile(r"(?:前|第|Top|TOP|top)\s*\d+")
+FIELD_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _mentions_field(field: str, texts: list[str]) -> bool:
+    """Exact token match, so `id` does not collide with `customer_id`."""
+    if not field:
+        return False
+    if field.isascii():
+        tokens: set[str] = set()
+        for text in texts:
+            tokens.update(FIELD_TOKEN_RE.findall(text or ""))
+        return field in tokens
+    return any(field in (text or "") for text in texts)
 
 
 def _numbers_in(text: str) -> list[str]:
@@ -106,7 +119,8 @@ def validate_result(
                 expression = metric.expression()
             except Exception:  # noqa: BLE001
                 continue
-            if flt.field in expression:
+            texts = [expression, *metric.required_where]
+            if _mentions_field(flt.field, texts):
                 issues.append(
                     Issue(
                         "warning",

@@ -46,7 +46,7 @@ describe("buildChartOption", () => {
     expect(series[0].markLine.data[0].yAxis).toBe(10);
   });
 
-  it("formats month periods with the month label", () => {
+  it("formats month periods while keeping raw axis values for tooltips", () => {
     const option = buildChartOption(
       { ...base, type: "line", x: "period", labels: { period: "期间" } },
       ["period", "orders"],
@@ -55,7 +55,17 @@ describe("buildChartOption", () => {
         ["2011-02-01 00:00:00", 20],
       ],
     );
-    expect((option!.xAxis as any).data).toEqual(["1月", "2月"]);
+    expect((option!.xAxis as any).data).toEqual([
+      "2011-01-01 00:00:00",
+      "2011-02-01 00:00:00",
+    ]);
+    const formatter = (option!.xAxis as any).axisLabel.formatter;
+    expect(formatter("2011-01-01 00:00:00")).toBe("1月");
+
+    const html = (option!.tooltip as any).formatter([
+      { axisValue: "2011-01-01 00:00:00", seriesName: "订单数", value: 10, marker: "" },
+    ]);
+    expect(html).toContain("2011-01");
   });
 
   it("keeps day-level labels when the query grain is day", () => {
@@ -67,7 +77,9 @@ describe("buildChartOption", () => {
         ["2011-12-02 00:00:00", 20],
       ],
     );
-    expect((option!.xAxis as any).data).toEqual(["12/1", "12/2"]);
+    const formatter = (option!.xAxis as any).axisLabel.formatter;
+    expect(formatter("2011-12-01 00:00:00")).toBe("12/1");
+    expect(formatter("2011-12-02 00:00:00")).toBe("12/2");
   });
 
   it("keeps year-level labels when the query grain is year", () => {
@@ -79,7 +91,33 @@ describe("buildChartOption", () => {
         ["2012-01-01 00:00:00", 20],
       ],
     );
-    expect((option!.xAxis as any).data).toEqual(["2011", "2012"]);
+    const formatter = (option!.xAxis as any).axisLabel.formatter;
+    expect(formatter("2011-01-01 00:00:00")).toBe("2011");
+    expect(formatter("2012-01-01 00:00:00")).toBe("2012");
+  });
+
+  it("does not fold a real date dimension into the range grain", () => {
+    const option = buildChartOption(
+      {
+        ...base,
+        type: "bar",
+        x: "order_date",
+        grain: "month",
+        labels: { order_date: "下单日期" },
+      },
+      ["order_date", "orders"],
+      [
+        ["2011-12-01 00:00:00", 10],
+        ["2011-12-02 00:00:00", 20],
+      ],
+    );
+    expect((option!.xAxis as any).data).toEqual([
+      "2011-12-01 00:00:00",
+      "2011-12-02 00:00:00",
+    ]);
+    const formatter = (option!.xAxis as any).axisLabel.formatter;
+    expect(formatter("2011-12-01 00:00:00")).toBe("2011-12-01");
+    expect(formatter("2011-12-02 00:00:00")).toBe("2011-12-02");
   });
 
   it("pivots compare rows into current/previous series", () => {

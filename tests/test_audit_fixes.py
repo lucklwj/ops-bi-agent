@@ -11,7 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import api as api_module
-from backend.agent import TurnContext, run_turn
+from backend import uploads as uploads_module
+from backend.agent import TurnContext, _narrow_incompatible_metrics, run_turn
 from backend.app import app
 from backend.charts import build_chart
 from backend.compile import SpecError, compile_spec, resolve_spec
@@ -21,7 +22,9 @@ from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
 from backend.metadata import DatasetRegistry, describe_meta
 from backend.models import DatasetMeta, MetricRef, QuerySpec, ResultSet
 from backend.store import STORE, Store
-from backend.uploads import is_upload_id, load_upload, save_upload
+from backend.sqlguard import allowed_tables_for, guard_sql
+from backend.uploads import UploadError, is_upload_id, load_upload, save_upload
+from backend.validate import validate_result
 
 REGISTRY = DatasetRegistry()
 
@@ -202,6 +205,35 @@ def test_compare_chart_uses_period_series_and_grain():
     assert chart.series == "period"
     assert chart.x == "country"
     assert chart.grain == "month"
+    assert chart.labels["current"] == "本期"
+    assert chart.labels["previous"] == "上期"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_compare_top_n_ranks_by_current_metric():
+    payload = {
+        "intent": "breakdown",
+        "source": "order_items",
+        "metrics": ["gmv"],
+        "dimensions": ["country"],
+        "time": {"relative": "近1个月", "grain": "month"},
+        "compare": True,
+        "limit": 3,
+    }
+    compiled, _resolved, meta, _metrics = compile_case("online_retail_ii", payload)
+    top_payload = {**payload, "compare": False}
+    top_compiled, _resolved_top, _meta_top, _metrics_top = compile_case("online_retail_ii", top_payload)
+    assert guard_sql(compiled.sql, allowed_tables_for(meta)).ok
+    duck = DuckSession(REGISTRY.template_path("online_retail_ii"), read_only=True)
+    try:
+        compared = duck.query(compiled.sql)
+        top = duck.query(top_compiled.sql)
+    finally:
+        duck.close()
+    countries = {row[0] for row in compared.rows}
+    assert len(countries) == 3
+    assert countries == {row[0] for row in top.rows}
+    assert len(compared.rows) == 6
 
 
 @pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
@@ -327,6 +359,22 @@ def test_incompatible_metrics_are_narrowed_not_fatal():
     assert done["status"] == "ok"
     assert chart["chart"]["y"] == ["gmv"]
     assert "口径" in (plan_done.get("detail") or "")
+    assert any("口径" in assumption for assumption in chart["spec"]["assumptions"])
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert any("口径" in caveat for caveat in insight["caveats"])
+
+
+def test_narrowing_ignores_required_where_order():
+    first = MetricRef(
+        id="a", name="A", source="upload", kind="simple", expr="SUM(x)", required_where=["x > 0", "y > 0"]
+    )
+    second = MetricRef(
+        id="b", name="B", source="upload", kind="simple", expr="SUM(y)", required_where=["y > 0", "x > 0"]
+    )
+    spec = QuerySpec(dataset_id="up_x", source="upload", intent="kpi", metrics=["a", "b"])
+    narrowed, notes = _narrow_incompatible_metrics(spec, {"a": first, "b": second})
+    assert narrowed.metrics == ["a", "b"]
+    assert notes == []
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +440,34 @@ def test_upload_dt_column_is_parsed_as_date():
     meta = result["meta"]
     assert meta.time_field == "dt"
     assert meta.anchor == date(2024, 1, 2)
+
+
+def test_validate_content_tolerates_split_multibyte_character():
+    head = b"a" * 8191 + "中".encode("utf-8")[:2]
+    uploads_module._validate_content(head, ".csv")  # must not raise
+    gbk_head = b"a" * 8191 + "中".encode("gbk")[:1]
+    uploads_module._validate_content(gbk_head, ".csv")  # must not raise
+
+
+def test_upload_rejection_leaves_no_directory():
+    before = {path.name for path in uploads_module.UPLOAD_ROOT.glob("up_*")}
+    with pytest.raises(UploadError):
+        save_upload("binary.csv", b"\x00\x01\x02")
+    after = {path.name for path in uploads_module.UPLOAD_ROOT.glob("up_*")}
+    assert after == before
+
+
+def test_upload_parse_failure_removes_folder(monkeypatch):
+    before = {path.name for path in uploads_module.UPLOAD_ROOT.glob("up_*")}
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("parse failed")
+
+    monkeypatch.setattr(uploads_module, "_finalize_upload", boom)
+    with pytest.raises(RuntimeError):
+        save_upload("ok.csv", b"a,b\n1,2\n")
+    after = {path.name for path in uploads_module.UPLOAD_ROOT.glob("up_*")}
+    assert after == before
 
 
 @pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
@@ -511,6 +587,20 @@ def test_active_turn_is_not_evicted_and_blocks_a_second_turn():
     assert session.begin_turn() is True
 
 
+def test_capacity_eviction_skips_active_sessions():
+    state = api_module.AppState(registry=REGISTRY, llm=MockLLM(), ttl_seconds=60, max_sessions=1)
+    active_duck, idle_duck = _DummyDuck(), _DummyDuck()
+    active = _dummy_session("active", active_duck)
+    assert active.begin_turn() is True
+    idle = _dummy_session("idle", idle_duck)
+    state.touch(active)
+    state.touch(idle)
+    state.evict()
+    assert "active" in state.sessions
+    assert active_duck.closed is False
+    assert idle_duck.closed is True
+
+
 # ---------------------------------------------------------------------------
 # HTTP: traversal, concurrent turn, pin/refresh persistence
 # ---------------------------------------------------------------------------
@@ -589,3 +679,75 @@ def test_refresh_persists_new_sql_and_pin_requires_ok_turn(client: TestClient):
     STORE.update_card(card["card_id"], spec={"bad": True})
     invalid = client.post(f"/api/boards/{card['card_id']}/refresh")
     assert invalid.status_code in {409, 422}
+
+    stored = next(
+        item for item in client.get("/api/boards").json()["cards"] if item["card_id"] == card["card_id"]
+    )
+    assert stored["insight"] is None
+
+    STORE.update_card(
+        card["card_id"],
+        result={"columns": ["name"], "rows": [["a|b\nc"]]},
+        chart={"type": "table", "x": None, "y": ["name"], "labels": {"name": "名称"}},
+    )
+    export = client.get(f"/api/boards/{card['card_id']}/export.md")
+    assert "a\\|b c" in export.text
+
+
+def test_filter_overlap_uses_tokens_and_required_where():
+    metric = MetricRef(
+        id="gmv",
+        name="GMV",
+        source="order_items",
+        kind="simple",
+        expr="SUM(line_revenue)",
+        required_where=["quantity > 0", "NOT is_cancelled"],
+    )
+    overlapping = QuerySpec(
+        dataset_id="d",
+        source="order_items",
+        intent="kpi",
+        metrics=["gmv"],
+        filters=[{"field": "is_cancelled", "op": "eq", "value": True}],
+    )
+    result = ResultSet(columns=["gmv"], rows=[[1.0]], row_count=1)
+    codes = {issue.code for issue in validate_result(overlapping, [metric], result)}
+    assert "FILTER_OVERLAPS_METRIC" in codes
+
+    unrelated = QuerySpec(
+        dataset_id="d",
+        source="order_items",
+        intent="kpi",
+        metrics=["gmv"],
+        filters=[{"field": "country", "op": "eq", "value": "United Kingdom"}],
+    )
+    assert not any(
+        issue.code == "FILTER_OVERLAPS_METRIC" for issue in validate_result(unrelated, [metric], result)
+    )
+
+    customer_metric = MetricRef(
+        id="count_id", name="客户数", source="order_items", kind="simple", expr="SUM(customer_id)"
+    )
+    short_field = QuerySpec(
+        dataset_id="d",
+        source="order_items",
+        intent="kpi",
+        metrics=["count_id"],
+        filters=[{"field": "id", "op": "gt", "value": 0}],
+    )
+    assert not any(
+        issue.code == "FILTER_OVERLAPS_METRIC"
+        for issue in validate_result(short_field, [customer_metric], result)
+    )
+
+
+def test_ratio_expression_is_parenthesized():
+    metric = MetricRef(
+        id="mix",
+        name="混合比率",
+        source="order_items",
+        kind="ratio",
+        numerator="SUM(a) + SUM(b)",
+        denominator="SUM(c) - SUM(d)",
+    )
+    assert metric.expression() == "(SUM(a) + SUM(b)) / (SUM(c) - SUM(d))"

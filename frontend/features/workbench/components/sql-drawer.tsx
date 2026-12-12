@@ -11,6 +11,7 @@ interface SpecShape {
   metrics?: string[];
   dimensions?: string[];
   filters?: Array<{ field: string; op: string; value: unknown }>;
+  assumptions?: string[];
   time?: { range?: { start?: string; end?: string }; relative?: string; grain?: string };
 }
 
@@ -77,6 +78,14 @@ export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: ()
                 className="rounded-full border border-line bg-surface-muted px-2 py-0.5 text-[11.5px]"
               >
                 过滤 · {filter.field} {filter.op} {filter.value === null ? "" : String(filter.value)}
+              </span>
+            ))}
+            {(spec.assumptions ?? []).map((assumption, index) => (
+              <span
+                key={`assumption-${index}`}
+                className="rounded-full border border-[#fde68a] bg-warning-soft px-2 py-0.5 text-[11.5px] text-warning"
+              >
+                说明 · {assumption}
               </span>
             ))}
           </div>

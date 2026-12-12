@@ -10,6 +10,15 @@ import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { downloadBrief } from "@/features/workbench/export";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
+function chartAssumptions(turn: UiTurn): string[] {
+  const raw = turn.chart?.spec?.assumptions;
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set(
+    raw.filter((item): item is string => typeof item === "string" && item.trim() !== ""),
+  );
+  return Array.from(unique).slice(0, 5);
+}
+
 export function ChatTurn({
   turn,
   onAsk,
@@ -27,6 +36,7 @@ export function ChatTurn({
 }) {
   const waiting = turn.status === "submitting" && !turn.chart;
   const hasResult = Boolean(turn.chart);
+  const assumptions = chartAssumptions(turn);
 
   return (
     <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
@@ -77,7 +87,7 @@ export function ChatTurn({
             </div>
           ) : null}
 
-          {turn.notice && !turn.chart ? (
+          {turn.notice && !turn.chart && turn.status !== "empty" ? (
             <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
               {turn.notice.text}
             </p>
@@ -87,7 +97,13 @@ export function ChatTurn({
             <ChartCard chart={turn.chart.chart} columns={turn.chart.columns} rows={turn.chart.rows} />
           ) : null}
 
-          {!turn.chart && !turn.error && (turn.status === "succeeded" || turn.status === "empty") && onLoad ? (
+          {assumptions.length ? (
+            <p className="text-[11.5px] leading-relaxed text-muted">
+              口径说明：{assumptions.join("；")}
+            </p>
+          ) : null}
+
+          {turn.status === "succeeded" && !turn.chart && onLoad ? (
             <Button onClick={() => onLoad(turn)}>加载历史结果</Button>
           ) : null}
 

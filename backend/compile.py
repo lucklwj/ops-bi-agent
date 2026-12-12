@@ -293,8 +293,30 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         )
         prev_where = _where_parts(prev_spec, refs, meta)
         second = _aggregate_block(resolved, refs, meta, prev_where, period="previous")
-        order = ", ".join([_quote(dimension) for dimension in resolved.dimensions] + ['"period"'])
-        sql = f"{first}\nUNION ALL\n{second}\nORDER BY {order}\nLIMIT {limit * 2}"
+        if resolved.dimensions:
+            # Rank groups by this-period value, otherwise LIMIT truncates alphabetically.
+            dims_sql = ", ".join(_quote(dimension) for dimension in resolved.dimensions)
+            metric_sql = _quote(resolved.metrics[0])
+            join = " AND ".join(
+                f"r.{_quote(dimension)} = t.{_quote(dimension)}" for dimension in resolved.dimensions
+            )
+            sql = (
+                "WITH this_period AS (\n"
+                + first
+                + "\n),\nprevious_period AS (\n"
+                + second
+                + "\n),\n"
+                + f"ranked_groups AS (SELECT {dims_sql} FROM this_period "
+                + f"ORDER BY {metric_sql} DESC NULLS LAST LIMIT {limit})\n"
+                + f"SELECT * FROM this_period t WHERE EXISTS "
+                + f"(SELECT 1 FROM ranked_groups r WHERE {join})\n"
+                + "UNION ALL\n"
+                + f"SELECT * FROM previous_period t WHERE EXISTS "
+                + f"(SELECT 1 FROM ranked_groups r WHERE {join})\n"
+                + f'ORDER BY {dims_sql}, "period"\nLIMIT {limit * 2}'
+            )
+        else:
+            sql = f"{first}\nUNION ALL\n{second}\nORDER BY \"period\"\nLIMIT {limit * 2}"
         return CompiledQuery(
             sql=sql,
             columns=resolved.dimensions + ["period"] + resolved.metrics,

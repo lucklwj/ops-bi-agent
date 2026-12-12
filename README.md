@@ -131,13 +131,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 59 项
+.venv\Scripts\python -m pytest tests -q      # 67 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，37 项
+npm test            # Vitest + RTL，41 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 

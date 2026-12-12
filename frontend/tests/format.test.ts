@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { escapeHtml, formatPeriod, formatPeriodFull } from "@/lib/format";
+import { markdownCell } from "@/features/workbench/export";
 
 describe("formatPeriod", () => {
   it("formats month periods", () => {
@@ -36,5 +37,13 @@ describe("escapeHtml", () => {
     expect(escapeHtml('<img src=x onerror="alert(1)">')).toBe(
       "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;",
     );
+  });
+});
+
+describe("markdownCell", () => {
+  it("escapes pipes and newlines in export tables", () => {
+    expect(markdownCell("a|b\nc")).toBe("a\\|b c");
+    expect(markdownCell("x\\y")).toBe("x\\\\y");
+    expect(markdownCell(null)).toBe("");
   });
 });

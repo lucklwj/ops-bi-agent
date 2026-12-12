@@ -253,7 +253,7 @@ class MetricRef(BaseModel):
 
     def expression(self) -> str:
         if self.kind == "ratio":
-            return f"{self.numerator} / {self.denominator}"
+            return f"({self.numerator}) / ({self.denominator})"
         if not self.expr:
             raise ValueError(f"metric {self.id} has neither expr nor numerator/denominator")
         return self.expr

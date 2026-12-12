@@ -394,6 +394,9 @@ class MockLLM:
             headline = f"已返回 {result.row_count} 行结果"
 
         caveats = [caveat for metric in metrics for caveat in metric.caveats]
+        for assumption in spec.assumptions:
+            if assumption and assumption not in caveats:
+                caveats.append(assumption)
         for issue in issues:
             if getattr(issue, "level", "") == "warning":
                 caveats.append(getattr(issue, "message", ""))
@@ -403,7 +406,7 @@ class MockLLM:
         payload = {
             "headline": headline or "已生成图表，详见下方数据",
             "bullets": bullets[:3],
-            "caveats": caveats[:4],
+            "caveats": caveats[:6],
             "next_suggestions": self._next_suggestions(meta, spec),
         }
         return LLMResult(payload, model="mock", notes=["离线规则模式：洞察由结果集直接生成"])

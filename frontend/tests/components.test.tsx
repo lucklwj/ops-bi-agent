@@ -6,6 +6,9 @@ import { ErrorState } from "@/components/ui/error-state";
 import { Dialog } from "@/components/ui/dialog";
 import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { Composer } from "@/features/workbench/components/composer";
+import { ChatTurn } from "@/features/workbench/components/chat-turn";
+import type { ChartPayload } from "@/lib/api/types";
+import type { UiTurn } from "@/lib/state/turn-machine";
 
 describe("state components", () => {
   it("renders an empty state with a call to action", () => {
@@ -107,5 +110,62 @@ describe("dialog ids", () => {
     for (const id of ids) {
       expect(document.getElementById(id as string)).toBeInTheDocument();
     }
+  });
+});
+
+const handlers = {
+  onAsk: () => {},
+  onOpenSql: () => {},
+  onPin: () => {},
+  onFeedback: () => {},
+};
+
+describe("ChatTurn", () => {
+  it("shows one neutral empty message and no load button", () => {
+    const text = "当前条件下没有数据；可以放宽时间范围、去掉过滤条件或换个维度再看。";
+    const turn: UiTurn = {
+      id: "empty-1",
+      question: "条件太窄",
+      status: "empty",
+      stages: [],
+      notice: { level: "warning", text },
+    };
+    const onLoad = vi.fn();
+    render(<ChatTurn turn={turn} onLoad={onLoad} {...handlers} />);
+    expect(screen.getAllByText(text)).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "加载历史结果" })).toBeNull();
+  });
+
+  it("renders the assumptions of the resolved spec", () => {
+    const chart: ChartPayload = {
+      turn_id: "t2",
+      chart: {
+        type: "table",
+        x: null,
+        y: ["gmv"],
+        series: null,
+        title: "对比",
+        number_format: { gmv: "currency" },
+        labels: { gmv: "GMV" },
+        unit: null,
+        note: null,
+      },
+      columns: ["period", "gmv"],
+      rows: [["current", 1]],
+      row_count: 1,
+      truncated: false,
+      sql: "SELECT 1",
+      spec: { assumptions: ["指标口径不一致，已保留与主指标同口径的 gmv"] },
+      metric_names: ["GMV"],
+    };
+    const turn: UiTurn = {
+      id: "t2",
+      question: "对比",
+      status: "succeeded",
+      stages: [],
+      chart,
+    };
+    render(<ChatTurn turn={turn} {...handlers} />);
+    expect(screen.getByText(/口径说明/)).toHaveTextContent("已保留与主指标同口径");
   });
 });

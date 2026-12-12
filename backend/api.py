@@ -98,7 +98,18 @@ class AppState:
                     self.sessions.pop(session_id, None)
                     session.duck.close()
             while len(self.sessions) > self.max_sessions:
-                _, session = self.sessions.popitem(last=False)
+                victim = next(
+                    (
+                        (session_id, session)
+                        for session_id, session in self.sessions.items()
+                        if not session.active_turn
+                    ),
+                    None,
+                )
+                if victim is None:
+                    break
+                session_id, session = victim
+                self.sessions.pop(session_id, None)
                 session.duck.close()
 
     def close(self) -> None:
@@ -230,7 +241,8 @@ def _resolve_dataset(dataset_id: str) -> tuple[DatasetMeta, dict[str, MetricRef]
 def _load_session(session_id: str) -> SessionState | None:
     """Memory first, then rebuild from SQLite so a restart does not lose the conversation."""
     state = get_state()
-    session = state.sessions.get(session_id)
+    with state.lock:
+        session = state.sessions.get(session_id)
     if session is not None:
         state.touch(session)
         return session
@@ -594,6 +606,7 @@ def refresh_card(card_id: str) -> dict[str, Any]:
         sql=compiled.sql,
         chart=chart.model_dump(mode="json"),
         result={"columns": result.columns, "rows": result.rows},
+        insight=None,
     )
     return {
         "card_id": card_id,
@@ -604,6 +617,18 @@ def refresh_card(card_id: str) -> dict[str, Any]:
         "chart": chart.model_dump(mode="json"),
         "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
     }
+
+
+def _md_cell(value: Any) -> str:
+    """Keep Markdown table cells on one line and prevent `|` from splitting columns."""
+    text = "" if value is None else str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+    )
 
 
 @ROUTER.get("/boards/{card_id}/export.md", response_class=PlainTextResponse)
@@ -634,11 +659,11 @@ def export_card(card_id: str) -> PlainTextResponse:
         lines.append("")
     if columns and rows:
         labels = chart.get("labels", {})
-        header = "| " + " | ".join(labels.get(column, column) for column in columns) + " |"
+        header = "| " + " | ".join(_md_cell(labels.get(column, column)) for column in columns) + " |"
         divider = "|" + "|".join(["---"] * len(columns)) + "|"
         lines.extend(["## 数据", "", header, divider])
         for row in rows:
-            lines.append("| " + " | ".join("" if cell is None else str(cell) for cell in row) + " |")
+            lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
         lines.append("")
     if card.get("sql"):
         lines.extend(["## SQL（只读）", "", "```sql", card["sql"], "```", ""])

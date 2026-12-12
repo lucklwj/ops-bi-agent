@@ -39,7 +39,11 @@ export function buildChartOption(
   const kindFor = (metric: string) => chart.number_format[metric] ?? "number";
   const grain: TimeGrain | null =
     chart.grain ?? (chart.x === "period" ? "month" : null);
-  const timeAxis = Boolean(grain) && (chart.x === "period" || /date|month|period/i.test(chart.x ?? ""));
+  // Only the synthesized period column is grain-formatted. A real date dimension
+  // (e.g. order_date) must keep its day-level values even when a monthly range is set.
+  const periodAxis = chart.x === "period" && Boolean(grain);
+  const dateDimension =
+    !periodAxis && /^\d{4}-\d{2}-\d{2}/.test(String(rows[0][xIndex] ?? ""));
   const years = new Set(
     rows
       .map((row) => String(row[xIndex] ?? "").slice(0, 4))
@@ -148,9 +152,7 @@ export function buildChartOption(
     }
   }
 
-  const axisData = timeAxis && grain
-    ? categoriesRaw.map((category) => formatPeriod(category, grain, sameYear))
-    : categoriesRaw;
+  const axisData = categoriesRaw;
 
   return {
     color: PALETTE,
@@ -161,7 +163,12 @@ export function buildChartOption(
       formatter: (params: any) => {
         const items = Array.isArray(params) ? params : [params];
         const rawHead = items[0]?.axisValue ?? items[0]?.name ?? "";
-        const head = timeAxis && grain ? formatPeriodFull(rawHead, grain) : String(rawHead);
+        const head =
+          periodAxis && grain
+            ? formatPeriodFull(rawHead, grain)
+            : dateDimension
+              ? formatPeriodFull(rawHead, "day")
+              : String(rawHead);
         const lines = items.map((item: any) => {
           const metric = metricBySeries.get(item.seriesName) ?? "";
           return `${item.marker}${escapeHtml(item.seriesName)}: <b>${escapeHtml(
@@ -185,7 +192,12 @@ export function buildChartOption(
         fontSize: 11,
         hideOverlap: true,
         interval: axisData.length > 14 ? Math.floor(axisData.length / 10) : 0,
-        rotate: !timeAxis && categoriesRaw.some((item) => item.length > 10) ? 24 : 0,
+        rotate: !periodAxis && !dateDimension && categoriesRaw.some((item) => item.length > 10) ? 24 : 0,
+        formatter: (value: string) => {
+          if (periodAxis && grain) return formatPeriod(value, grain, sameYear);
+          if (dateDimension) return formatPeriodFull(value, "day");
+          return value;
+        },
       },
     },
     yAxis: {

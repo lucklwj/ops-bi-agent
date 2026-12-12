@@ -28,7 +28,9 @@ def _labels(meta: DatasetMeta, metrics: list[MetricRef], columns: list[str]) -> 
     labels.update(VIEW_LABELS)
     for metric in metrics:
         labels[metric.id] = metric.name
-    return {column: labels.get(column, column) for column in columns}
+    for column in columns:
+        labels.setdefault(column, column)
+    return labels
 
 
 def build_chart(

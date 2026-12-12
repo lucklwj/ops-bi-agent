@@ -291,11 +291,16 @@ class Store:
     def update_card(self, card_id: str, **fields: Any) -> None:
         """Persist a refreshed snapshot so reload/export see the same result."""
         allowed = {"title", "spec", "sql", "chart", "insight", "result"}
+        json_fields = {"spec", "chart", "insight", "result"}
         encoded: dict[str, Any] = {}
         for key, value in fields.items():
-            if key not in allowed or value is None:
+            if key not in allowed:
                 continue
-            encoded[key] = json.dumps(value, ensure_ascii=False) if key in {"spec", "chart", "insight", "result"} else value
+            if key in json_fields:
+                # None is stored as JSON null so a refresh can drop a stale insight.
+                encoded[key] = json.dumps(value, ensure_ascii=False)
+            elif value is not None:
+                encoded[key] = value
         if not encoded:
             return
         assignments = ", ".join(f"{key} = ?" for key in encoded)

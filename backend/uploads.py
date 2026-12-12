@@ -8,6 +8,7 @@ built-in datasets.
 
 from __future__ import annotations
 
+import codecs
 import json
 import re
 import shutil
@@ -98,7 +99,8 @@ def _validate_content(payload: bytes, suffix: str) -> None:
     decoded = False
     for encoding in ("utf-8", "gbk"):
         try:
-            head.decode(encoding)
+            # final=False tolerates a multi-byte character cut at the 8KB boundary.
+            codecs.getincrementaldecoder(encoding)().decode(head, final=False)
             decoded = True
             break
         except UnicodeDecodeError:
@@ -311,11 +313,16 @@ def _generic_meta(
     return meta, metrics
 
 
-def _prepare_upload(raw_name: str) -> tuple[str, Path, str, str]:
-    original = Path(raw_name or "upload.csv")
-    suffix = original.suffix.lower() or ".csv"
+def _suffix_for(raw_name: str) -> str:
+    suffix = Path(raw_name or "upload.csv").suffix.lower() or ".csv"
     if suffix not in ALLOWED_SUFFIXES:
         raise UploadError("只支持 CSV / TSV / XLSX 文件")
+    return suffix
+
+
+def _prepare_upload(raw_name: str) -> tuple[str, Path, str, str]:
+    original = Path(raw_name or "upload.csv")
+    suffix = _suffix_for(original.name)
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     upload_id = "up_" + uuid.uuid4().hex[:8]
     folder = UPLOAD_ROOT / upload_id
@@ -372,11 +379,16 @@ def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
         raise UploadError("文件为空")
     if len(payload) > SETTINGS.max_upload_mb * 1024 * 1024:
         raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
-    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    suffix = _suffix_for(raw_name)
     _validate_content(payload, suffix)
-    raw_path = folder / f"raw{suffix}"
-    raw_path.write_bytes(payload)
-    return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    try:
+        raw_path = folder / f"raw{suffix}"
+        raw_path.write_bytes(payload)
+        return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def save_upload_file(raw_name: str, source: Path) -> dict[str, Any]:
@@ -386,13 +398,18 @@ def save_upload_file(raw_name: str, source: Path) -> dict[str, Any]:
         raise UploadError("文件为空")
     if size > SETTINGS.max_upload_mb * 1024 * 1024:
         raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
-    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    suffix = _suffix_for(raw_name)
     with source.open("rb") as handle:
         head = handle.read(8192)
     _validate_content(head, suffix)
-    raw_path = folder / f"raw{suffix}"
-    shutil.move(str(source), raw_path)
-    return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    try:
+        raw_path = folder / f"raw{suffix}"
+        shutil.move(str(source), raw_path)
+        return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def load_upload(upload_id: str) -> dict[str, Any] | None:

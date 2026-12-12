@@ -54,11 +54,12 @@ def _narrow_incompatible_metrics(
     known = [metric_id for metric_id in spec.metrics if metric_id in metrics]
     if len(known) <= 1:
         return spec, []
-    base = tuple(metrics[known[0]].required_where)
+    base = tuple(sorted(metrics[known[0]].required_where))
     compatible = [
         metric_id
         for metric_id in spec.metrics
-        if metric_id in metrics and tuple(metrics[metric_id].required_where) == base
+        if metric_id in metrics
+        and tuple(sorted(metrics[metric_id].required_where)) == base
     ]
     dropped = [metric_id for metric_id in spec.metrics if metric_id not in compatible]
     if not dropped:

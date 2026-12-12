@@ -224,8 +224,10 @@ export default function WorkbenchPage() {
         updateTurn(id, (turn) => applyError(turn, { code: appError.code, message: appError.userMessage }));
       }
     } finally {
-      abortRef.current = null;
-      setBusy(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setBusy(false);
+      }
       updateTurn(id, (turn) =>
         TERMINAL.has(turn.status)
           ? turn
