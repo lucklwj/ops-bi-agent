@@ -10,4 +10,10 @@ if %errorlevel%==0 (
 ) else (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1" %*
 )
-exit /b %errorlevel%
+set "EXITCODE=%errorlevel%"
+if not "%EXITCODE%"=="0" (
+  echo.
+  echo [run.cmd] Startup failed with exit code %EXITCODE%. See errors above.
+  pause
+)
+exit /b %EXITCODE%
