@@ -264,6 +264,7 @@ class ChartSpec(BaseModel):
     x: str | None = None
     y: list[str] = Field(default_factory=list)
     series: str | None = None
+    grain: Literal["day", "week", "month", "quarter", "year"] | None = None
     title: str | None = None
     number_format: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, str] = Field(default_factory=dict)

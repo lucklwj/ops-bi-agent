@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -24,6 +25,24 @@ from .models import DatasetMeta, MetricRef
 from .prepare import _column_profile
 
 UPLOAD_ROOT = SETTINGS.data_dir / "uploads"
+UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8}$")
+ALLOWED_SUFFIXES = {".csv", ".tsv", ".txt", ".xlsx", ".xls"}
+TIME_NAME_EXACT = {"date", "dt", "time", "日期", "时间", "月份"}
+
+
+def is_upload_id(value: str) -> bool:
+    return bool(UPLOAD_ID_RE.fullmatch(value or ""))
+
+
+def _is_time_name(name: str) -> bool:
+    """True for date-like headers, without substring false positives like update."""
+    value = (name or "").strip()
+    lowered = value.lower()
+    if lowered in TIME_NAME_EXACT:
+        return True
+    if re.search(r"(_date|_dt|_time)$", lowered):
+        return True
+    return bool(re.search(r"(日期|时间|月份)$", value))
 
 
 class UploadError(ValueError):
@@ -121,7 +140,7 @@ def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
     for name, dtype in frame.schema.items():
         if dtype in (pl.Date, pl.Datetime) or dtype.is_temporal():
             continue
-        if name in {"date", "dt", "time", "日期", "时间", "月份"} or re.search(r"(日期|时间|date|time)$", name):
+        if _is_time_name(name):
             casts.append(pl.col(name).cast(pl.Utf8, strict=False).alias(name))
         elif dtype.is_numeric():
             casts.append(pl.col(name).cast(pl.Float64, strict=False).alias(name))
@@ -131,15 +150,18 @@ def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
 
     for name in list(frame.columns):
         dtype = frame.schema[name]
-        if dtype == pl.Utf8 and re.search(r"(日期|时间|date|time)", name):
+        if dtype == pl.Utf8 and _is_time_name(name):
+            text = pl.col(name)
+            # "月份" is often YYYY-MM; append a day so it can become a real date.
+            normalized = pl.when(text.str.contains(r"^\d{4}-\d{2}$")).then(text + "-01").otherwise(text)
             parsed = frame.select(
                 pl.coalesce(
                     [
-                        pl.col(name).str.strptime(pl.Datetime, "%Y-%m-%d %H:%M:%S", strict=False),
-                        pl.col(name).str.strptime(pl.Datetime, "%Y-%m-%d", strict=False),
-                        pl.col(name).str.strptime(pl.Datetime, "%Y/%m/%d", strict=False),
-                        pl.col(name).str.strptime(pl.Datetime, "%d/%m/%Y", strict=False),
-                        pl.col(name).str.strptime(pl.Datetime, "%Y%m%d", strict=False),
+                        normalized.str.strptime(pl.Datetime, "%Y-%m-%d %H:%M:%S", strict=False),
+                        normalized.str.strptime(pl.Datetime, "%Y-%m-%d", strict=False),
+                        normalized.str.strptime(pl.Datetime, "%Y/%m/%d", strict=False),
+                        normalized.str.strptime(pl.Datetime, "%d/%m/%Y", strict=False),
+                        normalized.str.strptime(pl.Datetime, "%Y%m%d", strict=False),
                     ]
                 ).alias(name)
             )[name]
@@ -162,7 +184,7 @@ def _generic_meta(
     numeric = [
         column
         for column in profile
-        if column["distinct"] > 2 and str(column["type"]).lower() in {"double", "bigint", "integer", "float"}
+        if column["distinct"] > 0 and str(column["type"]).lower() in {"double", "bigint", "integer", "float"}
     ]
     temporal = [column for column in profile if "date" in str(column["type"]).lower() or "time" in str(column["type"]).lower()]
     anchor = date.today()
@@ -211,7 +233,7 @@ def _generic_meta(
             synonyms=[f"{name}均值", f"{name}平均"],
         )
 
-    dimensions = [column for column in profile if 1 < column["distinct"] <= 200 and column["name"] not in time_field]
+    dimensions = [column for column in profile if 1 < column["distinct"] <= 200 and column["name"] != time_field]
     questions: list[dict[str, Any]] = []
     if numeric and dimensions:
         dim, metric = dimensions[0], numeric[0]
@@ -289,25 +311,21 @@ def _generic_meta(
     return meta, metrics
 
 
-def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
+def _prepare_upload(raw_name: str) -> tuple[str, Path, str, str]:
+    original = Path(raw_name or "upload.csv")
+    suffix = original.suffix.lower() or ".csv"
+    if suffix not in ALLOWED_SUFFIXES:
+        raise UploadError("只支持 CSV / TSV / XLSX 文件")
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
     upload_id = "up_" + uuid.uuid4().hex[:8]
     folder = UPLOAD_ROOT / upload_id
     folder.mkdir(parents=True, exist_ok=True)
+    return upload_id, folder, original.name, suffix
 
-    original = Path(raw_name or "upload.csv")
-    suffix = original.suffix.lower() or ".csv"
-    if suffix not in {".csv", ".tsv", ".txt", ".xlsx", ".xls"}:
-        raise UploadError("只支持 CSV / TSV / XLSX 文件")
-    if len(payload) > SETTINGS.max_upload_mb * 1024 * 1024:
-        raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
-    if not payload:
-        raise UploadError("文件为空")
-    _validate_content(payload, suffix)
 
-    raw_path = folder / f"raw{suffix}"
-    raw_path.write_bytes(payload)
-
+def _finalize_upload(
+    upload_id: str, folder: Path, filename: str, suffix: str, raw_path: Path
+) -> dict[str, Any]:
     if suffix in {".xlsx", ".xls"}:
         frame = pl.read_excel(raw_path, engine="calamine")
         if isinstance(frame, dict):
@@ -327,7 +345,7 @@ def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
     loader = duckdb.connect(str(duck_path))
     try:
         row_count = loader.execute("SELECT count(*) FROM upload").fetchone()[0]
-        meta, metrics = _generic_meta(upload_id, original.name, "upload", loader, int(row_count))
+        meta, metrics = _generic_meta(upload_id, filename, "upload", loader, int(row_count))
     finally:
         loader.close()
 
@@ -348,8 +366,42 @@ def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
     }
 
 
+def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
+    """Bytes entry point (tests / small programmatic uploads)."""
+    if not payload:
+        raise UploadError("文件为空")
+    if len(payload) > SETTINGS.max_upload_mb * 1024 * 1024:
+        raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    _validate_content(payload, suffix)
+    raw_path = folder / f"raw{suffix}"
+    raw_path.write_bytes(payload)
+    return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+
+
+def save_upload_file(raw_name: str, source: Path) -> dict[str, Any]:
+    """Streamed entry point: the API has already written the body to a temp file."""
+    size = source.stat().st_size
+    if size == 0:
+        raise UploadError("文件为空")
+    if size > SETTINGS.max_upload_mb * 1024 * 1024:
+        raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    with source.open("rb") as handle:
+        head = handle.read(8192)
+    _validate_content(head, suffix)
+    raw_path = folder / f"raw{suffix}"
+    shutil.move(str(source), raw_path)
+    return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+
+
 def load_upload(upload_id: str) -> dict[str, Any] | None:
-    folder = UPLOAD_ROOT / upload_id
+    if not is_upload_id(upload_id):
+        return None
+    root = UPLOAD_ROOT.resolve()
+    folder = (root / upload_id).resolve()
+    if folder.parent != root:
+        return None
     meta_path = folder / "meta.json"
     if not meta_path.exists():
         return None

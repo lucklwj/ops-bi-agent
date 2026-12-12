@@ -105,11 +105,14 @@ export interface StageEvent {
   turn_id?: string;
 }
 
+export type TimeGrain = "day" | "week" | "month" | "quarter" | "year";
+
 export interface ChartSpec {
   type: "line" | "bar" | "pie" | "kpi" | "table";
   x: string | null;
   y: string[];
   series: string | null;
+  grain?: TimeGrain | null;
   title: string | null;
   number_format: Record<string, string>;
   labels: Record<string, string>;

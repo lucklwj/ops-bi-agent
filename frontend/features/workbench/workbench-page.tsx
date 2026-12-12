@@ -94,6 +94,12 @@ export default function WorkbenchPage() {
 
   // Reload the conversation from the URL so a refresh never loses it.
   useEffect(() => {
+    // Switching sessions must stop the old stream; otherwise its busy flag and
+    // events leak into the new conversation.
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setBusy(false);
+    setInput("");
     if (!sessionId) {
       setSession(null);
       setSessionState("idle");

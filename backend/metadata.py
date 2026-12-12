@@ -22,6 +22,40 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         return yaml.safe_load(handle) or {}
 
 
+def describe_meta(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> str:
+    """Compact schema + metric catalogue injected into the planning prompt.
+
+    Takes the meta object directly so uploaded datasets (not in the registry)
+    and built-ins share one description path without re-reading YAML.
+    """
+    lines = [
+        f"数据集：{meta.name}（{meta.id}）",
+        f"粒度：{meta.grain}；表：{meta.table}；视图：{', '.join(meta.views) or '无'}",
+        f"数据截至：{meta.anchor}；时间字段：{meta.time_field}（{meta.time_label}）",
+        f"能力：{json.dumps(meta.capabilities, ensure_ascii=False)}",
+        "",
+        "字段（规范名 | 业务含义 | 类型）：",
+    ]
+    for column in meta.columns:
+        if column.get("is_constant"):
+            continue
+        lines.append(
+            f"- {column['name']} | {column.get('label', '')} | {column.get('type', '')}"
+        )
+    for view_name, view in meta.views.items():
+        lines.append(f"视图 {view_name}：{', '.join(view.get('columns', []))}")
+    lines.append("")
+    lines.append("指标（id | 名称 | 口径 | 需要的前置过滤）：")
+    for metric in metrics.values():
+        where = " AND ".join(metric.required_where) or "-"
+        lines.append(f"- {metric.id} | {metric.name} | {metric.expression()} | {where}")
+    if meta.traps:
+        lines.append("")
+        lines.append("陷阱（必须遵守）：")
+        lines.extend(f"- {trap}" for trap in meta.traps)
+    return "\n".join(lines)
+
+
 class DatasetRegistry:
     def __init__(self, settings: Settings = SETTINGS) -> None:
         self.settings = settings
@@ -134,30 +168,4 @@ class DatasetRegistry:
 
     def describe_for_prompt(self, dataset_id: str) -> str:
         """Compact schema + metric catalogue injected into the planning prompt."""
-        meta = self.get(dataset_id)
-        lines = [
-            f"数据集：{meta.name}（{meta.id}）",
-            f"粒度：{meta.grain}；表：{meta.table}；视图：{', '.join(meta.views) or '无'}",
-            f"数据截至：{meta.anchor}；时间字段：{meta.time_field}（{meta.time_label}）",
-            f"能力：{json.dumps(meta.capabilities, ensure_ascii=False)}",
-            "",
-            "字段（规范名 | 业务含义 | 类型）：",
-        ]
-        for column in meta.columns:
-            if column.get("is_constant"):
-                continue
-            lines.append(
-                f"- {column['name']} | {column.get('label', '')} | {column.get('type', '')}"
-            )
-        for view_name, view in meta.views.items():
-            lines.append(f"视图 {view_name}：{', '.join(view.get('columns', []))}")
-        lines.append("")
-        lines.append("指标（id | 名称 | 口径 | 需要的前置过滤）：")
-        for metric in self._metrics.get(dataset_id, {}).values():
-            where = " AND ".join(metric.required_where) or "-"
-            lines.append(f"- {metric.id} | {metric.name} | {metric.expression()} | {where}")
-        if meta.traps:
-            lines.append("")
-            lines.append("陷阱（必须遵守）：")
-            lines.extend(f"- {trap}" for trap in meta.traps)
-        return "\n".join(lines)
+        return describe_meta(self.get(dataset_id), self._metrics.get(dataset_id, {}))

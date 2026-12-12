@@ -115,6 +115,18 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         if not meta.time_field:
             raise SpecError("当前数据集没有时间字段，无法做趋势", "CAPABILITY_MISSING")
     resolved.time = _resolve_time(resolved.time, meta, resolved.intent)
+
+    if resolved.compare:
+        if resolved.intent == "trend":
+            raise SpecError(
+                "趋势查询已经按时间展开，不能再叠加本期/上期对比；请改成拆解或 KPI 对比",
+                "COMPARE_TREND_CONFLICT",
+            )
+        if not (resolved.time and resolved.time.range):
+            raise SpecError(
+                "对比查询需要明确的时间范围（例如“近 3 个月”），否则算不出上一期",
+                "COMPARE_NEEDS_TIME",
+            )
     return resolved
 
 
@@ -236,7 +248,14 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
     limit = max(1, min(resolved.limit, MAX_LIMIT))
 
     if resolved.intent == "detail":
-        columns = resolved.dimensions or [column["name"] for column in meta.columns][:12]
+        if resolved.dimensions:
+            columns = resolved.dimensions
+        elif resolved.source == meta.table:
+            columns = [column["name"] for column in meta.columns][:12]
+        else:
+            columns = list(meta.views.get(resolved.source, {}).get("columns", []))[:12]
+        if not columns:
+            raise SpecError(f"{resolved.source} 没有可展示的字段", "SOURCE_EMPTY")
         sql = (
             "SELECT "
             + ", ".join(_quote(column) for column in columns)
@@ -253,7 +272,13 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         )
 
     if resolved.compare:
-        assert resolved.time and resolved.time.range
+        if resolved.intent == "trend":
+            raise SpecError(
+                "趋势查询已经按时间展开，不能再叠加本期/上期对比；请改成拆解或 KPI 对比",
+                "COMPARE_TREND_CONFLICT",
+            )
+        if not (resolved.time and resolved.time.range):
+            raise SpecError("对比查询缺少时间范围，算不出上一期", "COMPARE_NEEDS_TIME")
         current = resolved.time.range
         span = (current.end - current.start).days
         prev_end = current.start - timedelta(days=1)

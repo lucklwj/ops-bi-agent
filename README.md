@@ -70,6 +70,7 @@ npm run start          # 3000
 | [`docs/stage-01.md`](docs/stage-01.md) | 第 1 阶段技术开发文档（含真实冒烟 S1–S6） |
 | [`docs/stage-02-frontend.md`](docs/stage-02-frontend.md) | 第 2 阶段前端开发文档（§24 状态矩阵 / 验收结果） |
 | [`docs/audit-2026-12-11.md`](docs/audit-2026-12-11.md) | 两份手册的符合性审计与整改记录 |
+| [`docs/audit-fix-2026-12-12.md`](docs/audit-fix-2026-12-12.md) | 二次缺陷核实与修复记录（18 项 + 回归测试） |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -130,13 +131,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 34 项
+.venv\Scripts\python -m pytest tests -q      # 59 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，25 项
+npm test            # Vitest + RTL，37 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
@@ -187,6 +188,8 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **真实时延**：DeepSeek 模式单轮 p50 ≈ 4.2s、p95 ≈ 9.2s（含首轮冷启动）；离线规则模式 0.1~0.2s。要压到 3s 内需洞察流式或缓存，列入 v1.5。
 - **接地会移除部分断言**：模型偶尔写结果集之外的派生数字，系统会删掉该条并加提示（刻意取舍）。
 - **未做登录鉴权**：本地单用户 MVP；上线前需补。
+- **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。
+- **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。
 - 客户画像是快照数据，不能做「近 N 天复购」这类窗口口径，只能用累计购买次数近似（会显式标注）。
 - 交易数据没有品类字段，商品维度只能用 `description` / `stock_code`。

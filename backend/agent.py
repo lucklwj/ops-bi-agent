@@ -42,6 +42,33 @@ class TurnContext:
     llm: Any
     mode: str = "mock"
 
+def _narrow_incompatible_metrics(
+    spec: QuerySpec, metrics: dict[str, MetricRef]
+) -> tuple[QuerySpec, list[str]]:
+    """Choose a compatible metric subset instead of failing on mixed filters.
+
+    The model sometimes pairs e.g. GMV (excludes non-product rows) with active
+    customers (also excludes missing customer_id). Those predicates cannot share a
+    single aggregate, so keep the metrics that match the first one and record why.
+    """
+    known = [metric_id for metric_id in spec.metrics if metric_id in metrics]
+    if len(known) <= 1:
+        return spec, []
+    base = tuple(metrics[known[0]].required_where)
+    compatible = [
+        metric_id
+        for metric_id in spec.metrics
+        if metric_id in metrics and tuple(metrics[metric_id].required_where) == base
+    ]
+    dropped = [metric_id for metric_id in spec.metrics if metric_id not in compatible]
+    if not dropped:
+        return spec, []
+    note = (
+        f"指标口径前置过滤不一致，已保留与主指标同口径的 {', '.join(compatible)}"
+        f"（未包含 {', '.join(dropped)}）"
+    )
+    return spec.model_copy(update={"metrics": compatible}), [note]
+
 
 def _stage(stage: str, label: str, status: str, **extra: Any) -> dict[str, Any]:
     return {
@@ -112,6 +139,7 @@ def run_turn(
     yield record("plan", "拆解指标口径", "start")
     plan_started = time.perf_counter()
     spec: QuerySpec | None = None
+    resolved: QuerySpec | None = None
     compiled = None
     result: ResultSet | None = None
     last_error = ""
@@ -142,6 +170,9 @@ def run_turn(
             spec.assumptions = assumptions
             if not spec.title:
                 spec.title = question.strip()[:40]
+            spec, narrowed = _narrow_incompatible_metrics(spec, ctx.metrics)
+            assumptions = assumptions + narrowed
+            spec.assumptions = assumptions
             resolved = resolve_spec(spec, ctx.meta, ctx.metrics)
             compile_started = time.perf_counter()
             compiled = compile_spec(resolved, ctx.meta, ctx.metrics)
@@ -216,7 +247,7 @@ def run_turn(
                 elapsed_ms=int((time.perf_counter() - plan_started) * 1000),
             )
 
-    assert spec is not None and compiled is not None and result is not None
+    assert spec is not None and resolved is not None and compiled is not None and result is not None
     plan_ms = int((time.perf_counter() - plan_started) * 1000)
     yield record(
         "plan",
@@ -247,13 +278,13 @@ def run_turn(
     # ---------------- verify ----------------
     yield record("verify", "校验计算", "start")
     verify_started = time.perf_counter()
-    refs = [ctx.metrics[metric_id] for metric_id in spec.metrics]
-    issues: list[Issue] = validate_result(spec, refs, result, ctx.meta)
+    refs = [ctx.metrics[metric_id] for metric_id in resolved.metrics]
+    issues: list[Issue] = validate_result(resolved, refs, result, ctx.meta)
     verify_elapsed = int((time.perf_counter() - verify_started) * 1000)
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
         yield record("verify", "校验计算", "error", detail=errors[0].message, error_code=errors[0].code)
-        persist("empty", spec=spec.model_dump(mode="json"), sql=compiled.sql, error=errors[0].code)
+        persist("empty", spec=resolved.model_dump(mode="json"), sql=compiled.sql, error=None)
         yield {
             "event": "notice",
             "data": {
@@ -275,7 +306,7 @@ def run_turn(
         }
         return
 
-    chart = build_chart(spec, ctx.meta, refs, result)
+    chart = build_chart(resolved, ctx.meta, refs, result)
     warnings = [issue for issue in issues if issue.level == "warning"]
     yield record(
         "verify",
@@ -293,7 +324,7 @@ def run_turn(
         "row_count": result.row_count,
         "truncated": result.truncated,
         "sql": compiled.sql,
-        "spec": spec.model_dump(mode="json"),
+        "spec": resolved.model_dump(mode="json"),
         "metric_names": compiled.metric_names,
     }
     yield {"event": "chart", "data": chart_payload}
@@ -302,7 +333,7 @@ def run_turn(
     yield record("present", "产出洞察", "start")
     insight_started = time.perf_counter()
     try:
-        reply = ctx.llm.write_insight(ctx.meta, spec, refs, result, issues)
+        reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
         tokens_in += reply.tokens_in
         tokens_out += reply.tokens_out
         insight = Insight(**reply.data)
@@ -339,7 +370,7 @@ def run_turn(
 
     persist(
         "ok",
-        spec=spec.model_dump(mode="json"),
+        spec=resolved.model_dump(mode="json"),
         sql=compiled.sql,
         chart=chart_payload,
         insight=insight.model_dump(mode="json"),

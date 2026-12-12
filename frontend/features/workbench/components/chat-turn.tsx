@@ -51,6 +51,12 @@ export function ChatTurn({
             </p>
           ) : null}
 
+          {turn.status === "empty" && !turn.chart ? (
+            <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+              当前条件下没有数据；可以放宽时间范围、去掉过滤条件或换个维度再看。
+            </p>
+          ) : null}
+
           {turn.error ? (
             <div role="alert" className="rounded-lg border border-[#fecaca] bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
               <p className="font-semibold">{turn.error.message}</p>

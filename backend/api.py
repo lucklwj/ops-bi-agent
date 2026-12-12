@@ -9,17 +9,22 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+import duckdb
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import ValidationError
 
 from . import schemas
 from .agent import TurnContext, run_turn, sse
 from .charts import build_chart
-from .compile import compile_spec, resolve_spec
+from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
 from .duck import DuckSession
 from .llm import MockLLM, build_llm, llm_mode_banner
@@ -27,7 +32,8 @@ from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import STORE
-from .uploads import UploadError, load_upload, save_upload
+from .uploads import ALLOWED_SUFFIXES, UploadError, is_upload_id, load_upload, save_upload_file
+from .validate import validate_result
 
 ROUTER = APIRouter(prefix="/api")
 
@@ -45,6 +51,24 @@ class SessionState:
     duck: DuckSession
     kind: str
     last_spec: QuerySpec | None = None
+    last_used: float = 0.0
+    active_turn: str | None = None
+    active_since: float = 0.0
+    turn_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def begin_turn(self, turn: str = "pending") -> bool:
+        """One running turn per session; a stale marker older than 10 min is reset."""
+        with self.turn_lock:
+            if self.active_turn and time.monotonic() - self.active_since < 600:
+                return False
+            self.active_turn = turn
+            self.active_since = time.monotonic()
+            return True
+
+    def end_turn(self) -> None:
+        with self.turn_lock:
+            self.active_turn = None
+            self.active_since = 0.0
 
 
 @dataclass
@@ -52,8 +76,37 @@ class AppState:
     registry: DatasetRegistry
     llm: Any
     llm_fallback_reason: str | None = None
-    sessions: dict[str, SessionState] = field(default_factory=dict)
+    sessions: OrderedDict[str, SessionState] = field(default_factory=OrderedDict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    ttl_seconds: int = 1800
+    max_sessions: int = 32
+
+    def touch(self, session: SessionState) -> None:
+        with self.lock:
+            session.last_used = time.monotonic()
+            self.sessions[session.session_id] = session
+            self.sessions.move_to_end(session.session_id)
+
+    def evict(self, now: float | None = None) -> None:
+        """Close idle/overflow DuckDB handles; never evict a session with a live turn."""
+        current = now if now is not None else time.monotonic()
+        with self.lock:
+            for session_id, session in list(self.sessions.items()):
+                if session.active_turn:
+                    continue
+                if current - session.last_used > self.ttl_seconds:
+                    self.sessions.pop(session_id, None)
+                    session.duck.close()
+            while len(self.sessions) > self.max_sessions:
+                _, session = self.sessions.popitem(last=False)
+                session.duck.close()
+
+    def close(self) -> None:
+        with self.lock:
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+        for session in sessions:
+            session.duck.close()
 
 
 _STATE: AppState | None = None
@@ -72,6 +125,8 @@ def get_state() -> AppState:
             registry=DatasetRegistry(),
             llm=llm,
             llm_fallback_reason=fallback_reason,
+            ttl_seconds=SETTINGS.session_ttl_seconds,
+            max_sessions=SETTINGS.session_max,
         )
         interrupted = STORE.mark_stale_running()
         if interrupted:
@@ -153,7 +208,11 @@ def _session_payload(state: AppState, session: SessionState) -> dict[str, Any]:
 
 def _resolve_dataset(dataset_id: str) -> tuple[DatasetMeta, dict[str, MetricRef], Path, str]:
     """Built-in datasets come from the registry; uploads from their meta file."""
+    if not dataset_id:
+        raise HTTPException(400, "缺少 dataset_id")
     if dataset_id.startswith("up_"):
+        if not is_upload_id(dataset_id):
+            raise HTTPException(404, "上传数据集不存在或已被清理")
         upload = load_upload(dataset_id)
         if upload is None:
             raise HTTPException(404, "上传数据集不存在或已被清理")
@@ -173,6 +232,7 @@ def _load_session(session_id: str) -> SessionState | None:
     state = get_state()
     session = state.sessions.get(session_id)
     if session is not None:
+        state.touch(session)
         return session
     row = STORE.get_session(session_id)
     if row is None:
@@ -197,7 +257,10 @@ def _load_session(session_id: str) -> SessionState | None:
     )
     with state.lock:
         state.sessions.setdefault(session_id, session)
-    return state.sessions[session_id]
+        cached = state.sessions[session_id]
+    state.touch(cached)
+    state.evict()
+    return cached
 
 
 # ---------------------------------------------------------------------------
@@ -235,13 +298,37 @@ def list_datasets() -> dict[str, Any]:
 
 @ROUTER.post("/uploads", response_model=schemas.UploadOut, responses=schemas.ERROR_RESPONSES)
 async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
-    payload = await file.read()
+    filename = file.filename or "upload.csv"
+    suffix = Path(filename).suffix.lower() or ".csv"
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(400, "只支持 CSV / TSV / XLSX 文件")
+
+    incoming = SETTINGS.data_dir / "uploads" / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    temp_path = incoming / f"{uuid4().hex}{suffix}"
+    limit = SETTINGS.max_upload_mb * 1024 * 1024
+    total = 0
     try:
-        result = save_upload(file.filename or "upload.csv", payload)
+        with temp_path.open("wb") as sink:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(413, f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
+                sink.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "文件为空")
+        result = save_upload_file(filename, temp_path)
+    except HTTPException:
+        raise
     except UploadError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"文件解析失败：{type(exc).__name__}") from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
 
     meta: DatasetMeta = result["meta"]
     metrics: dict[str, MetricRef] = result["metrics"]
@@ -255,8 +342,8 @@ def create_session(request: schemas.CreateSessionRequest) -> dict[str, Any]:
     session_id = STORE.add_session(meta.id, meta.name, kind)
     duck = DuckSession(duck_path, read_only=True)
     session = SessionState(session_id=session_id, meta=meta, metrics=metrics, duck=duck, kind=kind)
-    with state.lock:
-        state.sessions[session_id] = session
+    state.touch(session)
+    state.evict()
     STORE.audit(session_id, "create_session", f"{kind}:{meta.id}")
     return _session_payload(state, session)
 
@@ -309,6 +396,11 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
     session = _load_session(request.session_id)
     if session is None:
         raise HTTPException(404, "会话不存在或已过期")
+    if not session.begin_turn():
+        raise HTTPException(409, "该会话已有分析正在进行中，请等待完成或刷新页面")
+
+    with session.turn_lock:
+        previous_spec = session.last_spec
 
     def generate():
         context = TurnContext(
@@ -327,7 +419,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                 context,
                 request.question.strip(),
                 spec_override=request.spec,
-                previous=session.last_spec,
+                previous=previous_spec,
             ):
                 data = event.get("data") or {}
                 if data.get("turn_id"):
@@ -338,11 +430,12 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                     except Exception:  # noqa: BLE001
                         spec = None
                     if spec is not None:
-                        session.last_spec = spec
-                        STORE.update_session_spec(
-                            session.session_id,
-                            json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
-                        )
+                        with session.turn_lock:
+                            session.last_spec = spec
+                            STORE.update_session_spec(
+                                session.session_id,
+                                json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
+                            )
                 yield sse(event)
             finished = True
         except Exception as exc:  # noqa: BLE001 - the stream must always terminate cleanly
@@ -375,6 +468,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            session.end_turn()
 
     return StreamingResponse(
         generate(),
@@ -418,7 +512,13 @@ def pin(request: schemas.PinRequest) -> dict[str, Any]:
     turn = STORE.get_turn(request.turn_id)
     if turn is None:
         raise HTTPException(404, "查询不存在")
+    if turn.get("status") != "ok":
+        raise HTTPException(409, "只有成功完成的查询才能固定到看板")
+    if not turn.get("spec") or not turn.get("chart"):
+        raise HTTPException(409, "该轮次缺少可复用的口径或图表，不能固定")
     session = STORE.get_session(turn["session_id"] or "")
+    if session is None:
+        raise HTTPException(409, "原始会话不存在，无法固定该查询")
     chart = turn.get("chart") or {}
     card_id = STORE.add_card(
         {
@@ -459,19 +559,42 @@ def refresh_card(card_id: str) -> dict[str, Any]:
     card = STORE.get_card(card_id)
     if card is None:
         raise HTTPException(404, "卡片不存在")
-    meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"])
-    spec = QuerySpec(**card["spec"])
-    resolved = resolve_spec(spec, meta, metrics)
-    compiled = compile_spec(resolved, meta, metrics)
-    guard = guard_sql(compiled.sql, allowed_tables_for(meta))
-    if not guard.ok:
-        raise HTTPException(400, guard.reason)
-    duck = DuckSession(duck_path, read_only=True)
     try:
-        result = duck.query(compiled.sql)
-    finally:
-        duck.close()
-    chart = build_chart(resolved, meta, [metrics[metric_id] for metric_id in resolved.metrics], result)
+        meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"])
+        spec = QuerySpec(**card["spec"])
+        resolved = resolve_spec(spec, meta, metrics)
+        compiled = compile_spec(resolved, meta, metrics)
+        guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+        if not guard.ok:
+            raise HTTPException(400, guard.reason)
+        duck = DuckSession(duck_path, read_only=True)
+        try:
+            result = duck.query(compiled.sql)
+        finally:
+            duck.close()
+    except HTTPException:
+        raise
+    except SpecError as exc:
+        raise HTTPException(409, f"卡片口径在当前数据上无法执行：{exc}") from exc
+    except (ValidationError, TypeError, ValueError) as exc:
+        raise HTTPException(422, "卡片口径无效，请重新固定该图表") from exc
+    except duckdb.Error as exc:
+        raise HTTPException(503, "查询执行失败，请稍后重试") from exc
+
+    refs = [metrics[metric_id] for metric_id in resolved.metrics if metric_id in metrics]
+    issues = validate_result(resolved, refs, result, meta)
+    errors = [issue for issue in issues if issue.level == "error"]
+    if errors:
+        raise HTTPException(422, errors[0].message)
+
+    chart = build_chart(resolved, meta, refs, result)
+    STORE.update_card(
+        card_id,
+        spec=resolved.model_dump(mode="json"),
+        sql=compiled.sql,
+        chart=chart.model_dump(mode="json"),
+        result={"columns": result.columns, "rows": result.rows},
+    )
     return {
         "card_id": card_id,
         "sql": compiled.sql,

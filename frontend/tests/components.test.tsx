@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ErrorState } from "@/components/ui/error-state";
+import { Dialog } from "@/components/ui/dialog";
 import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { Composer } from "@/features/workbench/components/composer";
 
@@ -81,5 +82,30 @@ describe("composer", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(screen.getByLabelText("输入分析问题")).toHaveAttribute(
+      "placeholder",
+      expect.stringContaining("GMV"),
+    );
+  });
+});
+
+describe("dialog ids", () => {
+  it("keeps title ids unique when two dialogs are mounted", () => {
+    const { container } = render(
+      <>
+        <Dialog open={false} onClose={() => {}} title="数据集与推荐问题">
+          a
+        </Dialog>
+        <Dialog open={false} onClose={() => {}} title="SQL 明细" wide>
+          b
+        </Dialog>
+      </>,
+    );
+    const dialogs = Array.from(container.querySelectorAll("dialog"));
+    const ids = dialogs.map((dialog) => dialog.getAttribute("aria-labelledby"));
+    expect(new Set(ids).size).toBe(2);
+    for (const id of ids) {
+      expect(document.getElementById(id as string)).toBeInTheDocument();
+    }
   });
 });

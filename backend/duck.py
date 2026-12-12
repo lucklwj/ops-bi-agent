@@ -63,14 +63,14 @@ class DuckSession:
                     self._conn = None
 
     def query(self, sql: str, max_rows: int | None = None) -> ResultSet:
-        if self._conn is None:
-            self.open()
-        assert self._conn is not None
         limit = max_rows or SETTINGS.max_result_rows
-        timer = threading.Timer(SETTINGS.sql_timeout_seconds, self._conn.interrupt)
-        timer.daemon = True
         started = datetime.now()
         with self._lock:
+            if self._conn is None:
+                self.open()
+            assert self._conn is not None
+            timer = threading.Timer(SETTINGS.sql_timeout_seconds, self._conn.interrupt)
+            timer.daemon = True
             timer.start()
             try:
                 cursor = self._conn.execute(sql)

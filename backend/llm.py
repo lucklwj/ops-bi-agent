@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from .config import SETTINGS, Settings
+from .metadata import describe_meta
 from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet
 from .prompt_loader import load_prompt
 from .timeanchor import detect_relative
@@ -145,15 +146,22 @@ class MockLLM:
 
     def _match_dimensions(self, text: str, meta: DatasetMeta) -> list[str]:
         matched: list[tuple[int, str]] = []
+        labels_by_name: dict[str, list[str]] = {}
         for name, labels in _dimension_candidates(meta):
+            labels_by_name[name] = labels
             hits = [label for label in labels if label and label in text]
             if hits:
                 matched.append((max(len(hit) for hit in hits), name))
         matched.sort(reverse=True)
-        # a dimension explicitly introduced by 各/按/分 wins over incidental mentions
-        structured = [
-            name for _, name in matched if re.search(rf"(各|按|分|每)(的)?{name}", text) or f"按{name}" in text
-        ]
+
+        def introduced(name: str) -> bool:
+            for label in [name, *labels_by_name.get(name, [])]:
+                if label and re.search(rf"(各|按|分|每)(的)?{re.escape(label)}", text):
+                    return True
+            return False
+
+        # "按国家/各教育程度" wins over an incidental mention elsewhere in the sentence.
+        structured = [name for _, name in matched if introduced(name)]
         ordered = structured + [name for _, name in matched if name not in structured]
         return ordered[:2]
 
@@ -197,23 +205,27 @@ class MockLLM:
         previous: QuerySpec | None = None,
     ) -> LLMResult:
         text = _norm(question)
-        if previous is not None and re.search(r"只看|只要|再看|其中|另外|改成|换成|去掉|取消|近\d|最近", text):
-            spec = previous.model_copy(deep=True)
-            self._patch(spec, text, meta, metrics)
-            return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：在上一轮查询上做增量修改"])
-
         metric_ids = self._match_metrics(text, metrics)
+        dims = self._match_dimensions(text, meta)
+        patch_marker = bool(re.search(r"只看|只要|再看|其中|另外|改成|换成|去掉|取消", text))
+        time_followup = bool(re.search(r"最近|近\d|上个月|上月|今年|去年|本周|这周", text))
+        if previous is not None and (patch_marker or (not metric_ids and time_followup)):
+            spec = previous.model_copy(deep=True)
+            if self._patch(spec, text, meta, metrics):
+                return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：在上一轮查询上做增量修改"])
+
         if not metric_ids:
             raise ModelError(self._unsupported_message(meta, text), "UNSUPPORTED_QUESTION")
 
         source = metrics[metric_ids[0]].source
-        dims = self._match_dimensions(text, meta)
         dims = [dimension for dimension in dims if dimension in _allowed(meta, source)]
 
         relative = detect_relative(question)
         wants_trend = bool(re.search(r"趋势|走势|月度|每月|按天|按周|变化", text))
         intent = "kpi"
-        if relative and wants_trend:
+        if wants_trend and meta.time_field:
+            # A trend without an explicit phrase still gets the compiler's default
+            # window; forcing kpi here used to produce a line chart with no x-axis.
             intent = "trend"
         elif dims and re.search(r"对比|比较|排名|最高|最低|构成|分布|分层|各|按|分", text):
             intent = "breakdown"
@@ -244,18 +256,25 @@ class MockLLM:
         )
         return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：按关键词映射指标与维度"])
 
-    def _patch(self, spec: QuerySpec, text: str, meta: DatasetMeta, metrics: dict[str, MetricRef]) -> None:
+    def _patch(self, spec: QuerySpec, text: str, meta: DatasetMeta, metrics: dict[str, MetricRef]) -> bool:
         from .models import TimeSpec
 
+        new_metrics = self._match_metrics(text, metrics)
+        if new_metrics:
+            source = metrics[new_metrics[0]].source
+            if source != spec.source:
+                # Switching data source needs a full replan, not a silent patch.
+                return False
+            if set(new_metrics) != set(spec.metrics):
+                spec.metrics = new_metrics
         relative = detect_relative(text)
         if relative:
-            spec.time = TimeSpec(relative=relative, grain="month")
-        new_metrics = self._match_metrics(text, metrics)
-        if new_metrics and set(new_metrics) != set(spec.metrics):
-            source = metrics[new_metrics[0]].source
-            if source == spec.source:
-                spec.metrics = new_metrics
+            spec.time = TimeSpec(relative=relative, grain=spec.time.grain if spec.time else "month")
         allowed = _allowed(meta, spec.source)
+        new_dims = [dimension for dimension in self._match_dimensions(text, meta) if dimension in allowed]
+        if new_dims and re.search(r"各|按|分|每", text):
+            spec.dimensions = new_dims[:2]
+            spec.intent = "breakdown"
         for flt in self._filters_from_text(text, meta, spec.source):
             if flt["field"] in allowed and all(existing.field != flt["field"] for existing in spec.filters):
                 spec.filters.append(_filter_model(flt))
@@ -266,6 +285,7 @@ class MockLLM:
         chart = self._chart_from_text(text)
         if chart:
             spec.chart = chart
+        return True
 
     def _unsupported_message(self, meta: DatasetMeta, text: str) -> str:
         if meta.id == "online_retail_ii":
@@ -417,6 +437,38 @@ def _filter_model(raw: dict[str, Any]):
 # ---------------------------------------------------------------------------
 
 
+def insight_payload(
+    meta: DatasetMeta,
+    spec: QuerySpec,
+    metrics: list[MetricRef],
+    result: ResultSet,
+    issues: list[Any],
+    *,
+    include_rows: bool = True,
+) -> dict[str, Any]:
+    """Payload sent to the insight model; strict egress drops row samples entirely."""
+    return {
+        "dataset": meta.name,
+        "data_anchor": str(meta.anchor),
+        "spec": spec.model_dump(mode="json"),
+        "metrics": [
+            {
+                "id": metric.id,
+                "name": metric.name,
+                "expression": metric.expression(),
+                "format": metric.format,
+                "caveats": metric.caveats,
+                "required_filters": metric.required_where,
+            }
+            for metric in metrics
+        ],
+        "columns": result.columns,
+        "rows": result.rows[:60] if include_rows else [],
+        "row_count": result.row_count,
+        "quality_issues": [getattr(issue, "message", str(issue)) for issue in issues],
+    }
+
+
 class DeepSeekLLM:
     name = "deepseek"
 
@@ -472,9 +524,7 @@ class DeepSeekLLM:
         question: str,
         previous: QuerySpec | None = None,
     ) -> LLMResult:
-        from .metadata import DatasetRegistry
-
-        schema = DatasetRegistry().describe_for_prompt(meta.id)
+        schema = describe_meta(meta, metrics)
         history = ""
         if previous is not None:
             history = (
@@ -495,26 +545,14 @@ class DeepSeekLLM:
         result: ResultSet,
         issues: list[Any],
     ) -> LLMResult:
-        payload = {
-            "dataset": meta.name,
-            "data_anchor": str(meta.anchor),
-            "spec": spec.model_dump(mode="json"),
-            "metrics": [
-                {
-                    "id": metric.id,
-                    "name": metric.name,
-                    "expression": metric.expression(),
-                    "format": metric.format,
-                    "caveats": metric.caveats,
-                    "required_filters": metric.required_where,
-                }
-                for metric in metrics
-            ],
-            "columns": result.columns,
-            "rows": result.rows[:60],
-            "row_count": result.row_count,
-            "quality_issues": [getattr(issue, "message", str(issue)) for issue in issues],
-        }
+        payload = insight_payload(
+            meta,
+            spec,
+            metrics,
+            result,
+            issues,
+            include_rows=SETTINGS.data_egress != "strict",
+        )
         return self._chat(
             INSIGHT_SYSTEM,
             json.dumps(payload, ensure_ascii=False, default=str),

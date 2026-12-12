@@ -30,10 +30,75 @@ export function formatAxis(value: unknown, kind?: string): string {
   return number.toFixed(abs < 1 ? 2 : 0);
 }
 
+export type TimeGrain = "day" | "week" | "month" | "quarter" | "year";
+
+interface DateParts {
+  year: number;
+  month: number;
+  day: number;
+}
+
+function dateParts(value: unknown): DateParts | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value ?? ""));
+  if (!match) return null;
+  return { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
+}
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+/** Axis label for a period value, honouring the query grain (day/week/month/quarter/year). */
+export function formatPeriod(value: unknown, grain: TimeGrain, sameYear: boolean): string {
+  const parts = dateParts(value);
+  if (!parts) return String(value ?? "");
+  switch (grain) {
+    case "day":
+    case "week":
+      return sameYear
+        ? `${parts.month}/${parts.day}`
+        : `${String(parts.year).slice(2)}/${parts.month}/${parts.day}`;
+    case "year":
+      return String(parts.year);
+    case "quarter":
+      return `${parts.year} Q${Math.ceil(parts.month / 3)}`;
+    case "month":
+    default:
+      return sameYear ? `${parts.month}月` : `${String(parts.year).slice(2)}-${pad(parts.month)}`;
+  }
+}
+
+/** Full precision for tooltips, where axis brevity is not needed. */
+export function formatPeriodFull(value: unknown, grain: TimeGrain): string {
+  const parts = dateParts(value);
+  if (!parts) return String(value ?? "");
+  if (grain === "year") return String(parts.year);
+  if (grain === "quarter") return `${parts.year} Q${Math.ceil(parts.month / 3)}`;
+  const monthDay = `${pad(parts.month)}`;
+  if (grain === "month") return `${parts.year}-${monthDay}`;
+  return `${parts.year}-${monthDay}-${pad(parts.day)}`;
+}
+
+/** Keep chart labels from flattening day/week/year data into a single "11月". */
 export function formatTimeLabel(value: unknown): string {
   const text = String(value ?? "");
   if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.slice(0, 7);
   return text;
+}
+
+export function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => {
+    switch (char) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      default:
+        return "&#39;";
+    }
+  });
 }
 
 export function compactTokens(value: number): string {

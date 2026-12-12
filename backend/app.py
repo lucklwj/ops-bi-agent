@@ -42,6 +42,7 @@ async def lifespan(_: FastAPI):
     ready = [meta.id for meta in state.registry.list() if meta.ready]
     LOG.info("datasets ready: %s | llm=%s", ", ".join(ready) or "none", state.llm_fallback_reason or type(state.llm).__name__)
     yield
+    state.close()
 
 
 app = FastAPI(title="运营对话式自助 BI 助手", version="0.3.0", lifespan=lifespan)

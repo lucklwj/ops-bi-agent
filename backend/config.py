@@ -54,7 +54,6 @@ class Settings:
     llm_api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", "").strip())
     llm_base_url: str = field(default_factory=lambda: os.getenv("LLM_BASE_URL", "https://api.deepseek.com").strip())
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "deepseek-flash").strip())
-    llm_fallback_model: str = field(default_factory=lambda: os.getenv("LLM_FALLBACK_MODEL", "deepseek-v4-pro").strip())
     llm_temperature: float = field(default_factory=lambda: _float("LLM_TEMPERATURE", 0.0))
     llm_max_tokens: int = field(default_factory=lambda: _int("LLM_MAX_TOKENS", 2000))
     llm_timeout: float = field(default_factory=lambda: _float("LLM_TIMEOUT_SECONDS", 45.0))
@@ -68,6 +67,8 @@ class Settings:
     duck_threads: int = field(default_factory=lambda: _int("DUCK_THREADS", 2))
     max_repairs: int = field(default_factory=lambda: _int("MAX_REPAIRS", 3))
     data_egress: str = field(default_factory=lambda: os.getenv("DATA_EGRESS", "relaxed").strip().lower())
+    session_ttl_seconds: int = field(default_factory=lambda: _int("SESSION_TTL_SECONDS", 1800))
+    session_max: int = field(default_factory=lambda: _int("SESSION_MAX", 32))
 
     @property
     def resolved_provider(self) -> str:

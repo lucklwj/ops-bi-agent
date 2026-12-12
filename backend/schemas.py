@@ -31,8 +31,10 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorEnvelope, "description": "请求不合法"},
     404: {"model": ErrorEnvelope, "description": "资源不存在"},
     409: {"model": ErrorEnvelope, "description": "资源未就绪"},
+    413: {"model": ErrorEnvelope, "description": "上传内容过大"},
     422: {"model": ErrorEnvelope, "description": "参数校验失败"},
     500: {"model": ErrorEnvelope, "description": "服务内部错误"},
+    503: {"model": ErrorEnvelope, "description": "依赖服务暂不可用"},
 }
 
 

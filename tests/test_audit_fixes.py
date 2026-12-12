@@ -1,0 +1,591 @@
+"""Regression tests for the 2026-12-12 correctness audit."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import duckdb
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import api as api_module
+from backend.agent import TurnContext, run_turn
+from backend.app import app
+from backend.charts import build_chart
+from backend.compile import SpecError, compile_spec, resolve_spec
+from backend.config import SETTINGS
+from backend.duck import DuckSession
+from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
+from backend.metadata import DatasetRegistry, describe_meta
+from backend.models import DatasetMeta, MetricRef, QuerySpec, ResultSet
+from backend.store import STORE, Store
+from backend.uploads import is_upload_id, load_upload, save_upload
+
+REGISTRY = DatasetRegistry()
+
+
+def ready(dataset_id: str) -> bool:
+    try:
+        return REGISTRY.get(dataset_id).ready
+    except KeyError:
+        return False
+
+
+def compile_case(dataset_id: str, payload: dict):
+    meta = REGISTRY.get(dataset_id)
+    metrics = REGISTRY.metrics(dataset_id)
+    spec = QuerySpec(**{"dataset_id": dataset_id, **payload})
+    resolved = resolve_spec(spec, meta, metrics)
+    return compile_spec(resolved, meta, metrics), resolved, meta, metrics
+
+
+def upload_meta() -> tuple[DatasetMeta, dict[str, MetricRef]]:
+    meta = DatasetMeta(
+        id="up_0123abcd",
+        name="渠道日报.csv",
+        table="upload",
+        grain="一行一条记录",
+        columns=[{"name": "amount", "label": "amount", "type": "DOUBLE"}],
+        capabilities={"upload": True},
+        time_field="",
+        unit="",
+        ready=True,
+    )
+    metric = MetricRef(
+        id="sum_amount",
+        name="amount合计",
+        source="upload",
+        kind="simple",
+        expr='SUM("amount")',
+        format="number",
+        default_chart="bar",
+        synonyms=["amount"],
+    )
+    return meta, {"sum_amount": metric}
+
+
+# ---------------------------------------------------------------------------
+# A1: uploaded datasets can be described for the planner
+# ---------------------------------------------------------------------------
+
+
+def test_describe_meta_supports_uploads():
+    meta, metrics = upload_meta()
+    text = describe_meta(meta, metrics)
+    assert "up_0123abcd" in text
+    assert "sum_amount" in text
+
+
+def test_deepseek_planner_prompt_handles_upload_dataset():
+    meta, metrics = upload_meta()
+
+    class Capture(DeepSeekLLM):
+        def __init__(self) -> None:  # skip SDK init
+            self.prompt = ""
+
+        def _chat(self, system: str, user: str, **_kwargs) -> LLMResult:
+            self.prompt = user
+            return LLMResult({"spec": {"intent": "kpi", "source": "upload", "metrics": ["sum_amount"]}}, model="deepseek")
+
+    llm = Capture()
+    llm.plan_spec(meta, metrics, "amount 合计是多少")
+    assert "up_0123abcd" in llm.prompt
+    assert "sum_amount" in llm.prompt
+
+
+# ---------------------------------------------------------------------------
+# A2: the resolved spec is what gets validated, shown and persisted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_turn_uses_resolved_time_range():
+    meta = REGISTRY.get("online_retail_ii")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-resolved",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "近12个月GMV月度趋势"))
+    finally:
+        duck.close()
+
+    chart = next(event["data"] for event in events if event["event"] == "chart")
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    done = next(event["data"] for event in events if event["event"] == "done")
+
+    assert "区间" in (chart["chart"]["note"] or "")
+    time_range = chart["spec"]["time"]["range"]
+    assert time_range["start"] < time_range["end"]
+    assert time_range["end"] == "2011-12-09"
+    assert any("时间口径" in caveat for caveat in insight["caveats"])
+    stored = STORE.get_turn(done["turn_id"])
+    assert stored["spec"]["time"]["range"]["end"] == "2011-12-09"
+
+
+# ---------------------------------------------------------------------------
+# A3: compare / detail guards and chart metadata
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_compare_requires_a_time_range():
+    with pytest.raises(SpecError) as error:
+        compile_case(
+            "online_retail_ii",
+            {"intent": "kpi", "source": "order_items", "metrics": ["gmv"], "compare": True},
+        )
+    assert error.value.code == "COMPARE_NEEDS_TIME"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_compare_rejects_trend():
+    with pytest.raises(SpecError) as error:
+        compile_case(
+            "online_retail_ii",
+            {
+                "intent": "trend",
+                "source": "order_items",
+                "metrics": ["gmv"],
+                "time": {"relative": "近3个月", "grain": "month"},
+                "compare": True,
+            },
+        )
+    assert error.value.code == "COMPARE_TREND_CONFLICT"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_detail_on_view_uses_view_columns():
+    compiled, _resolved, _meta, _metrics = compile_case(
+        "online_retail_ii",
+        {"intent": "detail", "source": "customer_rfm", "metrics": ["avg_customer_spend"], "limit": 5},
+    )
+    assert '"r_days"' in compiled.sql
+    assert '"customer_id"' in compiled.sql
+    duck = DuckSession(REGISTRY.template_path("online_retail_ii"), read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    assert result.row_count > 0
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_compare_chart_uses_period_series_and_grain():
+    compiled, resolved, meta, metrics = compile_case(
+        "online_retail_ii",
+        {
+            "intent": "breakdown",
+            "source": "order_items",
+            "metrics": ["gmv"],
+            "dimensions": ["country"],
+            "time": {"relative": "近1个月", "grain": "month"},
+            "compare": True,
+            "limit": 5,
+        },
+    )
+    duck = DuckSession(REGISTRY.template_path("online_retail_ii"), read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    chart = build_chart(resolved, meta, [metrics["gmv"]], result)
+    assert chart.type == "bar"
+    assert chart.series == "period"
+    assert chart.x == "country"
+    assert chart.grain == "month"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_compare_without_dimension_becomes_table():
+    compiled, resolved, meta, metrics = compile_case(
+        "online_retail_ii",
+        {
+            "intent": "kpi",
+            "source": "order_items",
+            "metrics": ["gmv"],
+            "time": {"relative": "近1个月", "grain": "month"},
+            "compare": True,
+        },
+    )
+    duck = DuckSession(REGISTRY.template_path("online_retail_ii"), read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    chart = build_chart(resolved, meta, [metrics["gmv"]], result)
+    assert chart.type == "table"
+    assert chart.series is None
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_trend_bar_keeps_period_axis():
+    compiled, resolved, meta, metrics = compile_case(
+        "online_retail_ii",
+        {
+            "intent": "trend",
+            "source": "order_items",
+            "metrics": ["gmv"],
+            "time": {"relative": "近6个月", "grain": "month"},
+            "chart": "bar",
+        },
+    )
+    duck = DuckSession(REGISTRY.template_path("online_retail_ii"), read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    chart = build_chart(resolved, meta, [metrics["gmv"]], result)
+    assert chart.type == "bar"
+    assert chart.x == "period"
+    assert chart.series is None
+
+
+# ---------------------------------------------------------------------------
+# B2: empty results are not failures
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_empty_turn_persists_without_error_code():
+    meta = REGISTRY.get("online_retail_ii")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-empty",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(
+            run_turn(
+                context,
+                "亚特兰蒂斯的 GMV",
+                spec_override={
+                    "intent": "detail",
+                    "source": "order_items",
+                    "metrics": ["gmv"],
+                    "filters": [{"field": "country", "op": "eq", "value": "Atlantis"}],
+                    "time": {"relative": "近12个月"},
+                },
+            )
+        )
+    finally:
+        duck.close()
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert done["status"] == "empty"
+    stored = STORE.get_turn(done["turn_id"])
+    assert stored["error"] is None
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_incompatible_metrics_are_narrowed_not_fatal():
+    meta = REGISTRY.get("online_retail_ii")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-narrow",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(
+            run_turn(
+                context,
+                "近12个月 GMV 与活跃客户数",
+                spec_override={
+                    "intent": "kpi",
+                    "source": "order_items",
+                    "metrics": ["gmv", "active_customers"],
+                    "time": {"relative": "近12个月"},
+                },
+            )
+        )
+    finally:
+        duck.close()
+    done = next(event["data"] for event in events if event["event"] == "done")
+    chart = next(event["data"] for event in events if event["event"] == "chart")
+    plan_done = next(
+        event["data"]
+        for event in events
+        if event["event"] == "stage" and event["data"]["stage"] == "plan" and event["data"]["status"] == "done"
+    )
+    assert done["status"] == "ok"
+    assert chart["chart"]["y"] == ["gmv"]
+    assert "口径" in (plan_done.get("detail") or "")
+
+
+# ---------------------------------------------------------------------------
+# B3: monitor window and recent failures
+# ---------------------------------------------------------------------------
+
+
+def test_monitor_window_uses_datetime_and_filters_failures(tmp_path):
+    store = Store(path=tmp_path / "monitor.sqlite3")
+    now = datetime.now(timezone.utc)
+
+    def add_turn(turn_id: str, status: str, created: datetime) -> None:
+        store.execute(
+            "INSERT INTO turns (turn_id, session_id, question, status, error, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (turn_id, "s-test", "q", status, "boom", created.isoformat(timespec="seconds")),
+        )
+
+    add_turn("recent-ok", "ok", now - timedelta(hours=1))
+    add_turn("recent-error", "error", now - timedelta(hours=2))
+    add_turn("recent-running", "running", now - timedelta(minutes=5))
+    add_turn("old-error", "error", now - timedelta(days=8))
+    add_turn("boundary-old", "ok", now - timedelta(days=7, hours=2))
+
+    summary = store.monitor_summary(days=7)
+    assert summary["total_turns"] == 3
+    ids = {item["turn_id"] for item in summary["recent_failures"]}
+    assert "recent-error" in ids
+    assert "recent-running" not in ids
+    assert "old-error" not in ids
+    store.close()
+
+
+# ---------------------------------------------------------------------------
+# C1: uploads
+# ---------------------------------------------------------------------------
+
+
+def test_upload_path_traversal_is_rejected():
+    assert not is_upload_id("up_../../etc")
+    assert load_upload("up_../../etc") is None
+    assert load_upload("up_0123abcd") is None or True  # may not exist; must not raise
+
+
+def test_upload_time_field_and_small_numeric_columns():
+    csv = (
+        "order_date,date,amount\n"
+        "2024-01-01,2024-02-01,10\n"
+        "2024-01-02,2024-02-02,20\n"
+    )
+    result = save_upload("two-rows.csv", csv.encode("utf-8"))
+    meta = result["meta"]
+    assert meta.time_field == "order_date"
+    # "date" is a substring of "order_date" but must remain a usable dimension.
+    assert any("date" in question["text"] for question in meta.questions)
+    # two distinct values used to be filtered out by `distinct > 2`
+    assert "sum_amount" in result["metrics"]
+
+
+def test_upload_dt_column_is_parsed_as_date():
+    csv = "dt,amount\n2024-01-01,10\n2024-01-02,20\n"
+    result = save_upload("dt.csv", csv.encode("utf-8"))
+    meta = result["meta"]
+    assert meta.time_field == "dt"
+    assert meta.anchor == date(2024, 1, 2)
+
+
+@pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
+def test_prepared_data_nulls_suspicious_birth_years():
+    connection = duckdb.connect(str(REGISTRY.template_path("customer_personality")), read_only=True)
+    try:
+        bad = connection.execute(
+            "SELECT count(*) FROM customers WHERE birth_year IN (1893, 1899, 1900) AND age IS NOT NULL"
+        ).fetchone()[0]
+        total = connection.execute("SELECT count(*) FROM customers").fetchone()[0]
+    finally:
+        connection.close()
+    assert bad == 0
+    assert total == 2240
+
+
+# ---------------------------------------------------------------------------
+# D2: MockLLM rules
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
+def test_mock_prefers_the_dimension_explicitly_introduced_by_按():
+    meta = REGISTRY.get("customer_personality")
+    result = MockLLM().plan_spec(meta, REGISTRY.metrics(meta.id), "按学历看婚姻状态的人均消费")
+    spec = result.data["spec"]
+    assert spec["dimensions"][0] == "education_level"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_mock_trend_without_relative_time_still_uses_trend_intent():
+    meta = REGISTRY.get("online_retail_ii")
+    result = MockLLM().plan_spec(meta, REGISTRY.metrics(meta.id), "GMV月度趋势")
+    spec = result.data["spec"]
+    assert spec["intent"] == "trend"
+    assert spec["chart"] == "line"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_mock_patch_keeps_time_only_followup_but_replans_on_metric_switch():
+    meta = REGISTRY.get("online_retail_ii")
+    llm = MockLLM()
+    metrics = REGISTRY.metrics(meta.id)
+    first = llm.plan_spec(meta, metrics, "近12个月GMV月度趋势")
+    previous = QuerySpec(**{"dataset_id": meta.id, **first.data["spec"]})
+
+    patched = llm.plan_spec(meta, metrics, "最近三个月呢", previous)
+    patched_spec = patched.data["spec"]
+    assert patched_spec["time"]["relative"] in {"近3个月", "最近三个月", "近三个月"}
+    assert "gmv" in patched_spec["metrics"]
+
+    # A different source must replan instead of silently keeping the old metric.
+    switched = llm.plan_spec(meta, metrics, "最近的复购率", previous)
+    assert switched.data["spec"]["metrics"] == ["repurchase_rate"]
+
+
+# ---------------------------------------------------------------------------
+# D1: data egress + session/cache behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_data_egress_strict_omits_rows():
+    meta, metrics = upload_meta()
+    spec = QuerySpec(dataset_id=meta.id, source="upload", intent="kpi", metrics=["sum_amount"])
+    result = ResultSet(columns=["amount"], rows=[[1], [2]], row_count=2)
+    payload = insight_payload(meta, spec, list(metrics.values()), result, [], include_rows=False)
+    assert payload["rows"] == []
+    assert payload["columns"] == ["amount"]
+
+
+class _DummyDuck:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _dummy_session(session_id: str, duck: _DummyDuck) -> api_module.SessionState:
+    meta, metrics = upload_meta()
+    return api_module.SessionState(
+        session_id=session_id,
+        meta=meta,
+        metrics=metrics,
+        duck=duck,  # type: ignore[arg-type]
+        kind="upload",
+    )
+
+
+def test_session_cache_ttl_and_capacity():
+    state = api_module.AppState(registry=REGISTRY, llm=MockLLM(), ttl_seconds=10, max_sessions=1)
+    duck = _DummyDuck()
+    session = _dummy_session("s1", duck)
+    state.touch(session)
+    state.evict(now=time.monotonic() + 11)
+    assert duck.closed is True
+    assert "s1" not in state.sessions
+
+    first, second = _DummyDuck(), _DummyDuck()
+    state.touch(_dummy_session("s2", first))
+    state.touch(_dummy_session("s3", second))
+    state.evict()
+    assert first.closed is True  # LRU overflow closed the oldest
+    assert "s3" in state.sessions
+
+
+def test_active_turn_is_not_evicted_and_blocks_a_second_turn():
+    state = api_module.AppState(registry=REGISTRY, llm=MockLLM(), ttl_seconds=1, max_sessions=8)
+    duck = _DummyDuck()
+    session = _dummy_session("s4", duck)
+    assert session.begin_turn() is True
+    assert session.begin_turn() is False
+    state.touch(session)
+    state.evict(now=time.monotonic() + 100)
+    assert duck.closed is False
+    session.end_turn()
+    assert session.begin_turn() is True
+
+
+# ---------------------------------------------------------------------------
+# HTTP: traversal, concurrent turn, pin/refresh persistence
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def client() -> TestClient:
+    return TestClient(app)
+
+
+def _stream(client: TestClient, session_id: str, question: str, spec: dict | None = None) -> dict:
+    events: dict[str, list] = {}
+    payload: dict = {"session_id": session_id, "question": question}
+    if spec:
+        payload["spec"] = spec
+    with client.stream("POST", "/api/chat/stream", json=payload) as response:
+        name = None
+        for line in response.iter_lines():
+            if line.startswith("event: "):
+                name = line[7:]
+            elif line.startswith("data: ") and name:
+                events.setdefault(name, []).append(json.loads(line[6:]))
+    return events
+
+
+def test_api_rejects_traversal_dataset_id(client: TestClient):
+    response = client.post("/api/sessions", json={"dataset_id": "up_../../etc"})
+    assert response.status_code == 404
+
+
+def test_api_rejects_concurrent_turn(client: TestClient):
+    datasets = client.get("/api/datasets").json()["datasets"]
+    dataset = next(item for item in datasets if item["id"] == "online_retail_ii")
+    if not dataset["ready"]:
+        pytest.skip("dataset not prepared")
+    session = client.post("/api/sessions", json={"dataset_id": "online_retail_ii"}).json()
+    state = api_module.get_state()
+    live = state.sessions[session["session_id"]]
+    live.active_turn = "test"
+    live.active_since = time.monotonic()
+    try:
+        response = client.post(
+            "/api/chat/stream",
+            json={"session_id": session["session_id"], "question": "GMV 趋势"},
+        )
+        assert response.status_code == 409
+    finally:
+        live.active_turn = None
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_refresh_persists_new_sql_and_pin_requires_ok_turn(client: TestClient):
+    datasets = client.get("/api/datasets").json()["datasets"]
+    dataset = next(item for item in datasets if item["id"] == "online_retail_ii")
+    session = client.post("/api/sessions", json={"dataset_id": dataset["id"]}).json()
+    question = dataset["questions"][0]
+    events = _stream(client, session["session_id"], question["text"], question["spec"])
+    turn_id = events["done"][0]["turn_id"]
+
+    card = client.post("/api/boards", json={"turn_id": turn_id, "title": "刷新持久化"}).json()
+    refresh = client.post(f"/api/boards/{card['card_id']}/refresh")
+    assert refresh.status_code == 200
+    refreshed_sql = refresh.json()["sql"]
+    cards = client.get("/api/boards").json()["cards"]
+    stored = next(item for item in cards if item["card_id"] == card["card_id"])
+    assert stored["sql"] == refreshed_sql
+    assert stored["result"]["columns"] == refresh.json()["columns"]
+
+    STORE.update_turn(turn_id, status="error")
+    try:
+        blocked = client.post("/api/boards", json={"turn_id": turn_id})
+        assert blocked.status_code == 409
+    finally:
+        STORE.update_turn(turn_id, status="ok")
+
+    STORE.update_card(card["card_id"], spec={"bad": True})
+    invalid = client.post(f"/api/boards/{card['card_id']}/refresh")
+    assert invalid.status_code in {409, 422}

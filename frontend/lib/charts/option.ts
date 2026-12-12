@@ -1,6 +1,13 @@
 import type { EChartsOption } from "echarts";
 import type { ChartSpec } from "@/lib/api/types";
-import { formatAxis, formatTimeLabel, formatValue } from "@/lib/format";
+import {
+  escapeHtml,
+  formatAxis,
+  formatPeriod,
+  formatPeriodFull,
+  formatValue,
+  type TimeGrain,
+} from "@/lib/format";
 
 export const PALETTE = ["#2f6fed", "#14b8a6", "#f59e0b", "#8b5cf6", "#ef4444", "#0ea5e9", "#84cc16", "#ec4899"];
 
@@ -10,6 +17,10 @@ export function isKpi(chart: ChartSpec): boolean {
 
 export function isTable(chart: ChartSpec): boolean {
   return chart.type === "table";
+}
+
+function unique(values: string[]): string[] {
+  return Array.from(new Set(values));
 }
 
 export function buildChartOption(
@@ -26,7 +37,15 @@ export function buildChartOption(
 
   const labelFor = (column: string) => chart.labels[column] ?? column;
   const kindFor = (metric: string) => chart.number_format[metric] ?? "number";
-  const isTimeAxis = chart.x === "period" || /date|month|period/i.test(chart.x ?? "");
+  const grain: TimeGrain | null =
+    chart.grain ?? (chart.x === "period" ? "month" : null);
+  const timeAxis = Boolean(grain) && (chart.x === "period" || /date|month|period/i.test(chart.x ?? ""));
+  const years = new Set(
+    rows
+      .map((row) => String(row[xIndex] ?? "").slice(0, 4))
+      .filter((year) => /^\d{4}$/.test(year)),
+  );
+  const sameYear = years.size <= 1;
 
   if (chart.type === "pie") {
     const metric = chart.y[0];
@@ -40,7 +59,7 @@ export function buildChartOption(
       tooltip: {
         trigger: "item",
         formatter: (params: any) =>
-          `${params.name}<br/><b>${formatValue(params.value, kind)}</b>（${params.percent}%）`,
+          `${escapeHtml(params.name)}<br/><b>${escapeHtml(formatValue(params.value, kind))}</b>（${params.percent}%）`,
       },
       legend: { bottom: 0, icon: "circle", itemWidth: 8, itemHeight: 8, textStyle: { color: "#475569" } },
       series: [
@@ -56,16 +75,17 @@ export function buildChartOption(
     };
   }
 
-  const categories = rows.map((row) => String(row[xIndex] ?? ""));
-  const timeLabels = categories.map((item) => formatTimeLabel(item));
-  const sameYear = new Set(timeLabels.map((label) => label.slice(0, 4))).size === 1;
-  const axisData = isTimeAxis ? timeLabels : categories;
+  const seriesField =
+    chart.series && chart.series !== chart.x && columns.includes(chart.series) ? chart.series : null;
+  const metricBySeries = new Map<string, string>();
+  const categoriesRaw = unique(rows.map((row) => String(row[xIndex] ?? "")));
+  const seriesValues = seriesField
+    ? unique(rows.map((row) => String(row[columns.indexOf(seriesField)] ?? "")))
+    : [];
 
-  const series = yIndexes.map((index, order) => {
-    const metric = chart.y[order] ?? columns[index];
-    const kind = kindFor(metric);
+  function baseSeries(name: string, data: Array<number | null>, withMarkLine: boolean) {
     return {
-      name: labelFor(metric),
+      name,
       type: chart.type === "line" ? "line" : "bar",
       smooth: false,
       symbolSize: 6,
@@ -74,16 +94,16 @@ export function buildChartOption(
       itemStyle: { borderRadius: chart.type === "bar" ? [4, 4, 0, 0] : undefined },
       lineStyle: chart.type === "line" ? { width: 2.4 } : undefined,
       areaStyle: chart.type === "line" && yIndexes.length === 1 ? { opacity: 0.08 } : undefined,
-      data: rows.map((row) => (typeof row[index] === "number" ? row[index] : null)),
+      data,
       markLine:
-        order === 0 && chart.annotations?.length
+        withMarkLine && chart.annotations?.length
           ? {
               silent: true,
               symbol: "none",
               lineStyle: { type: "dashed", color: "#94a3b8" },
               label: {
                 position: "insideEndTop",
-                formatter: `均值 ${formatAxis(chart.annotations[0].value, kind)}`,
+                formatter: `均值 ${formatAxis(chart.annotations[0].value, kindFor(chart.y[0]))}`,
                 color: "#64748b",
                 fontSize: 11,
               },
@@ -91,7 +111,46 @@ export function buildChartOption(
             }
           : undefined,
     };
-  });
+  }
+
+  const series: Array<Record<string, unknown>> = [];
+  if (seriesField) {
+    const seriesIndex = columns.indexOf(seriesField);
+    for (const yIndex of yIndexes) {
+      const metric = columns[yIndex];
+      for (const seriesValue of seriesValues) {
+        const lookup = new Map<string, number | null>();
+        for (const row of rows) {
+          if (String(row[seriesIndex] ?? "") !== seriesValue) continue;
+          const value = row[yIndex];
+          lookup.set(String(row[xIndex] ?? ""), typeof value === "number" ? value : null);
+        }
+        const name =
+          yIndexes.length > 1
+            ? `${labelFor(metric)} · ${labelFor(seriesValue)}`
+            : labelFor(seriesValue);
+        metricBySeries.set(name, metric);
+        series.push(baseSeries(name, categoriesRaw.map((category) => lookup.get(category) ?? null), false));
+      }
+    }
+  } else {
+    for (const [order, index] of yIndexes.entries()) {
+      const metric = chart.y[order] ?? columns[index];
+      const name = labelFor(metric);
+      metricBySeries.set(name, metric);
+      series.push(
+        baseSeries(
+          name,
+          rows.map((row) => (typeof row[index] === "number" ? row[index] : null)),
+          order === 0,
+        ),
+      );
+    }
+  }
+
+  const axisData = timeAxis && grain
+    ? categoriesRaw.map((category) => formatPeriod(category, grain, sameYear))
+    : categoriesRaw;
 
   return {
     color: PALETTE,
@@ -101,12 +160,15 @@ export function buildChartOption(
       axisPointer: { type: chart.type === "bar" ? "shadow" : "line" },
       formatter: (params: any) => {
         const items = Array.isArray(params) ? params : [params];
-        const head = items[0]?.axisValueLabel ?? items[0]?.name ?? "";
+        const rawHead = items[0]?.axisValue ?? items[0]?.name ?? "";
+        const head = timeAxis && grain ? formatPeriodFull(rawHead, grain) : String(rawHead);
         const lines = items.map((item: any) => {
-          const metric = chart.y[item.seriesIndex] ?? "";
-          return `${item.marker}${item.seriesName}: <b>${formatValue(item.value, kindFor(metric))}</b>`;
+          const metric = metricBySeries.get(item.seriesName) ?? "";
+          return `${item.marker}${escapeHtml(item.seriesName)}: <b>${escapeHtml(
+            formatValue(item.value, kindFor(metric)),
+          )}</b>`;
         });
-        return [head, ...lines].join("<br/>");
+        return [escapeHtml(head), ...lines].join("<br/>");
       },
     },
     legend:
@@ -123,11 +185,7 @@ export function buildChartOption(
         fontSize: 11,
         hideOverlap: true,
         interval: axisData.length > 14 ? Math.floor(axisData.length / 10) : 0,
-        rotate: !isTimeAxis && categories.some((item) => item.length > 10) ? 24 : 0,
-        formatter: (value: string) => {
-          if (!isTimeAxis) return value;
-          return sameYear ? `${Number(value.slice(5, 7))}月` : value.slice(2);
-        },
+        rotate: !timeAxis && categoriesRaw.some((item) => item.length > 10) ? 24 : 0,
       },
     },
     yAxis: {

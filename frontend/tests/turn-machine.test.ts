@@ -83,4 +83,20 @@ describe("fromSummary", () => {
     expect(turn.status).toBe("succeeded");
     expect(turn.chart).toBeUndefined();
   });
+
+  it("never renders a legacy EMPTY_RESULT as a failure", () => {
+    const turn = fromSummary({
+      turn_id: "empty1",
+      question: "条件太窄",
+      status: "empty",
+      created_at: "2026-12-11T00:00:00Z",
+      latency_ms: 10,
+      repairs: 0,
+      error: "EMPTY_RESULT",
+      mode: "deepseek",
+      has_chart: false,
+    });
+    expect(turn.status).toBe("empty");
+    expect(turn.error).toBeUndefined();
+  });
 });

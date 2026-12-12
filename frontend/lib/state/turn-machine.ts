@@ -57,24 +57,28 @@ export function mapBackendStatus(status: string | null | undefined): UiTurnStatu
 }
 
 export function fromSummary(summary: TurnSummary): UiTurn {
+  const status = mapBackendStatus(summary.status);
   return {
     id: summary.turn_id,
     question: summary.question,
-    status: mapBackendStatus(summary.status),
+    status,
     stages: [],
-    error: summary.error ? { code: "BACKEND", message: summary.error } : undefined,
+    // "empty" is a successful query with no rows; its error field may carry the
+    // legacy EMPTY_RESULT code and must not be rendered as a failure.
+    error: status === "empty" || !summary.error ? undefined : { code: "BACKEND", message: summary.error },
   };
 }
 
 export function fromDetail(detail: TurnDetail): UiTurn {
+  const status = mapBackendStatus(detail.status);
   return {
     id: detail.turn_id,
     question: detail.question,
-    status: mapBackendStatus(detail.status),
+    status,
     stages: [],
     chart: detail.chart ?? undefined,
     insight: detail.insight ?? undefined,
-    error: detail.error ? { code: "BACKEND", message: detail.error } : undefined,
+    error: status === "empty" || !detail.error ? undefined : { code: "BACKEND", message: detail.error },
   };
 }
 

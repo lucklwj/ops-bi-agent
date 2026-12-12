@@ -46,7 +46,7 @@ describe("buildChartOption", () => {
     expect(series[0].markLine.data[0].yAxis).toBe(10);
   });
 
-  it("formats period categories as year-month", () => {
+  it("formats month periods with the month label", () => {
     const option = buildChartOption(
       { ...base, type: "line", x: "period", labels: { period: "期间" } },
       ["period", "orders"],
@@ -55,6 +55,72 @@ describe("buildChartOption", () => {
         ["2011-02-01 00:00:00", 20],
       ],
     );
-    expect((option!.xAxis as any).data).toEqual(["2011-01", "2011-02"]);
+    expect((option!.xAxis as any).data).toEqual(["1月", "2月"]);
+  });
+
+  it("keeps day-level labels when the query grain is day", () => {
+    const option = buildChartOption(
+      { ...base, type: "line", x: "period", grain: "day", labels: { period: "日期" } },
+      ["period", "orders"],
+      [
+        ["2011-12-01 00:00:00", 10],
+        ["2011-12-02 00:00:00", 20],
+      ],
+    );
+    expect((option!.xAxis as any).data).toEqual(["12/1", "12/2"]);
+  });
+
+  it("keeps year-level labels when the query grain is year", () => {
+    const option = buildChartOption(
+      { ...base, type: "bar", x: "period", grain: "year", labels: { period: "年份" } },
+      ["period", "orders"],
+      [
+        ["2011-01-01 00:00:00", 10],
+        ["2012-01-01 00:00:00", 20],
+      ],
+    );
+    expect((option!.xAxis as any).data).toEqual(["2011", "2012"]);
+  });
+
+  it("pivots compare rows into current/previous series", () => {
+    const compare: ChartSpec = {
+      ...base,
+      x: "country",
+      y: ["gmv"],
+      series: "period",
+      grain: "month",
+      labels: { country: "国家", gmv: "GMV", current: "本期", previous: "上期" },
+      number_format: { gmv: "currency" },
+    };
+    const option = buildChartOption(
+      compare,
+      ["country", "period", "gmv"],
+      [
+        ["英国", "current", 100],
+        ["英国", "previous", 80],
+        ["德国", "current", 50],
+        ["德国", "previous", 40],
+      ],
+    );
+    const series = option!.series as any[];
+    expect((option!.xAxis as any).data).toEqual(["英国", "德国"]);
+    expect(series.map((item) => item.name)).toEqual(["本期", "上期"]);
+    expect(series[0].data).toEqual([100, 50]);
+    expect(series[1].data).toEqual([80, 40]);
+  });
+
+  it("escapes HTML in tooltips", () => {
+    const option = buildChartOption(
+      { ...base, x: "channel" },
+      ["channel", "orders"],
+      [["<img src=x onerror=alert(1)>", 1]],
+    );
+    const formatter = (option!.tooltip as any).formatter;
+    const html = formatter([
+      { axisValue: "<img src=x>", seriesName: "<b>渠道</b>", value: 1, marker: "" },
+    ]);
+    expect(html).not.toContain("<img src=x>");
+    expect(html).not.toContain("<b>渠道</b>");
+    expect(html).toContain("&lt;img src=x&gt;");
   });
 });

@@ -131,7 +131,7 @@ def load_customer_personality(raw: Path) -> tuple[pl.DataFrame, dict[str, Any]]:
         ).alias("total_purchases"),
         (pl.col("kid_home") + pl.col("teen_home")).alias("children"),
         (pl.col("kid_home") + pl.col("teen_home") + 1).alias("household_size"),
-        pl.when(pl.col("birth_year").is_between(1900, 2014))
+        pl.when(pl.col("birth_year").is_between(1901, 2014))
         .then(2014 - pl.col("birth_year"))
         .otherwise(None)
         .alias("age"),

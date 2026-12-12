@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 /**
@@ -23,6 +23,7 @@ export function Dialog({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement | null>(null);
+  const titleId = useId();
 
   useEffect(() => {
     const element = ref.current;
@@ -35,13 +36,13 @@ export function Dialog({
     <dialog
       ref={ref}
       onClose={onClose}
-      aria-labelledby="app-dialog-title"
+      aria-labelledby={titleId}
       className={`m-auto max-h-[90vh] w-[calc(100%-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-surface p-0 text-ink shadow-2xl backdrop:bg-slate-900/40 ${
         wide ? "max-w-4xl" : "max-w-lg"
       }`}
     >
       <div className="flex items-center gap-3 border-b border-line px-5 py-3">
-        <h2 id="app-dialog-title" className="text-[15px] font-semibold">
+        <h2 id={titleId} className="text-[15px] font-semibold">
           {title}
         </h2>
         <button

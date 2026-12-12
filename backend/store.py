@@ -288,6 +288,22 @@ class Store:
         )
         return card_id
 
+    def update_card(self, card_id: str, **fields: Any) -> None:
+        """Persist a refreshed snapshot so reload/export see the same result."""
+        allowed = {"title", "spec", "sql", "chart", "insight", "result"}
+        encoded: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key not in allowed or value is None:
+                continue
+            encoded[key] = json.dumps(value, ensure_ascii=False) if key in {"spec", "chart", "insight", "result"} else value
+        if not encoded:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in encoded)
+        self.execute(
+            f"UPDATE boards SET {assignments} WHERE card_id = ?",
+            (*encoded.values(), card_id),
+        )
+
     def list_cards(self) -> list[dict[str, Any]]:
         rows = self.execute("SELECT * FROM boards ORDER BY created_at DESC")
         return [self._decode_card(dict(row)) for row in rows]
@@ -314,7 +330,7 @@ class Store:
         since = f"-{max(days, 1)} days"
         turns = self.execute(
             "SELECT status, repairs, latency_ms, tokens_in, tokens_out, created_at FROM turns "
-            "WHERE created_at >= datetime('now', ?)",
+            "WHERE datetime(created_at) >= datetime('now', ?)",
             (since,),
         )
         rows = [dict(row) for row in turns]
@@ -332,7 +348,7 @@ class Store:
 
         stages = self.execute(
             "SELECT stage, latency_ms, outcome, error_code, ts FROM turn_stage "
-            "WHERE ts >= datetime('now', ?)",
+            "WHERE datetime(ts) >= datetime('now', ?)",
             (since,),
         )
         stage_rows = [dict(row) for row in stages]
@@ -379,7 +395,10 @@ class Store:
                 dict(row)
                 for row in self.execute(
                     "SELECT turn_id, question, status, error, created_at FROM turns "
-                    "WHERE status != 'ok' ORDER BY created_at DESC LIMIT 10"
+                    "WHERE status IN ('error', 'interrupted') "
+                    "AND datetime(created_at) >= datetime('now', ?) "
+                    "ORDER BY created_at DESC LIMIT 10",
+                    (since,),
                 )
             ],
         }

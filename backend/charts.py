@@ -9,6 +9,8 @@ from .models import ChartSpec, DatasetMeta, MetricRef, QuerySpec, ResultSet
 
 VIEW_LABELS = {
     "period": "期间",
+    "current": "本期",
+    "previous": "上期",
     "segment": "客户分层",
     "campaign_no": "活动轮次",
     "category": "品类",
@@ -39,8 +41,14 @@ def build_chart(
     metric_ids = [metric.id for metric in metrics if metric.id in columns]
     non_metric = [column for column in columns if column not in metric_ids]
     dims = [column for column in non_metric if column != "period"]
+    has_period = "period" in columns
+    is_compare = bool(spec.compare)
 
-    if spec.chart:
+    if is_compare:
+        # A two-row "this period vs last period" result has no dimension to plot;
+        # a table is honest, while a grouped bar needs at least one dimension.
+        chart_type = "table" if not dims else "bar"
+    elif spec.chart:
         chart_type = spec.chart
     elif spec.intent == "kpi":
         chart_type = "kpi"
@@ -57,7 +65,7 @@ def build_chart(
 
     if chart_type == "pie" and len(dims) != 1:
         chart_type = "bar"
-    if chart_type != "kpi" and not non_metric:
+    if chart_type not in {"kpi", "table"} and not non_metric:
         chart_type = "kpi"
 
     number_format = {metric.id: metric.format for metric in metrics}
@@ -69,12 +77,23 @@ def build_chart(
     if result.truncated:
         note_parts.append(f"结果已截断为前 {result.row_count} 行")
 
-    x_field = "period" if chart_type == "line" and "period" in columns else (dims[0] if dims else None)
+    if is_compare and dims and has_period:
+        x_field: str | None = dims[0]
+        series_field: str | None = "period"
+    elif has_period and not dims and chart_type != "kpi":
+        # Trend rendered as a bar still needs the period axis.
+        x_field = "period"
+        series_field = None
+    else:
+        x_field = dims[0] if dims else None
+        series_field = None
+
     chart = ChartSpec(
         type=chart_type,
         x=x_field,
         y=metric_ids,
-        series="period" if "period" in columns and chart_type != "line" else None,
+        series=series_field,
+        grain=spec.time.grain if spec.time else None,
         title=spec.title or "、".join(metric.name for metric in metrics),
         number_format=number_format,
         labels=labels,
@@ -82,7 +101,7 @@ def build_chart(
         note="；".join(note_parts) or None,
     )
 
-    if chart_type == "bar" and len(metric_ids) == 1 and dims:
+    if chart_type == "bar" and len(metric_ids) == 1 and dims and not is_compare:
         index = columns.index(metric_ids[0])
         values = [float(row[index]) for row in result.rows if isinstance(row[index], (int, float))]
         if len(values) > 2:

@@ -194,11 +194,12 @@ def strip_ungrounded(insight, result: ResultSet):
         else:
             kept_bullets.append(bullet)
     headline = insight.headline
-    if ungrounded_numbers(headline, result):
+    headline_replaced = bool(ungrounded_numbers(headline, result))
+    if headline_replaced:
         headline = "按当前查询结果生成了图表，详见下方数据"
     insight.bullets = kept_bullets
     insight.headline = headline
-    if dropped:
+    if dropped or headline_replaced:
         LOGGER.info("dropped ungrounded claims: %s", [item[:80] for item in dropped[:3]])
         insight.caveats.append("部分自动生成的结论因数字无法回溯到结果集，已被移除")
     return insight

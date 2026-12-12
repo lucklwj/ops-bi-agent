@@ -57,6 +57,7 @@ export default function BoardPage() {
           item.card_id === card.card_id
             ? {
                 ...item,
+                sql: result.sql,
                 chart: result.chart,
                 result: { columns: result.columns, rows: result.rows },
               }

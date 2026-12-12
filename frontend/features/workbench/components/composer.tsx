@@ -29,7 +29,7 @@ export function Composer({
           value={value}
           rows={1}
           disabled={disabled}
-          placeholder={busy ? "正在分析…" : "用日常话提问，例如：近三个月各渠道转化率对比"}
+          placeholder={busy ? "正在分析…" : "用日常话提问，例如：近 12 个月 GMV 月度趋势"}
           aria-describedby="ask-hint"
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
