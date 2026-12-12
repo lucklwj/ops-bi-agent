@@ -66,7 +66,7 @@ export default function WorkbenchPage() {
 
   const [busy, setBusy] = useState(false);
   const [input, setInput] = useState("");
-  const [drawer, setDrawer] = useState<ChartPayload | null>(null);
+  const [drawer, setDrawer] = useState<{ payload: ChartPayload; stepId?: string } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [uploading, setUploading] = useState(false);
@@ -418,7 +418,10 @@ export default function WorkbenchPage() {
             key={turn.id}
             turn={turn}
             onAsk={(text) => void ask(text)}
-            onOpenSql={(item) => item.chart && setDrawer(item.chart)}
+            onOpenSql={(item) => item.chart && setDrawer({ payload: item.chart })}
+            onOpenStep={(item, stepId) =>
+              item.chart && setDrawer({ payload: item.chart, stepId })
+            }
             onPin={(item, stepId) => void pin(item, stepId)}
             onFeedback={(item, value) => void feedback(item, value)}
             onLoad={(item) => void loadHistory(item)}
@@ -441,7 +444,13 @@ export default function WorkbenchPage() {
         </p>
       </section>
 
-      {drawer ? <SqlDrawer chart={drawer} onClose={() => setDrawer(null)} /> : null}
+      {drawer ? (
+        <SqlDrawer
+          chart={drawer.payload}
+          initialStepId={drawer.stepId}
+          onClose={() => setDrawer(null)}
+        />
+      ) : null}
 
       <Dialog
         open={infoOpen}

@@ -145,11 +145,41 @@ describe("InsightBlock", () => {
     expect(screen.getByText("历史要点 1")).toBeInTheDocument();
     expect(screen.queryByText("归因推测")).toBeNull();
   });
+
+  it("compact mode folds extras and opens step evidence", async () => {
+    const onOpenStep = vi.fn();
+    const insight: Insight = {
+      headline: "紧凑洞察",
+      facts: [
+        { text: "事实一", step_id: "s1" },
+        { text: "事实二", step_id: "s2" },
+        { text: "事实三", step_id: "s1" },
+        { text: "事实四", step_id: "s2" },
+      ],
+      hypotheses: [
+        { text: "推测一" },
+        { text: "推测二" },
+        { text: "推测三" },
+      ],
+      caveats: ["说明一", "说明二", "说明三"],
+      next_suggestions: ["不该出现的建议"],
+      generated_by: "mock",
+    };
+    render(<InsightBlock insight={insight} compact onOpenStep={onOpenStep} />);
+    expect(screen.getByText("紧凑洞察")).toBeInTheDocument();
+    expect(screen.getByText("数据事实")).toBeInTheDocument();
+    expect(screen.getByText("归因推测")).toBeInTheDocument();
+    expect(screen.getByText(/展开全部洞察/)).toBeInTheDocument();
+    expect(screen.queryByText(/不该出现的建议/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "步骤 2" }));
+    expect(onOpenStep).toHaveBeenCalledWith("s2");
+  });
 });
 
 const handlers = {
   onAsk: () => {},
   onOpenSql: () => {},
+  onOpenStep: () => {},
   onPin: () => {},
   onFeedback: () => {},
 };

@@ -10,6 +10,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { ErrorState } from "@/components/ui/error-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChartCard } from "@/features/workbench/components/chart-card";
+import { InsightBlock } from "@/features/workbench/components/insight-block";
 import { deleteCard, exportCardUrl, getBoards, refreshCard } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
 import type { BoardCard } from "@/lib/api/types";
@@ -143,9 +144,7 @@ export default function BoardPage() {
                 ) : (
                   <p className="py-8 text-center text-sm text-muted">缺少数据快照，请点「按最新口径重算」。</p>
                 )}
-                {card.insight?.headline ? (
-                  <p className="mt-2 text-[13px] text-ink-soft">{card.insight.headline}</p>
-                ) : null}
+                {card.insight ? <InsightBlock insight={card.insight} compact /> : null}
               </div>
               <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
                 <Button onClick={() => void refresh(card)} disabled={busy === card.card_id}>

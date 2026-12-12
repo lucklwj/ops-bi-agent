@@ -40,6 +40,7 @@ test("核心闭环：选数据集 → 提问 → 图表 → SQL → 固定 → �
   await page.getByRole("link", { name: "我的看板" }).click();
   await expect(page.getByRole("heading", { name: "分析看板" })).toBeVisible();
   await expect(page.getByText("近 12 个月 GMV 月度趋势").first()).toBeVisible();
+  await expect(page.getByText("数据事实").first()).toBeVisible();
 
   expect(errors).toEqual([]);
 });
@@ -100,12 +101,12 @@ test("两步诊断展示分析路径", async ({ page }) => {
   await composer.fill("为什么最近GMV下跌");
   await composer.press("Enter");
   await expect(page.getByText(/自动下钻/)).toBeVisible({ timeout: 180_000 });
-  await expect(page.getByText("步骤 1")).toBeVisible();
-  await expect(page.getByText("步骤 2")).toBeVisible();
+  await expect(page.getByText("步骤 1").first()).toBeVisible();
+  await expect(page.getByText("步骤 2").first()).toBeVisible();
   await expect(page.getByText("整体趋势")).toBeVisible();
 
-  await page.getByRole("button", { name: "查看 SQL 与数据明细" }).click();
-  await page.getByRole("tab", { name: /步骤 2/ }).click();
+  await page.getByRole("button", { name: "步骤 2" }).first().click();
+  await expect(page.getByRole("tab", { name: /步骤 2/ })).toHaveAttribute("aria-selected", "true");
   await expect(page.locator("pre")).toContainText("country");
   await page.getByRole("button", { name: "关闭", exact: true }).click();
 

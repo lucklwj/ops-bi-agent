@@ -15,10 +15,19 @@ interface SpecShape {
   time?: { range?: { start?: string; end?: string }; relative?: string; grain?: string };
 }
 
-export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: () => void }) {
+export function SqlDrawer({
+  chart,
+  onClose,
+  initialStepId,
+}: {
+  chart: ChartPayload;
+  onClose: () => void;
+  initialStepId?: string;
+}) {
   const steps = chart.steps ?? [];
   const [activeId, setActiveId] = useState<string | null>(
-    steps.length ? steps[steps.length - 1].step_id : null,
+    steps.find((step) => step.step_id === initialStepId)?.step_id ??
+      (steps.length ? steps[steps.length - 1].step_id : null),
   );
   const [copied, setCopied] = useState(false);
   const active = steps.find((step) => step.step_id === activeId) ?? null;

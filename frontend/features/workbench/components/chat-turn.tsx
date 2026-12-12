@@ -23,6 +23,7 @@ export function ChatTurn({
   turn,
   onAsk,
   onOpenSql,
+  onOpenStep,
   onPin,
   onFeedback,
   onLoad,
@@ -30,6 +31,7 @@ export function ChatTurn({
   turn: UiTurn;
   onAsk: (text: string) => void;
   onOpenSql: (turn: UiTurn) => void;
+  onOpenStep: (turn: UiTurn, stepId: string) => void;
   onPin: (turn: UiTurn, stepId?: string) => void;
   onFeedback: (turn: UiTurn, value: "up" | "down") => void;
   onLoad?: (turn: UiTurn) => void;
@@ -157,7 +159,13 @@ export function ChatTurn({
             </div>
           ) : null}
 
-          {turn.insight ? <InsightBlock insight={turn.insight} onAsk={onAsk} /> : null}
+          {turn.insight ? (
+            <InsightBlock
+              insight={turn.insight}
+              onAsk={onAsk}
+              onOpenStep={(stepId) => onOpenStep(turn, stepId)}
+            />
+          ) : null}
         </div>
 
         {hasResult ? (
