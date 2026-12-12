@@ -7,7 +7,9 @@ small, and exposes a compact string for the planner prompt.
 
 from __future__ import annotations
 
+import calendar
 import json
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -49,17 +51,51 @@ def _metric_column(spec: QuerySpec, result: ResultSet) -> str | None:
 def _period_value(value: Any, grain: str | None) -> str:
     """Normalize a period to the grain the user asked for (month -> YYYY-MM)."""
     text = value.isoformat() if isinstance(value, (datetime, date)) else str(value)
+    if not re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text
     if grain == "year":
         return text[:4]
-    if grain == "quarter" and len(text) >= 7:
+    if grain == "quarter":
         month = int(text[5:7])
         return f"{text[:4]} Q{(month - 1) // 3 + 1}"
-    if grain == "month" and len(text) >= 7:
+    if grain == "month":
         return text[:7]
     return text[:10]
 
 
-def _derive_anchors(spec: QuerySpec, result: ResultSet) -> list[dict[str, Any]]:
+def _period_range(value: Any, grain: str | None, anchor: date | None) -> dict[str, str] | None:
+    text = value.isoformat() if isinstance(value, (datetime, date)) else str(value)
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
+    if not match:
+        return None
+    point = date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if grain == "year":
+        start, end = date(point.year, 1, 1), date(point.year, 12, 31)
+    elif grain == "quarter":
+        quarter_start = (point.month - 1) // 3 * 3 + 1
+        start = date(point.year, quarter_start, 1)
+        end_month = quarter_start + 2
+        end = date(point.year, end_month, calendar.monthrange(point.year, end_month)[1])
+    elif grain == "month":
+        start = point.replace(day=1)
+        end = date(point.year, point.month, calendar.monthrange(point.year, point.month)[1])
+    else:
+        start = end = point
+    if anchor and end > anchor:
+        end = anchor
+    if start > end:
+        return None
+    return {"start": start.isoformat(), "end": end.isoformat()}
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _derive_anchors(spec: QuerySpec, result: ResultSet, anchor: date | None = None) -> list[dict[str, Any]]:
+    if spec.compare:
+        # The period column holds current/previous literals, not dates.
+        return []
     metric = _metric_column(spec, result)
     if metric is None or not result.rows:
         return []
@@ -71,34 +107,47 @@ def _derive_anchors(spec: QuerySpec, result: ResultSet) -> list[dict[str, Any]]:
 
     anchors: list[dict[str, Any]] = []
     metric_index = result.columns.index(metric)
+    grain = spec.time.grain if spec.time else None
     for field, kind in anchor_specs:
         index = result.columns.index(field)
         numeric = [
             row
             for row in result.rows
-            if index < len(row) and isinstance(row[metric_index], (int, float))
+            if index < len(row)
+            and row[index] is not None
+            and _is_number(row[metric_index])
         ]
         if not numeric:
             continue
         best = max(numeric, key=lambda row: row[metric_index])
         worst = min(numeric, key=lambda row: row[metric_index])
-        grain = spec.time.grain if spec.time else None
-        best_value = _period_value(best[index], grain) if kind == "period" else _jsonable(best[index])
-        anchors.append(
-            {
-                "kind": f"peak_{kind}" if kind == "period" else "top_group",
-                "field": field,
-                "value": best_value,
-                "label": f"{metric} 最高",
-            }
-        )
         if kind == "period":
+            range_value = _period_range(best[index], grain, anchor)
+            anchors.append(
+                {
+                    "kind": "peak_period",
+                    "field": field,
+                    "value": _period_value(best[index], grain),
+                    "range": range_value,
+                    "label": f"{metric} 最高",
+                }
+            )
             anchors.append(
                 {
                     "kind": "trough_period",
                     "field": field,
                     "value": _period_value(worst[index], grain),
+                    "range": _period_range(worst[index], grain, anchor),
                     "label": f"{metric} 最低",
+                }
+            )
+        else:
+            anchors.append(
+                {
+                    "kind": "top_group",
+                    "field": field,
+                    "value": _jsonable(best[index]),
+                    "label": f"{metric} 最高分组",
                 }
             )
     return anchors
@@ -112,6 +161,7 @@ def build_context(
     insight: Insight,
     turn_id: str,
     meta: DatasetMeta,
+    extra_steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     goal = (existing.get("goal") or question.strip())[:80]
     filters = [
@@ -120,17 +170,40 @@ def build_context(
     ][:MAX_FILTERS]
     time_range = spec.time.range if spec.time else None
 
-    anchors: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for anchor in [*existing.get("anchors", []), *_derive_anchors(spec, result)]:
+    candidates: list[dict[str, Any]] = [
+        *existing.get("anchors", []),
+        *_derive_anchors(spec, result, meta.anchor),
+    ]
+    for step in extra_steps or []:
+        step_spec = step.get("spec")
+        step_result = step.get("result")
+        if isinstance(step_spec, QuerySpec) and isinstance(step_result, ResultSet):
+            candidates.extend(_derive_anchors(step_spec, step_result, meta.anchor))
+        anomaly = step.get("anomaly")
+        if isinstance(anomaly, dict):
+            candidates.append(
+                {
+                    "kind": "anomaly_period",
+                    "field": "period",
+                    "value": anomaly.get("label"),
+                    "range": {
+                        "start": anomaly["start"].isoformat(),
+                        "end": anomaly["end"].isoformat(),
+                    },
+                    "label": "异常下跌月",
+                }
+            )
+
+    # Same kind/field keeps the newest value, so an old peak does not linger.
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+    for anchor in candidates:
         if not isinstance(anchor, dict):
             continue
-        key = (str(anchor.get("kind")), str(anchor.get("field")), str(anchor.get("value")))
-        if key in seen or not key[2] or key[2] == "None":
+        value = anchor.get("value")
+        if value is None or str(value) == "None":
             continue
-        seen.add(key)
-        anchors.append(anchor)
-    anchors = anchors[-MAX_ANCHORS:]
+        deduped[(str(anchor.get("kind")), str(anchor.get("field")))] = anchor
+    anchors = list(deduped.values())[-MAX_ANCHORS:]
 
     findings = [str(item) for item in existing.get("findings", []) if item]
     findings.extend(fact.text for fact in insight.facts if fact.text)
@@ -175,13 +248,28 @@ def build_context(
     return context
 
 
-def render_memory(context: dict[str, Any], dataset_id: str) -> str | None:
-    """Compact prompt block; a different dataset only inherits the goal."""
+def is_followup(question: str) -> bool:
+    return bool(
+        re.search(
+            r"刚才|那个|这个|上一步|上面|继续|其中|该月|再看|那(?:个|年|月|\s*\d{1,2}\s*月)|呢",
+            question or "",
+        )
+    )
+
+
+def render_memory(context: dict[str, Any], dataset_id: str, followup: bool = True) -> str | None:
+    """Compact prompt block; a different dataset or independent question only gets the goal."""
     if not context:
         return None
+    goal = str(context.get("goal") or "").strip()
     if context.get("dataset_id") != dataset_id:
-        goal = str(context.get("goal") or "").strip()
         return f"会话目标：{goal}" if goal else None
+    if not followup:
+        return (
+            f"会话目标：{goal}（本轮是新问题，不要把历史过滤条件/维度带进来）"
+            if goal
+            else None
+        )
     payload = {key: value for key, value in context.items() if key != "updated_at"}
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text) > 2000:

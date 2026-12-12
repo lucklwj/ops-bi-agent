@@ -79,7 +79,11 @@ export function InsightBlock({
         </div>
       ) : null}
       <p className="mt-1.5 text-[11px] text-faint">
-        {insight.generated_by === "mock" ? "由离线规则引擎生成" : `由 ${insight.generated_by} 生成`}
+        {insight.generated_by === "mock"
+          ? "由离线规则引擎生成"
+          : insight.generated_by === "local"
+            ? "本地生成（严格数据出境模式）"
+            : `由 ${insight.generated_by} 生成`}
       </p>
     </section>
   );

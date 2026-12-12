@@ -28,6 +28,7 @@ export interface UiTurn {
   error?: { code: string; message: string; suggestions?: string[] };
   done?: DoneEvent;
   pinned?: boolean;
+  pinnedSteps?: string[];
 }
 
 export const TERMINAL: ReadonlySet<UiTurnStatus> = new Set([

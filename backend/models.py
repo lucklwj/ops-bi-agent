@@ -310,6 +310,50 @@ class Insight(BaseModel):
         return self
 
 
+def normalize_insight_payload(data: Any) -> dict[str, Any]:
+    """Tolerate common model shape drift before Pydantic validation."""
+    if not isinstance(data, dict):
+        return {}
+    payload = dict(data)
+
+    def as_list(value: Any) -> list[Any]:
+        if value is None:
+            return []
+        return value if isinstance(value, list) else [value]
+
+    facts = []
+    for item in as_list(payload.get("facts")):
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            continue
+        fact = {"text": str(item["text"]).strip()}
+        if isinstance(item.get("step_id"), str) and item["step_id"]:
+            fact["step_id"] = item["step_id"]
+        if isinstance(item.get("evidence"), dict):
+            fact["evidence"] = item["evidence"]
+        facts.append(fact)
+    payload["facts"] = facts
+
+    hypotheses = []
+    for item in as_list(payload.get("hypotheses")):
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            continue
+        hypothesis = {"text": str(item["text"]).strip()}
+        if isinstance(item.get("basis"), str):
+            hypothesis["basis"] = item["basis"]
+        hypotheses.append(hypothesis)
+    payload["hypotheses"] = hypotheses
+
+    for key in ("caveats", "next_suggestions"):
+        payload[key] = [str(item) for item in as_list(payload.get(key)) if item]
+    if not isinstance(payload.get("headline"), str):
+        payload["headline"] = str(payload.get("headline") or "")
+    return payload
+
+
 class ResultSet(BaseModel):
     columns: list[str]
     rows: list[list[Any]]

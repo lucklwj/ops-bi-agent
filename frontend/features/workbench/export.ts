@@ -10,16 +10,30 @@ export function markdownCell(value: unknown): string {
     .replace(/\r/g, " ");
 }
 
-/** Client-side Markdown brief from a completed turn. */
-export function downloadBrief(turn: UiTurn) {
-  if (!turn.chart || !turn.insight) return;
+function appendTable(
+  lines: string[],
+  labels: Record<string, string>,
+  columns: string[],
+  rows: Array<Array<string | number | null>>,
+  limit: number,
+) {
+  lines.push("| " + columns.map((column) => markdownCell(labels[column] ?? column)).join(" | ") + " |");
+  lines.push("|" + columns.map(() => "---").join("|") + "|");
+  rows.slice(0, limit).forEach((row) => {
+    lines.push("| " + row.map((cell) => markdownCell(cell)).join(" | ") + " |");
+  });
+}
+
+/** Build the Markdown brief; exported separately so it can be unit-tested. */
+export function buildBrief(turn: UiTurn): string | null {
+  if (!turn.chart || !turn.insight) return null;
   const { chart, insight } = turn;
-  const labels = chart.chart.labels;
   const lines: string[] = [`# ${chart.chart.title ?? turn.question}`, ""];
   lines.push(`- 问题：${turn.question}`);
   lines.push(`- 口径：${chart.chart.note ?? "见 SQL"}`);
   lines.push("");
   lines.push("## 结论", "", insight.headline, "");
+
   const facts = insight.facts?.length
     ? insight.facts
     : (insight.bullets ?? []).map((bullet) => ({ text: bullet.text }));
@@ -40,20 +54,35 @@ export function downloadBrief(turn: UiTurn) {
     insight.caveats.forEach((caveat) => lines.push(`- ${caveat}`));
     lines.push("");
   }
-  lines.push("## 数据", "");
-  lines.push("| " + chart.columns.map((column) => markdownCell(labels[column] ?? column)).join(" | ") + " |");
-  lines.push("|" + chart.columns.map(() => "---").join("|") + "|");
-  chart.rows.slice(0, 50).forEach((row) => {
-    lines.push("| " + row.map((cell) => markdownCell(cell)).join(" | ") + " |");
-  });
-  lines.push("", "## SQL（只读）", "", "```sql", chart.sql, "```", "");
-  lines.push("> 由「运营对话式自助 BI 助手」导出；数字与 SQL 可复核。");
 
-  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const steps = chart.steps ?? [];
+  if (steps.length > 1) {
+    lines.push("## 分析步骤", "");
+    steps.forEach((step) => {
+      lines.push(`### 步骤 ${step.index}：${step.title}`, "");
+      if (step.purpose) lines.push(step.purpose, "");
+      appendTable(lines, step.chart.labels, step.columns, step.rows, 20);
+      lines.push("", "```sql", step.sql, "```", "");
+    });
+  } else {
+    lines.push("## 数据", "");
+    appendTable(lines, chart.chart.labels, chart.columns, chart.rows, 50);
+    lines.push("", "## SQL（只读）", "", "```sql", chart.sql, "```", "");
+  }
+  lines.push("> 由「运营对话式自助 BI 助手」导出；数字与 SQL 可复核。");
+  return lines.join("\n");
+}
+
+/** Client-side Markdown brief from a completed turn. */
+export function downloadBrief(turn: UiTurn) {
+  if (!turn.chart) return;
+  const markdown = buildBrief(turn);
+  if (!markdown) return;
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = `bi-brief-${chart.turn_id}.md`;
+  anchor.download = `bi-brief-${turn.chart.turn_id}.md`;
   anchor.click();
   URL.revokeObjectURL(url);
 }

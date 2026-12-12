@@ -103,6 +103,14 @@ test("两步诊断展示分析路径", async ({ page }) => {
   await expect(page.getByText("步骤 1")).toBeVisible();
   await expect(page.getByText("步骤 2")).toBeVisible();
   await expect(page.getByText("整体趋势")).toBeVisible();
+
+  await page.getByRole("button", { name: "查看 SQL 与数据明细" }).click();
+  await page.getByRole("tab", { name: /步骤 2/ }).click();
+  await expect(page.locator("pre")).toContainText("country");
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+
+  await page.getByRole("button", { name: "固定此步骤" }).nth(1).click();
+  await expect(page.getByText("已固定到分析看板")).toBeVisible();
   expect(errors).toEqual([]);
 });
 

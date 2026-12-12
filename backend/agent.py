@@ -19,15 +19,30 @@ import duckdb
 from pydantic import ValidationError
 
 from .analysis_context import build_context as build_analysis_context
-from .analysis_context import dump_context, render_memory
+from .analysis_context import dump_context, is_followup, render_memory
 from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
-from .diagnose import build_drill_spec, detect_anomaly, pick_dimension, should_diagnose
+from .diagnose import (
+    build_drill_spec,
+    detect_anomaly,
+    explicit_month_range,
+    pick_dimension,
+    should_diagnose,
+    source_has_time,
+)
 from .duck import DuckSession
 from .llm import MockLLM, ModelError, format_value
 from .metadata import DatasetRegistry
-from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet, TimeSpec
+from .models import (
+    DatasetMeta,
+    Insight,
+    MetricRef,
+    QuerySpec,
+    ResultSet,
+    TimeSpec,
+    normalize_insight_payload,
+)
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
 from .validate import Issue, strip_ungrounded, validate_result
@@ -175,8 +190,11 @@ def run_turn(
     result: ResultSet | None = None
     last_error = ""
     assumptions: list[str] = []
-    memory = render_memory(ctx.analysis_context, ctx.meta.id)
+    memory = render_memory(
+        ctx.analysis_context, ctx.meta.id, followup=is_followup(question)
+    )
     diagnostic = should_diagnose(question, ctx.meta)
+    diagnostic_active = False
 
     while True:
         try:
@@ -205,17 +223,45 @@ def run_turn(
                 spec.title = question.strip()[:40]
             spec, narrowed = _narrow_incompatible_metrics(spec, ctx.metrics)
             assumptions = assumptions + narrowed
-            if diagnostic:
+            month_range = explicit_month_range(question, ctx.meta.anchor)
+            if month_range is not None and not (
+                spec.time
+                and spec.time.range
+                and spec.time.range.start == month_range.start
+                and spec.time.range.end == month_range.end
+            ):
                 spec = spec.model_copy(
                     update={
-                        "intent": "trend",
-                        "dimensions": [],
-                        "compare": False,
-                        "chart": "line",
-                        "time": TimeSpec(relative="近12个月", grain="month"),
+                        "time": TimeSpec(range=month_range, grain="month"),
                     }
                 )
-                assumptions = [*assumptions, "诊断模式：先看近 12 个月趋势，再定位最大下跌月"]
+                assumptions = [
+                    *assumptions,
+                    f"按问题中的月份限定为 {month_range.start:%Y-%m}",
+                ]
+            if diagnostic:
+                diagnostic_active = not spec.dimensions and source_has_time(
+                    ctx.meta, spec.source
+                )
+                if diagnostic_active:
+                    time_spec = (
+                        spec.time
+                        if spec.time and spec.time.range
+                        else TimeSpec(relative="近12个月", grain="month")
+                    )
+                    spec = spec.model_copy(
+                        update={
+                            "intent": "trend",
+                            "dimensions": [],
+                            "compare": False,
+                            "chart": "line",
+                            "time": time_spec,
+                        }
+                    )
+                    assumptions = [
+                        *assumptions,
+                        "诊断模式：保留用户过滤条件，先看趋势再定位最大下跌月",
+                    ]
             spec.assumptions = assumptions
             resolved = resolve_spec(spec, ctx.meta, ctx.metrics)
             compile_started = time.perf_counter()
@@ -370,7 +416,7 @@ def run_turn(
     diagnostic_note = ""
     anomaly: dict[str, Any] | None = None
     dimension: tuple[str, str] | None = None
-    if diagnostic:
+    if diagnostic_active:
         anomaly = detect_anomaly(resolved, result, ctx.meta.anchor)
         dimension = pick_dimension(ctx.meta, resolved.source) if anomaly else None
         if anomaly and dimension:
@@ -420,7 +466,13 @@ def run_turn(
                 drill_resolved = None
                 steps = []
         else:
-            diagnostic_note = "近 12 个月未发现明显的环比下跌月，未自动下钻"
+            if anomaly:
+                diagnostic_note = (
+                    f"已定位 {anomaly['label']} 环比下降，"
+                    "但当前数据源没有可自动拆解的低基数维度"
+                )
+            else:
+                diagnostic_note = "近 12 个月未发现明显的环比下跌月，未自动下钻"
 
     chart_payload = {
         "turn_id": turn_id,
@@ -470,16 +522,18 @@ def run_turn(
                     "issues": drill_issues,
                 },
             ]
-            if hasattr(ctx.llm, "write_diagnostic_insight"):
-                reply = ctx.llm.write_diagnostic_insight(ctx.meta, step_infos)
+            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+            if hasattr(insight_llm, "write_diagnostic_insight"):
+                reply = insight_llm.write_diagnostic_insight(ctx.meta, step_infos)
             else:
-                reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
+                reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
         else:
-            reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
+            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+            reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
         tokens_in += reply.tokens_in
         tokens_out += reply.tokens_out
-        insight = Insight(**reply.data)
-        insight.generated_by = reply.model
+        insight = Insight(**normalize_insight_payload(reply.data))
+        insight.generated_by = "local" if SETTINGS.data_egress == "strict" else reply.model
     except Exception as exc:  # noqa: BLE001 - insight is best effort
         insight = Insight(
             headline="图表已生成，洞察生成失败",
@@ -506,6 +560,15 @@ def run_turn(
     insight.caveats = deduped
     caveat_total = len(insight.caveats)
     try:
+        extra_steps = []
+        if len(steps) > 1 and drill_resolved is not None and drill_result is not None:
+            extra_steps = [
+                {
+                    "spec": drill_resolved,
+                    "result": drill_result,
+                    "anomaly": anomaly,
+                }
+            ]
         ctx.analysis_context = build_analysis_context(
             ctx.analysis_context,
             question,
@@ -514,6 +577,7 @@ def run_turn(
             insight,
             turn_id,
             ctx.meta,
+            extra_steps=extra_steps,
         )
         ctx.store.update_session_context(ctx.session_id, dump_context(ctx.analysis_context))
     except Exception:  # noqa: BLE001 - memory is an enhancement, never a blocker

@@ -30,7 +30,7 @@ export function ChatTurn({
   turn: UiTurn;
   onAsk: (text: string) => void;
   onOpenSql: (turn: UiTurn) => void;
-  onPin: (turn: UiTurn) => void;
+  onPin: (turn: UiTurn, stepId?: string) => void;
   onFeedback: (turn: UiTurn, value: "up" | "down") => void;
   onLoad?: (turn: UiTurn) => void;
 }) {
@@ -119,6 +119,15 @@ export function ChatTurn({
                       步骤 {step.index}
                     </span>
                     <h4 className="text-[13.5px] font-semibold">{step.title}</h4>
+                    <Button
+                      variant="ghost"
+                      className="ml-auto px-2 text-[11.5px]"
+                      disabled={turn.pinnedSteps?.includes(step.step_id)}
+                      onClick={() => onPin(turn, step.step_id)}
+                    >
+                      <Pin aria-hidden className="h-3 w-3" />
+                      {turn.pinnedSteps?.includes(step.step_id) ? "已固定" : "固定此步骤"}
+                    </Button>
                     <p className="w-full text-[11.5px] text-muted">{step.purpose}</p>
                   </header>
                   <ChartCard chart={step.chart} columns={step.columns} rows={step.rows} />

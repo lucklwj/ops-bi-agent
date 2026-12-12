@@ -18,7 +18,7 @@ from backend.app import app
 from backend.charts import build_chart
 from backend.compile import SpecError, compile_spec, resolve_spec
 from backend.config import SETTINGS
-from backend.diagnose import should_diagnose
+from backend.diagnose import detect_anomaly, pick_dimension, should_diagnose, source_has_time
 from backend.duck import DuckSession
 from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
 from backend.metadata import DatasetRegistry, describe_meta
@@ -30,6 +30,8 @@ from backend.models import (
     MetricRef,
     QuerySpec,
     ResultSet,
+    TimeRange,
+    normalize_insight_payload,
 )
 from backend.store import STORE, Store
 from backend.sqlguard import allowed_tables_for, guard_sql
@@ -848,6 +850,287 @@ def test_ratio_expression_is_parenthesized():
     assert metric.expression() == "(SUM(a) + SUM(b)) / (SUM(c) - SUM(d))"
 
 
+def test_normalize_insight_payload_tolerates_model_drift():
+    raw = {
+        "headline": 123,
+        "facts": ["一条字符串事实", {"text": "带步骤的事实", "step_id": None}, {"text": ""}],
+        "hypotheses": "一条推测",
+        "caveats": "单条说明",
+        "next_suggestions": ["下一步"],
+    }
+    payload = normalize_insight_payload(raw)
+    insight = Insight(**payload)
+    assert insight.headline == "123"
+    assert [fact.text for fact in insight.facts] == ["一条字符串事实", "带步骤的事实"]
+    assert insight.facts[1].step_id == "s1"
+    assert insight.hypotheses[0].text == "一条推测"
+    assert insight.caveats == ["单条说明"]
+
+
+def test_explicit_month_range_and_memory_followup_gating():
+    from backend.diagnose import explicit_month_range
+
+    anchor = date(2011, 12, 9)
+    month = explicit_month_range("为什么2011-04英国GMV下跌", anchor)
+    assert month == TimeRange(start=date(2011, 4, 1), end=date(2011, 4, 30))
+    assert explicit_month_range("4月怎么跌了", anchor).start == date(2011, 4, 1)
+
+    context = {
+        "goal": "看英国 GMV",
+        "dataset_id": "online_retail_ii",
+        "confirmed": {"filters": [{"field": "country", "value": "UK"}]},
+        "anchors": [{"kind": "anomaly_period", "value": "2011-04"}],
+    }
+    independent = render_memory(context, "online_retail_ii", followup=False)
+    assert independent and "不要把历史过滤条件" in independent
+    assert "United Kingdom" not in independent
+    followup = render_memory(context, "online_retail_ii", followup=True)
+    assert followup and "UK" in followup
+
+
+# ---------------------------------------------------------------------------
+# 5th round: diagnostic intent protection, dimensions, grounding, memory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_diagnostic_trigger_respects_explicit_time_and_tone():
+    meta = REGISTRY.get("online_retail_ii")
+    assert should_diagnose("为什么最近 GMV 下跌", meta) is True
+    assert should_diagnose("为什么 2011-04 英国 GMV 下跌", meta) is False
+    assert should_diagnose("为什么客单价异常高", meta) is False
+    assert should_diagnose("为什么最近复购率下降", meta) is True
+
+
+@pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
+def test_diagnostic_skips_sources_without_the_dataset_time_field():
+    meta = REGISTRY.get("customer_personality")
+    assert source_has_time(meta, "customers") is True
+    assert source_has_time(meta, "category_spend") is False
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_diagnostic_does_not_force_trend_on_customer_rfm(monkeypatch):
+    meta = REGISTRY.get("online_retail_ii")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-view-diagnostic",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "为什么最近复购率下降"))
+    finally:
+        duck.close()
+    error = next((event["data"] for event in events if event["event"] == "error"), None)
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert error is None
+    assert done["status"] == "ok"
+    chart = next(event["data"] for event in events if event["event"] == "chart")
+    assert chart["spec"]["source"] == "customer_rfm"
+    assert not chart.get("steps")
+
+
+def test_pick_dimension_handles_upload_chinese_columns_and_views():
+    csv = "日期,地区,金额\n2024-01-01,北京,10\n2024-01-02,上海,20\n2024-01-03,广州,30\n"
+    upload = save_upload("regions.csv", csv.encode("utf-8"))
+    chosen = pick_dimension(upload["meta"], "upload")
+    assert chosen is not None and chosen[0] == "地区"
+
+    meta = REGISTRY.get("online_retail_ii")
+    assert pick_dimension(meta, "customer_segments")[0] == "segment"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_diagnostic_without_dimension_explains_instead_of_false_negative(monkeypatch):
+    import backend.agent as agent_module
+
+    monkeypatch.setattr(agent_module, "pick_dimension", lambda *_args, **_kwargs: None)
+    meta = REGISTRY.get("online_retail_ii")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-no-dimension",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "为什么最近 GMV 下跌"))
+    finally:
+        duck.close()
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert any("没有可自动拆解" in caveat for caveat in insight["caveats"])
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_diagnostic_memory_includes_anomaly_and_drill_anchors():
+    meta = REGISTRY.get("online_retail_ii")
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        list(run_turn(context, "为什么最近 GMV 下跌"))
+    finally:
+        duck.close()
+    stored = load_context(STORE.get_session(session_id)["analysis_context"])
+    kinds = {(anchor["kind"], anchor["field"]) for anchor in stored["anchors"]}
+    assert ("anomaly_period", "period") in kinds
+    assert ("top_group", "country") in kinds
+    anomaly = next(anchor for anchor in stored["anchors"] if anchor["kind"] == "anomaly_period")
+    assert anomaly["range"]["start"].endswith("-01")
+    assert anomaly["range"]["end"] <= "2011-12-09"
+
+
+def test_compare_turn_memory_has_no_current_or_previous_anchors():
+    if not ready("online_retail_ii"):
+        pytest.skip("dataset not prepared")
+    meta = REGISTRY.get("online_retail_ii")
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        list(
+            run_turn(
+                context,
+                "近三个月 GMV 环比",
+                spec_override={
+                    "intent": "kpi",
+                    "source": "order_items",
+                    "metrics": ["gmv"],
+                    "time": {"relative": "近3个月", "grain": "month"},
+                    "compare": True,
+                },
+            )
+        )
+    finally:
+        duck.close()
+    stored = load_context(STORE.get_session(session_id)["analysis_context"])
+    values = {str(anchor.get("value")) for anchor in stored.get("anchors", [])}
+    assert "current" not in values
+    assert "previous" not in values
+
+
+def test_grounding_merges_steps_and_rejects_unknown_step():
+    first = ResultSet(columns=["a"], rows=[[100.0]], row_count=1)
+    second = ResultSet(columns=["b"], rows=[[50.0]], row_count=1)
+    insight = Insight(
+        headline="100 与 50 同时出现",
+        facts=[
+            InsightFact(text="整体为 100", step_id="s1"),
+            InsightFact(text="英国为 50", step_id="s2"),
+            InsightFact(text="不存在步骤的 100", step_id="s9"),
+        ],
+        hypotheses=[],
+    )
+    stripped = strip_ungrounded(insight, {"s1": first, "s2": second})
+    assert stripped.headline == "100 与 50 同时出现"
+    assert [fact.step_id for fact in stripped.facts] == ["s1", "s2"]
+    assert any("不存在的步骤" in caveat for caveat in stripped.caveats)
+
+    dated = Insight(
+        headline="2011 年 4 月 GMV 为 100",
+        facts=[InsightFact(text="2011 年 4 月 GMV 为 100", step_id="s1")],
+    )
+    kept = strip_ungrounded(dated, {"s1": first})
+    assert kept.facts and kept.headline == "2011 年 4 月 GMV 为 100"
+
+
+def test_detect_anomaly_skips_missing_months_and_prefers_percentage():
+    spec = QuerySpec(dataset_id="d", source="t", intent="trend", metrics=["gmv"])
+    gapped = ResultSet(
+        columns=["period", "gmv"],
+        rows=[
+            ["2011-01-01", 100],
+            ["2011-02-01", 110],
+            ["2011-04-01", 50],
+        ],
+        row_count=3,
+    )
+    assert detect_anomaly(spec, gapped) is None
+
+    percentage = ResultSet(
+        columns=["period", "gmv"],
+        rows=[
+            ["2011-01-01", 100],
+            ["2011-02-01", 200],
+            ["2011-03-01", 100],
+            ["2011-04-01", 1100],
+            ["2011-05-01", 950],
+        ],
+        row_count=5,
+    )
+    anomaly = detect_anomaly(spec, percentage)
+    assert anomaly is not None and anomaly["label"] == "2011-03"
+
+
+def test_mock_uses_memory_range_for_followup():
+    meta, metrics = upload_meta()
+    memory = json.dumps(
+        {
+            "version": 1,
+            "dataset_id": meta.id,
+            "anchors": [
+                {
+                    "kind": "anomaly_period",
+                    "field": "period",
+                    "value": "2011-04",
+                    "range": {"start": "2011-04-01", "end": "2011-04-30"},
+                }
+            ],
+        }
+    )
+    spec = MockLLM().plan_spec(meta, metrics, "看下刚才那个月的 amount", memory=memory).data["spec"]
+    assert spec["time"]["range"]["start"] == "2011-04-01"
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_strict_egress_uses_local_insight():
+    meta = REGISTRY.get("online_retail_ii")
+    original = SETTINGS.data_egress
+    object.__setattr__(SETTINGS, "data_egress", "strict")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-strict",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "近12个月GMV月度趋势"))
+    finally:
+        duck.close()
+        object.__setattr__(SETTINGS, "data_egress", original)
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert insight["generated_by"] == "local"
+    assert insight["facts"]
+
+
 # ---------------------------------------------------------------------------
 # M1: facts / hypotheses + session analysis memory
 # ---------------------------------------------------------------------------
@@ -1005,6 +1288,7 @@ def test_diagnostic_turn_builds_two_steps():
     assert chart["diagnostic"]["dimension"]["field"] == "country"
     assert chart["diagnostic"]["anomaly"]["period"] != "2011-12"
     assert any(fact.get("step_id") == "s2" for fact in insight["facts"])
+    assert any("结构变化" in item["text"] for item in insight["hypotheses"])
     stored = STORE.get_turn(done["turn_id"])
     assert len(stored["steps"]) == 2
 

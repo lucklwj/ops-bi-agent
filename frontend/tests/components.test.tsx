@@ -8,6 +8,7 @@ import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { Composer } from "@/features/workbench/components/composer";
 import { ChatTurn } from "@/features/workbench/components/chat-turn";
 import { InsightBlock } from "@/features/workbench/components/insight-block";
+import { buildBrief } from "@/features/workbench/export";
 import type { ChartPayload, Insight } from "@/lib/api/types";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
@@ -285,5 +286,145 @@ describe("ChatTurn", () => {
     expect(screen.getByText("步骤 2")).toBeInTheDocument();
     expect(screen.getByText("整体趋势")).toBeInTheDocument();
     expect(screen.getByText("2011-04 的国家贡献")).toBeInTheDocument();
+  });
+
+  it("pins a specific diagnostic step", async () => {
+    const table = {
+      type: "table" as const,
+      x: null,
+      y: ["gmv"],
+      series: null,
+      title: "步骤结果",
+      number_format: { gmv: "currency" },
+      labels: { gmv: "GMV" },
+      unit: null,
+      note: null,
+    };
+    const chart: ChartPayload = {
+      turn_id: "diag-pin",
+      chart: table,
+      columns: ["period", "gmv"],
+      rows: [["2011-04", 1]],
+      row_count: 1,
+      truncated: false,
+      sql: "SELECT 1",
+      spec: {},
+      metric_names: ["GMV"],
+      steps: [
+        {
+          step_id: "s1",
+          index: 1,
+          title: "整体趋势",
+          purpose: "先确认整体走势",
+          chart: table,
+          columns: ["period", "gmv"],
+          rows: [["2011-04", 1]],
+          row_count: 1,
+          sql: "SELECT 1",
+          spec: {},
+          status: "ok",
+        },
+        {
+          step_id: "s2",
+          index: 2,
+          title: "2011-04 的国家贡献",
+          purpose: "拆解贡献来源",
+          chart: table,
+          columns: ["country", "gmv"],
+          rows: [["英国", 1]],
+          row_count: 1,
+          sql: "SELECT 2",
+          spec: {},
+          status: "ok",
+        },
+      ],
+    };
+    const turn: UiTurn = {
+      id: "diag-pin",
+      question: "为什么最近 GMV 下跌",
+      status: "succeeded",
+      stages: [],
+      chart,
+    };
+    const onPin = vi.fn();
+    render(<ChatTurn turn={turn} {...handlers} onPin={onPin} />);
+    const buttons = screen.getAllByRole("button", { name: "固定此步骤" });
+    await userEvent.click(buttons[1]);
+    expect(onPin).toHaveBeenCalledWith(turn, "s2");
+  });
+});
+
+describe("buildBrief", () => {
+  it("includes every diagnostic step table and SQL", () => {
+    const table = {
+      type: "table" as const,
+      x: null,
+      y: ["gmv"],
+      series: null,
+      title: "步骤结果",
+      number_format: { gmv: "currency" },
+      labels: { gmv: "GMV" },
+      unit: null,
+      note: null,
+    };
+    const turn: UiTurn = {
+      id: "brief",
+      question: "为什么最近 GMV 下跌",
+      status: "succeeded",
+      stages: [],
+      insight: {
+        headline: "结论",
+        facts: [{ text: "事实", step_id: "s1" }],
+        hypotheses: [{ text: "可能", basis: "依据" }],
+        caveats: [],
+        next_suggestions: [],
+        generated_by: "mock",
+      },
+      chart: {
+        turn_id: "brief",
+        chart: table,
+        columns: ["period", "gmv"],
+        rows: [["2011-01", 1]],
+        row_count: 1,
+        truncated: false,
+        sql: "SELECT 1",
+        spec: {},
+        metric_names: ["GMV"],
+        steps: [
+          {
+            step_id: "s1",
+            index: 1,
+            title: "整体趋势",
+            purpose: "先确认整体走势",
+            chart: table,
+            columns: ["period", "gmv"],
+            rows: [["2011-01", 1]],
+            row_count: 1,
+            sql: "SELECT 1",
+            spec: {},
+            status: "ok",
+          },
+          {
+            step_id: "s2",
+            index: 2,
+            title: "2011-04 的国家贡献",
+            purpose: "拆解贡献来源",
+            chart: table,
+            columns: ["country", "gmv"],
+            rows: [["英国", 2]],
+            row_count: 1,
+            sql: "SELECT 2",
+            spec: {},
+            status: "ok",
+          },
+        ],
+      },
+    };
+    const markdown = buildBrief(turn) ?? "";
+    expect(markdown).toContain("## 分析步骤");
+    expect(markdown).toContain("### 步骤 1：整体趋势");
+    expect(markdown).toContain("### 步骤 2：2011-04 的国家贡献");
+    expect(markdown).toContain("SELECT 2");
+    expect(markdown).not.toContain("## 数据\n");
   });
 });

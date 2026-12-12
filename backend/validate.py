@@ -20,7 +20,12 @@ from .models import DatasetMeta, InsightBullet, MetricRef, QuerySpec, ResultSet
 LOGGER = logging.getLogger("bi.grounding")
 
 NUMBER_RE = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
-DATE_LIKE_RE = re.compile(r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?")
+DATE_LIKE_RE = re.compile(
+    r"\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"|\d{4}\s*年(?:\s*\d{1,2}\s*月)?(?:\s*\d{1,2}\s*日)?"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*日"
+    r"|(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])(?!\d)"
+)
 # "前 20 国家", "第 3 名", "Top 10" are ordinals, not measured values.
 STRUCTURAL_RE = re.compile(r"(?:前|第|Top|TOP|top)\s*\d+")
 FIELD_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -198,27 +203,36 @@ def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
     return missing
 
 
+def _merged_result(results: dict[str, ResultSet]) -> ResultSet:
+    rows: list[list[Any]] = []
+    row_count = 0
+    for result in results.values():
+        rows.extend(result.rows)
+        row_count += result.row_count
+    return ResultSet(columns=[], rows=rows, row_count=row_count)
+
+
 def _missing_numbers(text: str, results: ResultSet | dict[str, ResultSet]) -> list[str]:
     if isinstance(results, ResultSet):
         return ungrounded_numbers(text, results)
-    last: list[str] = []
-    for result in results.values():
-        missing = ungrounded_numbers(text, result)
-        if not missing:
-            return []
-        last = missing
-    return last
+    return ungrounded_numbers(text, _merged_result(results))
 
 
 def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
     """Keep only facts/hypotheses whose numbers can be traced to a step result."""
-    default_result = results if isinstance(results, ResultSet) else results.get("s1")
     kept_facts = []
     dropped: list[str] = []
+    bad_step = False
     for fact in insight.facts:
-        target = results if isinstance(results, ResultSet) else results.get(fact.step_id, default_result)
-        missing = _missing_numbers(fact.text, target) if target is not None else ["unresolved"]
-        if missing:
+        if isinstance(results, ResultSet):
+            target = results
+        else:
+            target = results.get(fact.step_id)
+            if target is None:
+                bad_step = True
+                dropped.append(fact.text)
+                continue
+        if _missing_numbers(fact.text, target):
             dropped.append(fact.text)
         else:
             kept_facts.append(fact)
@@ -249,4 +263,6 @@ def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
     if dropped_hypotheses:
         LOGGER.info("dropped ungrounded hypotheses: %s", [item[:80] for item in dropped_hypotheses[:3]])
         insight.caveats.append("部分归因推测因数字无法回溯到结果集，已被移除")
+    if bad_step:
+        insight.caveats.append("部分事实引用了不存在的步骤，已被移除")
     return insight

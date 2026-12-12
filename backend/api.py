@@ -484,13 +484,13 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            session.end_turn()
             try:
                 row = STORE.get_session(session.session_id)
                 if row is not None:
                     session.analysis_context = load_context(row.get("analysis_context"))
             except Exception:  # noqa: BLE001 - memory refresh must not break the stream
                 pass
+            session.end_turn()
 
     return StreamingResponse(
         generate(),

@@ -5,7 +5,7 @@ import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { DataTable } from "@/features/workbench/components/chart-card";
-import type { ChartPayload } from "@/lib/api/types";
+import type { ChartSpec, ChartPayload } from "@/lib/api/types";
 
 interface SpecShape {
   metrics?: string[];
@@ -16,12 +16,22 @@ interface SpecShape {
 }
 
 export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: () => void }) {
+  const steps = chart.steps ?? [];
+  const [activeId, setActiveId] = useState<string | null>(
+    steps.length ? steps[steps.length - 1].step_id : null,
+  );
   const [copied, setCopied] = useState(false);
-  const spec = (chart.spec ?? {}) as SpecShape;
+  const active = steps.find((step) => step.step_id === activeId) ?? null;
+  const spec = ((active?.spec ?? chart.spec) ?? {}) as SpecShape;
+  const chartSpec: ChartSpec = active?.chart ?? chart.chart;
+  const sql = active?.sql ?? chart.sql;
+  const columns = active?.columns ?? chart.columns;
+  const rows = active?.rows ?? chart.rows;
+  const rowCount = active?.row_count ?? chart.row_count;
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(chart.sql);
+      await navigator.clipboard.writeText(sql);
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -48,6 +58,27 @@ export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: ()
       }
     >
       <div className="space-y-4">
+        {steps.length > 1 ? (
+          <div role="tablist" aria-label="分析步骤" className="flex flex-wrap gap-1.5">
+            {steps.map((step) => (
+              <button
+                key={step.step_id}
+                type="button"
+                role="tab"
+                aria-selected={step.step_id === activeId}
+                onClick={() => setActiveId(step.step_id)}
+                className={`min-h-9 rounded-lg border px-2.5 text-[12px] font-semibold ${
+                  step.step_id === activeId
+                    ? "border-primary bg-primary-soft text-primary"
+                    : "border-line bg-surface text-muted hover:text-ink"
+                }`}
+              >
+                步骤 {step.index} · {step.title}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         <section>
           <h3 className="mb-1.5 text-[12px] text-muted">本次口径</h3>
           <div className="flex flex-wrap gap-1.5">
@@ -56,7 +87,7 @@ export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: ()
                 key={metric}
                 className="rounded-full border border-line bg-surface-muted px-2 py-0.5 text-[11.5px]"
               >
-                指标 · {chart.chart.labels[metric] ?? metric}
+                指标 · {chartSpec.labels[metric] ?? metric}
               </span>
             ))}
             {(spec.dimensions ?? []).map((dimension) => (
@@ -64,7 +95,7 @@ export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: ()
                 key={dimension}
                 className="rounded-full border border-line bg-surface-muted px-2 py-0.5 text-[11.5px]"
               >
-                维度 · {chart.chart.labels[dimension] ?? dimension}
+                维度 · {chartSpec.labels[dimension] ?? dimension}
               </span>
             ))}
             {spec.time?.range?.start ? (
@@ -94,16 +125,18 @@ export function SqlDrawer({ chart, onClose }: { chart: ChartPayload; onClose: ()
         <section>
           <h3 className="mb-1.5 text-[12px] text-muted">只读 SQL（与实际执行完全一致）</h3>
           <pre className="overflow-auto rounded-xl bg-[#0f172a] px-4 py-3 font-mono text-[12px] leading-7 whitespace-pre-wrap break-words text-slate-200">
-            {chart.sql}
+            {sql}
           </pre>
         </section>
 
         <section>
-          <h3 className="mb-1.5 text-[12px] text-muted">数据明细（{chart.row_count} 行）</h3>
-          <DataTable chart={chart.chart} columns={chart.columns} rows={chart.rows} />
+          <h3 className="mb-1.5 text-[12px] text-muted">数据明细（{rowCount} 行）</h3>
+          <DataTable chart={chartSpec} columns={columns} rows={rows} />
         </section>
 
-        <p className="text-[11.5px] text-faint">图表、SQL 与明细来自同一次查询，因此口径可以逐行核对。</p>
+        <p className="text-[11.5px] text-faint">
+          图表、SQL 与明细来自同一次查询；多步分析可切换步骤逐段核对。
+        </p>
       </div>
     </Dialog>
   );

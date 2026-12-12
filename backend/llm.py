@@ -97,6 +97,25 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
+_MEMORY_FOLLOWUP_RE = re.compile(r"刚才|那个|这个|上一步|上面|继续|其中|该月|再看|呢")
+
+
+def _memory_time_range(memory: str | None, question: str) -> dict[str, str] | None:
+    if not memory or not _MEMORY_FOLLOWUP_RE.search(question or ""):
+        return None
+    try:
+        context = json.loads(memory)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    for anchor in context.get("anchors", []):
+        if not isinstance(anchor, dict):
+            continue
+        value = anchor.get("range")
+        if isinstance(value, dict) and value.get("start") and value.get("end"):
+            return {"start": str(value["start"]), "end": str(value["end"])}
+    return None
+
+
 def _dimension_candidates(meta: DatasetMeta) -> list[tuple[str, list[str]]]:
     candidates: list[tuple[str, list[str]]] = []
     skip = {"customer_id", "invoice_no", "stock_code", "z_cost_contact", "z_revenue"}
@@ -222,6 +241,7 @@ class MockLLM:
         dims = [dimension for dimension in dims if dimension in _allowed(meta, source)]
 
         relative = detect_relative(question)
+        wanted_range = _memory_time_range(memory, question) if not relative else None
         wants_trend = bool(re.search(r"趋势|走势|月度|每月|按天|按周|变化", text))
         intent = "kpi"
         if wants_trend and meta.time_field:
@@ -250,7 +270,9 @@ class MockLLM:
             metrics=metric_ids,
             dimensions=dims if intent in {"breakdown", "compare", "segment"} else [],
             filters=[_filter_model(item) for item in self._filters_from_text(text, meta, source)],
-            time={"relative": relative, "grain": "month"} if relative else None,
+            time={"relative": relative, "grain": "month"} if relative else (
+                {"range": wanted_range, "grain": "month"} if wanted_range else None
+            ),
             limit=min(max(limit, 5), 50),
             chart=chart,
             title=question.strip()[:40],
@@ -338,7 +360,7 @@ class MockLLM:
                 )
                 peak = max(
                     result.rows,
-                    key=lambda row: row[index] if isinstance(row[index], (int, float)) else float("-inf"),
+                    key=lambda row: row[index] if isinstance(row[index], (int, float)) and not isinstance(row[index], bool) else float("-inf"),
                 )
                 bullets.append(
                     {
@@ -368,7 +390,12 @@ class MockLLM:
             metric_index = columns.index(metric.id) if metric.id in columns else None
             dim_index = columns.index(dims[0])
             if metric_index is not None and result.rows:
-                ordered = [row for row in result.rows if isinstance(row[metric_index], (int, float))]
+                ordered = [
+            row
+            for row in result.rows
+            if isinstance(row[metric_index], (int, float))
+            and not isinstance(row[metric_index], bool)
+        ]
                 if ordered:
                     best = max(ordered, key=lambda row: row[metric_index])
                     worst = min(ordered, key=lambda row: row[metric_index])
@@ -436,7 +463,7 @@ class MockLLM:
                     numeric = [
                         row
                         for row in result.rows
-                        if isinstance(row[metric_index], (int, float))
+                        if isinstance(row[metric_index], (int, float)) and not isinstance(row[metric_index], bool)
                     ]
                     if numeric:
                         top = max(numeric, key=lambda row: row[metric_index])
@@ -447,6 +474,12 @@ class MockLLM:
                             {
                                 "text": f"{spec.title or '拆解'}：「{top[dim_index]}」最高（{formatted}）",
                                 "step_id": drill["step_id"],
+                            }
+                        )
+                        payload.setdefault("hypotheses", []).append(
+                            {
+                                "text": f"异常可能由 {dimension} 的结构变化驱动，需进一步按该维度验证",
+                                "basis": "异常月该维度的贡献差异较大",
                             }
                         )
         payload.setdefault("hypotheses", [])

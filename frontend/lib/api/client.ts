@@ -85,8 +85,15 @@ export async function uploadCsv(file: File): Promise<UploadPayload> {
   return (await response.json()) as UploadPayload;
 }
 
-export function pinTurn(turnId: string, title: string): Promise<{ card_id: string }> {
-  return request<{ card_id: string }>("/boards", { method: "POST", body: { turn_id: turnId, title } });
+export function pinTurn(
+  turnId: string,
+  title: string,
+  stepId?: string,
+): Promise<{ card_id: string }> {
+  return request<{ card_id: string }>("/boards", {
+    method: "POST",
+    body: { turn_id: turnId, title, ...(stepId ? { step_id: stepId } : {}) },
+  });
 }
 
 export function getBoards(): Promise<BoardListPayload> {

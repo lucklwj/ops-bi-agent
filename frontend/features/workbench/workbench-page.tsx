@@ -243,11 +243,18 @@ export default function WorkbenchPage() {
     }
   }
 
-  async function pin(turn: UiTurn) {
+  async function pin(turn: UiTurn, stepId?: string) {
     if (!turn.chart) return;
+    const target = stepId ?? turn.chart.steps?.at(-1)?.step_id;
     try {
-      await pinTurn(turn.chart.turn_id, turn.question);
-      updateTurn(turn.id, (current) => ({ ...current, pinned: true }));
+      await pinTurn(turn.chart.turn_id, turn.question, target);
+      updateTurn(turn.id, (current) => ({
+        ...current,
+        pinned: true,
+        pinnedSteps: target
+          ? Array.from(new Set([...(current.pinnedSteps ?? []), target]))
+          : current.pinnedSteps,
+      }));
       setToast("已固定到分析看板");
     } catch (error) {
       setToast(`固定失败：${normalizeError(error).userMessage}`);
@@ -412,7 +419,7 @@ export default function WorkbenchPage() {
             turn={turn}
             onAsk={(text) => void ask(text)}
             onOpenSql={(item) => item.chart && setDrawer(item.chart)}
-            onPin={(item) => void pin(item)}
+            onPin={(item, stepId) => void pin(item, stepId)}
             onFeedback={(item, value) => void feedback(item, value)}
             onLoad={(item) => void loadHistory(item)}
           />
