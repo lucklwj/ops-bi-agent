@@ -203,6 +203,7 @@ class MockLLM:
         metrics: dict[str, MetricRef],
         question: str,
         previous: QuerySpec | None = None,
+        memory: str | None = None,
     ) -> LLMResult:
         text = _norm(question)
         metric_ids = self._match_metrics(text, metrics)
@@ -405,6 +406,8 @@ class MockLLM:
 
         payload = {
             "headline": headline or "已生成图表，详见下方数据",
+            "facts": [{"text": item["text"], "step_id": "s1"} for item in bullets[:3]],
+            "hypotheses": [],
             "bullets": bullets[:3],
             "caveats": caveats[:6],
             "next_suggestions": self._next_suggestions(meta, spec),
@@ -526,6 +529,7 @@ class DeepSeekLLM:
         metrics: dict[str, MetricRef],
         question: str,
         previous: QuerySpec | None = None,
+        memory: str | None = None,
     ) -> LLMResult:
         schema = describe_meta(meta, metrics)
         history = ""
@@ -534,8 +538,15 @@ class DeepSeekLLM:
                 "\n上一轮查询计划（若本轮是追问，请在此基础上只改用户明确提到的部分）：\n"
                 + json.dumps(previous.model_dump(mode="json"), ensure_ascii=False)
             )
+        memory_block = ""
+        if memory:
+            memory_block = (
+                "\n\n会话分析记忆（承接前文口径与锚点；与用户本轮明确说法冲突时以本轮为准，"
+                "不得臆造记忆里没有的锚点）：\n"
+                + memory
+            )
         user = (
-            f"{schema}\n\n数据锚点：{meta.anchor}\n\n用户问题：{question}{history}\n\n"
+            f"{schema}\n\n数据锚点：{meta.anchor}{memory_block}\n\n用户问题：{question}{history}\n\n"
             "请输出 JSON：{\"spec\": {...}, \"assumptions\": [...]}"
         )
         return self._chat(PLANNER_SYSTEM, user)

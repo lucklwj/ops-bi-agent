@@ -133,9 +133,22 @@ export interface ChartPayload {
   metric_names: string[];
 }
 
+export interface InsightFact {
+  text: string;
+  step_id?: string;
+  evidence?: Record<string, unknown> | null;
+}
+
+export interface InsightHypothesis {
+  text: string;
+  basis?: string | null;
+}
+
 export interface Insight {
   headline: string;
-  bullets: Array<{ text: string; evidence?: Record<string, unknown> | null }>;
+  facts?: InsightFact[];
+  hypotheses?: InsightHypothesis[];
+  bullets?: Array<{ text: string; evidence?: Record<string, unknown> | null }>;
   caveats: string[];
   next_suggestions: string[];
   generated_by: string;

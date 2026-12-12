@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from . import schemas
 from .agent import TurnContext, run_turn, sse
+from .analysis_context import load_context
 from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
@@ -51,6 +52,7 @@ class SessionState:
     duck: DuckSession
     kind: str
     last_spec: QuerySpec | None = None
+    analysis_context: dict[str, Any] = field(default_factory=dict)
     last_used: float = 0.0
     active_turn: str | None = None
     active_since: float = 0.0
@@ -266,6 +268,7 @@ def _load_session(session_id: str) -> SessionState | None:
         duck=DuckSession(duck_path, read_only=True),
         kind=kind,
         last_spec=last_spec,
+        analysis_context=load_context(row.get("analysis_context")),
     )
     with state.lock:
         state.sessions.setdefault(session_id, session)
@@ -423,6 +426,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
             store=STORE,
             llm=state.llm,
             mode=getattr(state.llm, "name", "mock"),
+            analysis_context=session.analysis_context,
         )
         current_turn_id: str | None = None
         finished = False
@@ -481,6 +485,12 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                 except Exception:  # noqa: BLE001
                     pass
             session.end_turn()
+            try:
+                row = STORE.get_session(session.session_id)
+                if row is not None:
+                    session.analysis_context = load_context(row.get("analysis_context"))
+            except Exception:  # noqa: BLE001 - memory refresh must not break the stream
+                pass
 
     return StreamingResponse(
         generate(),
@@ -649,9 +659,19 @@ def export_card(card_id: str) -> PlainTextResponse:
     lines.append("")
     if insight.get("headline"):
         lines.extend(["## 结论", "", insight["headline"], ""])
-    if insight.get("bullets"):
-        lines.extend(["## 关键发现", ""])
-        lines.extend(f"- {bullet.get('text', '')}" for bullet in insight["bullets"])
+    facts = insight.get("facts") or [
+        {"text": bullet.get("text", "")} for bullet in insight.get("bullets", [])
+    ]
+    if facts:
+        lines.extend(["## 数据事实", ""])
+        lines.extend(f"- {fact.get('text', '')}" for fact in facts)
+        lines.append("")
+    if insight.get("hypotheses"):
+        lines.extend(["## 归因推测（待验证）", ""])
+        for hypothesis in insight["hypotheses"]:
+            basis = hypothesis.get("basis")
+            suffix = f"（依据：{basis}）" if basis else ""
+            lines.append(f"- {hypothesis.get('text', '')}{suffix}")
         lines.append("")
     if insight.get("caveats"):
         lines.extend(["## 口径与局限", ""])

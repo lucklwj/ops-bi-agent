@@ -20,9 +20,19 @@ export function downloadBrief(turn: UiTurn) {
   lines.push(`- 口径：${chart.chart.note ?? "见 SQL"}`);
   lines.push("");
   lines.push("## 结论", "", insight.headline, "");
-  if (insight.bullets.length) {
-    lines.push("## 关键发现", "");
-    insight.bullets.forEach((bullet) => lines.push(`- ${bullet.text}`));
+  const facts = insight.facts?.length
+    ? insight.facts
+    : (insight.bullets ?? []).map((bullet) => ({ text: bullet.text }));
+  if (facts.length) {
+    lines.push("## 数据事实", "");
+    facts.forEach((fact) => lines.push(`- ${fact.text}`));
+    lines.push("");
+  }
+  if (insight.hypotheses?.length) {
+    lines.push("## 归因推测（待验证）", "");
+    insight.hypotheses.forEach((hypothesis) =>
+      lines.push(`- ${hypothesis.text}${hypothesis.basis ? `（依据：${hypothesis.basis}）` : ""}`),
+    );
     lines.push("");
   }
   if (insight.caveats.length) {

@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import SETTINGS
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
 
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     dataset_name TEXT,
     kind TEXT,
     last_spec TEXT,
+    analysis_context TEXT,
     created_at TEXT,
     updated_at TEXT
 );
@@ -105,7 +106,7 @@ class Store:
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
         session_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(sessions)")}
-        for column in ("last_spec", "updated_at"):
+        for column in ("last_spec", "analysis_context", "updated_at"):
             if column not in session_columns:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
         self._conn.execute(
@@ -144,6 +145,12 @@ class Store:
         self.execute(
             "UPDATE sessions SET last_spec = ?, updated_at = ? WHERE session_id = ?",
             (spec_json, _now(), session_id),
+        )
+
+    def update_session_context(self, session_id: str, context_json: str) -> None:
+        self.execute(
+            "UPDATE sessions SET analysis_context = ?, updated_at = ? WHERE session_id = ?",
+            (context_json, _now(), session_id),
         )
 
     # -- lifecycle -------------------------------------------------------

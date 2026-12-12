@@ -11,13 +11,15 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator
 
 import duckdb
 from pydantic import ValidationError
 
+from .analysis_context import build_context as build_analysis_context
+from .analysis_context import dump_context, render_memory
 from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
@@ -41,6 +43,7 @@ class TurnContext:
     store: Store
     llm: Any
     mode: str = "mock"
+    analysis_context: dict[str, Any] = field(default_factory=dict)
 
 def _narrow_incompatible_metrics(
     spec: QuerySpec, metrics: dict[str, MetricRef]
@@ -145,6 +148,7 @@ def run_turn(
     result: ResultSet | None = None
     last_error = ""
     assumptions: list[str] = []
+    memory = render_memory(ctx.analysis_context, ctx.meta.id)
 
     while True:
         try:
@@ -159,7 +163,7 @@ def run_turn(
                         f"{question}\n\n上一次查询计划失败，原因：{last_error}\n"
                         "请修正后重新输出完整的 spec（不要解释）。"
                     )
-                reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, previous)
+                reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, previous, memory=memory)
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
                 data = reply.data.get("spec", reply.data) if isinstance(reply.data, dict) else {}
@@ -363,6 +367,19 @@ def run_turn(
         deduped.append(caveat)
     insight.caveats = deduped
     caveat_total = len(insight.caveats)
+    try:
+        ctx.analysis_context = build_analysis_context(
+            ctx.analysis_context,
+            question,
+            resolved,
+            result,
+            insight,
+            turn_id,
+            ctx.meta,
+        )
+        ctx.store.update_session_context(ctx.session_id, dump_context(ctx.analysis_context))
+    except Exception:  # noqa: BLE001 - memory is an enhancement, never a blocker
+        LOG.exception("failed to build analysis context")
     yield record(
         "present",
         "产出洞察",

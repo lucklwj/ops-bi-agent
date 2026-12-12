@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from statistics import mean
 
-from .models import DatasetMeta, MetricRef, QuerySpec, ResultSet
+from .models import DatasetMeta, InsightBullet, MetricRef, QuerySpec, ResultSet
 
 LOGGER = logging.getLogger("bi.grounding")
 
@@ -199,21 +199,39 @@ def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
 
 
 def strip_ungrounded(insight, result: ResultSet):
-    """Drop headline/bullets whose numbers cannot be traced to the result."""
-    kept_bullets = []
+    """Keep only facts/hypotheses whose numbers can be traced to this result."""
+    kept_facts = []
     dropped: list[str] = []
-    for bullet in insight.bullets:
-        if ungrounded_numbers(bullet.text, result):
-            dropped.append(bullet.text)
+    for fact in insight.facts:
+        if ungrounded_numbers(fact.text, result):
+            dropped.append(fact.text)
         else:
-            kept_bullets.append(bullet)
+            kept_facts.append(fact)
+
+    kept_hypotheses = []
+    dropped_hypotheses: list[str] = []
+    for hypothesis in insight.hypotheses:
+        if ungrounded_numbers(hypothesis.text, result):
+            dropped_hypotheses.append(hypothesis.text)
+        else:
+            kept_hypotheses.append(hypothesis)
+
     headline = insight.headline
     headline_replaced = bool(ungrounded_numbers(headline, result))
     if headline_replaced:
         headline = "按当前查询结果生成了图表，详见下方数据"
-    insight.bullets = kept_bullets
+
+    insight.facts = kept_facts
+    insight.hypotheses = kept_hypotheses
+    insight.bullets = [
+        InsightBullet(text=fact.text, evidence=fact.evidence) for fact in kept_facts
+    ]
     insight.headline = headline
+
     if dropped or headline_replaced:
         LOGGER.info("dropped ungrounded claims: %s", [item[:80] for item in dropped[:3]])
         insight.caveats.append("部分自动生成的结论因数字无法回溯到结果集，已被移除")
+    if dropped_hypotheses:
+        LOGGER.info("dropped ungrounded hypotheses: %s", [item[:80] for item in dropped_hypotheses[:3]])
+        insight.caveats.append("部分归因推测因数字无法回溯到结果集，已被移除")
     return insight

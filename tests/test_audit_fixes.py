@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from backend import api as api_module
 from backend import uploads as uploads_module
 from backend.agent import TurnContext, _narrow_incompatible_metrics, run_turn
+from backend.analysis_context import build_context, dump_context, load_context, render_memory
 from backend.app import app
 from backend.charts import build_chart
 from backend.compile import SpecError, compile_spec, resolve_spec
@@ -20,12 +21,20 @@ from backend.config import SETTINGS
 from backend.duck import DuckSession
 from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
 from backend.metadata import DatasetRegistry, describe_meta
-from backend.models import DatasetMeta, MetricRef, QuerySpec, ResultSet
+from backend.models import (
+    DatasetMeta,
+    Insight,
+    InsightFact,
+    InsightHypothesis,
+    MetricRef,
+    QuerySpec,
+    ResultSet,
+)
 from backend.store import STORE, Store
 from backend.sqlguard import allowed_tables_for, guard_sql
 from backend.timeanchor import detect_relative, resolve_relative
 from backend.uploads import UploadError, is_upload_id, load_upload, save_upload
-from backend.validate import validate_result
+from backend.validate import strip_ungrounded, validate_result
 
 REGISTRY = DatasetRegistry()
 
@@ -836,3 +845,123 @@ def test_ratio_expression_is_parenthesized():
         denominator="SUM(c) - SUM(d)",
     )
     assert metric.expression() == "(SUM(a) + SUM(b)) / (SUM(c) - SUM(d))"
+
+
+# ---------------------------------------------------------------------------
+# M1: facts / hypotheses + session analysis memory
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_bullets_are_mapped_to_facts():
+    insight = Insight(headline="h", bullets=[{"text": "GMV 为 100"}])
+    assert insight.facts[0].text == "GMV 为 100"
+    assert insight.facts[0].step_id == "s1"
+
+
+def test_grounding_separates_facts_and_hypotheses():
+    result = ResultSet(columns=["gmv"], rows=[[100.0]], row_count=1)
+    insight = Insight(
+        headline="GMV 为 100",
+        facts=[InsightFact(text="GMV 为 100"), InsightFact(text="凭空出现 999")],
+        hypotheses=[
+            InsightHypothesis(text="可能与季节有关"),
+            InsightHypothesis(text="增长了 42%"),
+        ],
+    )
+    stripped = strip_ungrounded(insight, result)
+    assert [fact.text for fact in stripped.facts] == ["GMV 为 100"]
+    assert [item.text for item in stripped.hypotheses] == ["可能与季节有关"]
+    assert any("推测" in caveat for caveat in stripped.caveats)
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_analysis_context_persists_anchors_and_memory():
+    meta = REGISTRY.get("online_retail_ii")
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "近12个月GMV月度趋势"))
+    finally:
+        duck.close()
+    assert any(event["event"] == "insight" for event in events)
+
+    row = STORE.get_session(session_id)
+    stored = load_context(row["analysis_context"])
+    assert stored["goal"] == "近12个月GMV月度趋势"
+    assert stored["confirmed"]["metrics"] == ["gmv"]
+    assert stored["confirmed"]["time"]["end"] == "2011-12-09"
+    peak = next(anchor for anchor in stored["anchors"] if anchor["kind"] == "peak_period")
+    assert peak["value"] == "2011-11"
+
+    same = render_memory(stored, meta.id)
+    other = render_memory(stored, "customer_personality")
+    assert same and "peak_period" in same
+    assert other and "peak_period" not in other
+
+
+def test_deepseek_planner_prompt_includes_session_memory():
+    meta, metrics = upload_meta()
+
+    class Capture(DeepSeekLLM):
+        def __init__(self) -> None:  # skip SDK init
+            self.prompt = ""
+
+        def _chat(self, system: str, user: str, **_kwargs) -> LLMResult:
+            self.prompt = user
+            return LLMResult({"spec": {"intent": "kpi", "source": "upload", "metrics": ["sum_amount"]}}, model="deepseek")
+
+    llm = Capture()
+    llm.plan_spec(meta, metrics, "继续看", memory='{"goal": "看渠道"}')
+    assert "会话分析记忆" in llm.prompt
+    assert "看渠道" in llm.prompt
+
+
+def test_store_migrates_analysis_context_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, dataset_id TEXT, dataset_name TEXT, kind TEXT, created_at TEXT);"
+    )
+    connection.close()
+    store = Store(path=path)
+    try:
+        columns = {
+            row[1] for row in store.execute("PRAGMA table_info(sessions)")
+        }
+    finally:
+        store.close()
+    assert "analysis_context" in columns
+
+
+def test_export_contains_facts_and_hypotheses(client: TestClient):
+    card_id = STORE.add_card(
+        {
+            "title": "事实/推测导出",
+            "dataset_id": "online_retail_ii",
+            "dataset_name": "交易",
+            "chart": {"type": "table", "x": None, "y": [], "labels": {}},
+            "result": {"columns": ["gmv"], "rows": [[1]]},
+            "insight": {
+                "headline": "结论",
+                "facts": [{"text": "GMV 为 1", "step_id": "s1"}],
+                "hypotheses": [{"text": "可能与季节有关", "basis": "历史规律"}],
+            },
+            "spec": {},
+            "sql": "SELECT 1",
+        }
+    )
+    export = client.get(f"/api/boards/{card_id}/export.md")
+    assert "## 数据事实" in export.text
+    assert "## 归因推测（待验证）" in export.text
+    assert "（依据：历史规律）" in export.text

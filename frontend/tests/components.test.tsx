@@ -7,7 +7,8 @@ import { Dialog } from "@/components/ui/dialog";
 import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { Composer } from "@/features/workbench/components/composer";
 import { ChatTurn } from "@/features/workbench/components/chat-turn";
-import type { ChartPayload } from "@/lib/api/types";
+import { InsightBlock } from "@/features/workbench/components/insight-block";
+import type { ChartPayload, Insight } from "@/lib/api/types";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
 describe("state components", () => {
@@ -110,6 +111,38 @@ describe("dialog ids", () => {
     for (const id of ids) {
       expect(document.getElementById(id as string)).toBeInTheDocument();
     }
+  });
+});
+
+describe("InsightBlock", () => {
+  it("separates facts from labelled hypotheses", () => {
+    const insight: Insight = {
+      headline: "GMV 上升",
+      facts: [{ text: "2011-11 为峰值", step_id: "s1" }],
+      hypotheses: [{ text: "可能与年末促销有关", basis: "季节性" }],
+      caveats: [],
+      next_suggestions: [],
+      generated_by: "mock",
+    };
+    render(<InsightBlock insight={insight} onAsk={() => {}} />);
+    expect(screen.getByText("数据事实")).toBeInTheDocument();
+    expect(screen.getByText("归因推测")).toBeInTheDocument();
+    expect(screen.getByText("待验证")).toBeInTheDocument();
+    expect(screen.getByText("2011-11 为峰值")).toBeInTheDocument();
+    expect(screen.getByText(/可能与年末促销有关/)).toBeInTheDocument();
+  });
+
+  it("falls back to legacy bullets", () => {
+    const insight: Insight = {
+      headline: "旧数据",
+      bullets: [{ text: "历史要点 1" }],
+      caveats: [],
+      next_suggestions: [],
+      generated_by: "mock",
+    };
+    render(<InsightBlock insight={insight} onAsk={() => {}} />);
+    expect(screen.getByText("历史要点 1")).toBeInTheDocument();
+    expect(screen.queryByText("归因推测")).toBeNull();
   });
 });
 

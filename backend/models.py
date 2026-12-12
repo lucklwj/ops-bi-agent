@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Intent = Literal["trend", "compare", "breakdown", "kpi", "detail", "segment"]
 Grain = Literal["day", "week", "month", "quarter", "year"]
@@ -279,12 +279,35 @@ class InsightBullet(BaseModel):
     evidence: dict[str, Any] | None = None
 
 
+class InsightFact(BaseModel):
+    text: str
+    step_id: str = "s1"
+    evidence: dict[str, Any] | None = None
+
+
+class InsightHypothesis(BaseModel):
+    text: str
+    basis: str | None = None
+
+
 class Insight(BaseModel):
     headline: str = ""
+    facts: list[InsightFact] = Field(default_factory=list)
+    hypotheses: list[InsightHypothesis] = Field(default_factory=list)
     bullets: list[InsightBullet] = Field(default_factory=list)
     caveats: list[str] = Field(default_factory=list)
     next_suggestions: list[str] = Field(default_factory=list)
     generated_by: str = "model"
+
+    @model_validator(mode="after")
+    def _map_legacy_bullets(self):
+        # Older turns/boards only have bullets; expose them as facts for the new UI.
+        if not self.facts and self.bullets:
+            self.facts = [
+                InsightFact(text=bullet.text, step_id="s1", evidence=bullet.evidence)
+                for bullet in self.bullets
+            ]
+        return self
 
 
 class ResultSet(BaseModel):

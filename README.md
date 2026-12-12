@@ -7,6 +7,7 @@
 - 每个阶段真实可见：拆解口径 → 生成查询 → 校验计算（异常自动修正）→ 产出洞察
 - 每张图都能展开 **SQL 与数据明细**，口径可逐行核对
 - 多轮追问基于 spec 增量修改；刷新页面可恢复会话与最近结果
+- 洞察区分“数据事实”与“归因推测（待验证）”；会话内维护结构化口径/锚点记忆
 - 内置可观测性面板：耗时 / Token / **自愈率**
 
 ## 技术栈
@@ -16,7 +17,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 33 · Vitest + RTL 25 · Playwright 4（系统 Chrome） |
+| 测试 | pytest 76 · Vitest + RTL 46 · Playwright 4（系统 Chrome） |
 
 ## 快速开始
 
@@ -71,6 +72,7 @@ npm run start          # 3000
 | [`docs/stage-02-frontend.md`](docs/stage-02-frontend.md) | 第 2 阶段前端开发文档（§24 状态矩阵 / 验收结果） |
 | [`docs/audit-2026-12-11.md`](docs/audit-2026-12-11.md) | 两份手册的符合性审计与整改记录 |
 | [`docs/audit-fix-2026-12-12.md`](docs/audit-fix-2026-12-12.md) | 二次缺陷核实与修复记录（18 项 + 回归测试） |
+| [`docs/analysis-v2.md`](docs/analysis-v2.md) | 分析闭环 v2：路线意见 + M1（事实/推测、会话记忆） |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -131,13 +133,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 70 项
+.venv\Scripts\python -m pytest tests -q      # 76 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，44 项
+npm test            # Vitest + RTL，46 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
