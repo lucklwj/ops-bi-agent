@@ -71,12 +71,15 @@ export function fromSummary(summary: TurnSummary): UiTurn {
 
 export function fromDetail(detail: TurnDetail): UiTurn {
   const status = mapBackendStatus(detail.status);
+  const chart = detail.chart
+    ? { ...detail.chart, steps: detail.steps ?? detail.chart.steps }
+    : undefined;
   return {
     id: detail.turn_id,
     question: detail.question,
     status,
     stages: [],
-    chart: detail.chart ?? undefined,
+    chart,
     insight: detail.insight ?? undefined,
     error: status === "empty" || !detail.error ? undefined : { code: "BACKEND", message: detail.error },
   };

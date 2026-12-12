@@ -541,17 +541,42 @@ def pin(request: schemas.PinRequest) -> dict[str, Any]:
     session = STORE.get_session(turn["session_id"] or "")
     if session is None:
         raise HTTPException(409, "原始会话不存在，无法固定该查询")
+
+    steps = turn.get("steps") or []
+    selected = None
+    if request.step_id:
+        selected = next((step for step in steps if step.get("step_id") == request.step_id), None)
+        if selected is None:
+            raise HTTPException(404, "分析步骤不存在")
+        if selected.get("status", "ok") != "ok":
+            raise HTTPException(409, "该步骤未成功完成，不能固定")
+    elif steps:
+        selected = steps[-1]
+
     chart = turn.get("chart") or {}
+    if selected is not None:
+        spec = selected.get("spec")
+        sql = selected.get("sql")
+        chart_data = selected.get("chart")
+        result = {"columns": selected.get("columns", []), "rows": selected.get("rows", [])}
+        title = request.title or f"{turn.get('question') or '分析卡片'} · {selected.get('title', '')}"[:80]
+    else:
+        spec = turn.get("spec")
+        sql = turn.get("sql")
+        chart_data = chart.get("chart") if isinstance(chart, dict) else chart
+        result = turn.get("result")
+        title = request.title or (turn.get("question") or "分析卡片")[:40]
+
     card_id = STORE.add_card(
         {
-            "title": request.title or (turn.get("question") or "分析卡片")[:40],
+            "title": title,
             "dataset_id": (session or {}).get("dataset_id"),
             "dataset_name": (session or {}).get("dataset_name"),
-            "spec": turn.get("spec"),
-            "sql": turn.get("sql"),
-            "chart": chart.get("chart") if isinstance(chart, dict) else chart,
+            "spec": spec,
+            "sql": sql,
+            "chart": chart_data,
             "insight": turn.get("insight"),
-            "result": turn.get("result"),
+            "result": result,
         }
     )
     return {"card_id": card_id}

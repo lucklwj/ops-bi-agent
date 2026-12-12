@@ -198,12 +198,27 @@ def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
     return missing
 
 
-def strip_ungrounded(insight, result: ResultSet):
-    """Keep only facts/hypotheses whose numbers can be traced to this result."""
+def _missing_numbers(text: str, results: ResultSet | dict[str, ResultSet]) -> list[str]:
+    if isinstance(results, ResultSet):
+        return ungrounded_numbers(text, results)
+    last: list[str] = []
+    for result in results.values():
+        missing = ungrounded_numbers(text, result)
+        if not missing:
+            return []
+        last = missing
+    return last
+
+
+def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
+    """Keep only facts/hypotheses whose numbers can be traced to a step result."""
+    default_result = results if isinstance(results, ResultSet) else results.get("s1")
     kept_facts = []
     dropped: list[str] = []
     for fact in insight.facts:
-        if ungrounded_numbers(fact.text, result):
+        target = results if isinstance(results, ResultSet) else results.get(fact.step_id, default_result)
+        missing = _missing_numbers(fact.text, target) if target is not None else ["unresolved"]
+        if missing:
             dropped.append(fact.text)
         else:
             kept_facts.append(fact)
@@ -211,13 +226,13 @@ def strip_ungrounded(insight, result: ResultSet):
     kept_hypotheses = []
     dropped_hypotheses: list[str] = []
     for hypothesis in insight.hypotheses:
-        if ungrounded_numbers(hypothesis.text, result):
+        if _missing_numbers(hypothesis.text, results):
             dropped_hypotheses.append(hypothesis.text)
         else:
             kept_hypotheses.append(hypothesis)
 
     headline = insight.headline
-    headline_replaced = bool(ungrounded_numbers(headline, result))
+    headline_replaced = bool(_missing_numbers(headline, results))
     if headline_replaced:
         headline = "按当前查询结果生成了图表，详见下方数据"
 

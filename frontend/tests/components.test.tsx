@@ -215,4 +215,75 @@ describe("ChatTurn", () => {
     await userEvent.click(screen.getByRole("button", { name: "刷新状态" }));
     expect(onLoad).toHaveBeenCalledOnce();
   });
+
+  it("renders a two-step diagnostic path", () => {
+    const table = {
+      type: "table" as const,
+      x: null,
+      y: ["gmv"],
+      series: null,
+      title: "步骤结果",
+      number_format: { gmv: "currency" },
+      labels: { gmv: "GMV" },
+      unit: null,
+      note: null,
+    };
+    const chart: ChartPayload = {
+      turn_id: "diag",
+      chart: table,
+      columns: ["period", "gmv"],
+      rows: [["2011-04", 1]],
+      row_count: 1,
+      truncated: false,
+      sql: "SELECT 1",
+      spec: {},
+      metric_names: ["GMV"],
+      diagnostic: {
+        anomaly: { period: "2011-04", start: "2011-04-01", end: "2011-04-30", pct: -0.25 },
+        dimension: { field: "country", label: "国家" },
+        metric: "gmv",
+      },
+      steps: [
+        {
+          step_id: "s1",
+          index: 1,
+          title: "整体趋势",
+          purpose: "先确认整体走势",
+          chart: table,
+          columns: ["period", "gmv"],
+          rows: [["2011-04", 1]],
+          row_count: 1,
+          sql: "SELECT 1",
+          spec: {},
+          status: "ok",
+        },
+        {
+          step_id: "s2",
+          index: 2,
+          title: "2011-04 的国家贡献",
+          purpose: "拆解贡献来源",
+          chart: table,
+          columns: ["country", "gmv"],
+          rows: [["英国", 1]],
+          row_count: 1,
+          sql: "SELECT 2",
+          spec: {},
+          status: "ok",
+        },
+      ],
+    };
+    const turn: UiTurn = {
+      id: "diag",
+      question: "为什么最近 GMV 下跌",
+      status: "succeeded",
+      stages: [],
+      chart,
+    };
+    render(<ChatTurn turn={turn} {...handlers} />);
+    expect(screen.getByText(/自动下钻/)).toBeInTheDocument();
+    expect(screen.getByText("步骤 1")).toBeInTheDocument();
+    expect(screen.getByText("步骤 2")).toBeInTheDocument();
+    expect(screen.getByText("整体趋势")).toBeInTheDocument();
+    expect(screen.getByText("2011-04 的国家贡献")).toBeInTheDocument();
+  });
 });

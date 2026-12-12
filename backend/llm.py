@@ -414,6 +414,44 @@ class MockLLM:
         }
         return LLMResult(payload, model="mock", notes=["离线规则模式：洞察由结果集直接生成"])
 
+    def write_diagnostic_insight(self, meta: DatasetMeta, steps: list[dict[str, Any]]) -> LLMResult:
+        primary = steps[0]
+        reply = self.write_insight(
+            meta, primary["spec"], primary["metrics"], primary["result"], primary["issues"]
+        )
+        payload = dict(reply.data)
+        if len(steps) > 1:
+            drill = steps[1]
+            spec = drill["spec"]
+            result = drill["result"]
+            if spec.dimensions and spec.dimensions[0] in result.columns:
+                dimension = spec.dimensions[0]
+                metric = next((item for item in spec.metrics if item in result.columns), None)
+                if metric:
+                    metric_ref = next(
+                        (item for item in drill["metrics"] if item.id == metric), None
+                    )
+                    dim_index = result.columns.index(dimension)
+                    metric_index = result.columns.index(metric)
+                    numeric = [
+                        row
+                        for row in result.rows
+                        if isinstance(row[metric_index], (int, float))
+                    ]
+                    if numeric:
+                        top = max(numeric, key=lambda row: row[metric_index])
+                        formatted = format_value(
+                            top[metric_index], metric_ref.format if metric_ref else "number"
+                        )
+                        payload.setdefault("facts", []).append(
+                            {
+                                "text": f"{spec.title or '拆解'}：「{top[dim_index]}」最高（{formatted}）",
+                                "step_id": drill["step_id"],
+                            }
+                        )
+        payload.setdefault("hypotheses", [])
+        return LLMResult(payload, model="mock", notes=["离线规则模式：多步诊断洞察"])
+
     def _next_suggestions(self, meta: DatasetMeta, spec: QuerySpec) -> list[str]:
         current = (spec.title or "").strip()
         items = [
@@ -567,6 +605,44 @@ class DeepSeekLLM:
             issues,
             include_rows=SETTINGS.data_egress != "strict",
         )
+        return self._chat(
+            INSIGHT_SYSTEM,
+            json.dumps(payload, ensure_ascii=False, default=str),
+        )
+
+    def write_diagnostic_insight(self, meta: DatasetMeta, steps: list[dict[str, Any]]) -> LLMResult:
+        include_rows = SETTINGS.data_egress != "strict"
+        payload = {
+            "dataset": meta.name,
+            "data_anchor": str(meta.anchor),
+            "steps": [
+                {
+                    "step_id": step["step_id"],
+                    "purpose": step.get("purpose", ""),
+                    "spec": step["spec"].model_dump(mode="json"),
+                    "metrics": [
+                        {
+                            "id": metric.id,
+                            "name": metric.name,
+                            "expression": metric.expression(),
+                            "format": metric.format,
+                            "caveats": metric.caveats,
+                            "required_filters": metric.required_where,
+                        }
+                        for metric in step["metrics"]
+                    ],
+                    "columns": step["result"].columns,
+                    "rows": step["result"].rows[:40] if include_rows else [],
+                    "row_count": step["result"].row_count,
+                }
+                for step in steps
+            ],
+            "quality_issues": [
+                getattr(issue, "message", str(issue))
+                for step in steps
+                for issue in step.get("issues", [])
+            ],
+        }
         return self._chat(
             INSIGHT_SYSTEM,
             json.dumps(payload, ensure_ascii=False, default=str),

@@ -37,6 +37,8 @@ export function ChatTurn({
   const waiting = turn.status === "submitting" && !turn.chart;
   const hasResult = Boolean(turn.chart);
   const assumptions = chartAssumptions(turn);
+  const steps = turn.chart?.steps ?? [];
+  const diagnostic = turn.chart?.diagnostic;
 
   return (
     <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
@@ -99,7 +101,31 @@ export function ChatTurn({
             </p>
           ) : null}
 
-          {turn.chart ? (
+          {steps.length > 1 ? (
+            <div className="space-y-3">
+              {diagnostic ? (
+                <p className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-[12px] text-muted">
+                  自动下钻：{diagnostic.anomaly.period} 环比
+                  {diagnostic.anomaly.pct === null
+                    ? "下降"
+                    : ` ${(diagnostic.anomaly.pct * 100).toFixed(1)}%`}
+                  ，按「{diagnostic.dimension.label}」拆解贡献。
+                </p>
+              ) : null}
+              {steps.map((step) => (
+                <section key={step.step_id} className="rounded-xl border border-line bg-surface p-3">
+                  <header className="mb-2 flex flex-wrap items-baseline gap-2">
+                    <span className="rounded-full border border-[#bfd3fb] bg-primary-soft px-2 py-0.5 text-[11px] font-semibold text-primary">
+                      步骤 {step.index}
+                    </span>
+                    <h4 className="text-[13.5px] font-semibold">{step.title}</h4>
+                    <p className="w-full text-[11.5px] text-muted">{step.purpose}</p>
+                  </header>
+                  <ChartCard chart={step.chart} columns={step.columns} rows={step.rows} />
+                </section>
+              ))}
+            </div>
+          ) : turn.chart ? (
             <ChartCard chart={turn.chart.chart} columns={turn.chart.columns} rows={turn.chart.rows} />
           ) : null}
 

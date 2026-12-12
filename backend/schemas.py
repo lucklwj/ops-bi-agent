@@ -137,6 +137,7 @@ class FeedbackRequest(BaseModel):
 class PinRequest(BaseModel):
     turn_id: str = Field(min_length=1, max_length=64)
     title: str | None = Field(default=None, max_length=80)
+    step_id: str | None = Field(default=None, max_length=32)
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +203,21 @@ class TurnChartOut(BaseModel):
     metric_names: list[str] = Field(default_factory=list)
 
 
+class TurnStepOut(BaseModel):
+    step_id: str
+    index: int
+    title: str
+    purpose: str = ""
+    chart: ChartSpec
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int
+    truncated: bool = False
+    sql: str
+    spec: dict[str, Any]
+    status: str = "ok"
+
+
 class TurnOut(BaseModel):
     turn_id: str
     session_id: str | None = None
@@ -209,6 +225,7 @@ class TurnOut(BaseModel):
     spec: dict[str, Any] | None = None
     sql: str | None = None
     chart: TurnChartOut | None = None
+    steps: list[TurnStepOut] | None = None
     insight: Insight | None = None
     result: ResultPayloadOut | None = None
     status: str

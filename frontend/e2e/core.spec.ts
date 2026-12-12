@@ -93,6 +93,19 @@ test("移动端核心流程可用且无横向滚动", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test("两步诊断展示分析路径", async ({ page }) => {
+  const errors = collectConsoleErrors(page);
+  await openDataset(page);
+  const composer = page.getByLabel("输入分析问题");
+  await composer.fill("为什么最近GMV下跌");
+  await composer.press("Enter");
+  await expect(page.getByText(/自动下钻/)).toBeVisible({ timeout: 180_000 });
+  await expect(page.getByText("步骤 1")).toBeVisible();
+  await expect(page.getByText("步骤 2")).toBeVisible();
+  await expect(page.getByText("整体趋势")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("监控页展示耗时与自愈率", async ({ page }) => {
   const errors = collectConsoleErrors(page);
   await page.goto("/monitor");

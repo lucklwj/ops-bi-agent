@@ -8,6 +8,7 @@
 - 每张图都能展开 **SQL 与数据明细**，口径可逐行核对
 - 多轮追问基于 spec 增量修改；刷新页面可恢复会话与最近结果
 - 洞察区分“数据事实”与“归因推测（待验证）”；会话内维护结构化口径/锚点记忆
+- 诊断类问题（“为什么最近下跌”）自动走 2 步：整体趋势 → 异常月按国家拆解，过程可见
 - 内置可观测性面板：耗时 / Token / **自愈率**
 
 ## 技术栈
@@ -17,7 +18,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 76 · Vitest + RTL 46 · Playwright 4（系统 Chrome） |
+| 测试 | pytest 78 · Vitest + RTL 47 · Playwright 5（系统 Chrome） |
 
 ## 快速开始
 
@@ -133,18 +134,18 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 76 项
+.venv\Scripts\python -m pytest tests -q      # 78 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，46 项
+npm test            # Vitest + RTL，47 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
 # 真实浏览器（先起 8000 + 3000；使用系统 Chrome）
-npm run e2e         # 4 条：核心闭环 / 刷新恢复 / 移动端 / 监控
+npm run e2e         # 5 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / 监控
 node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ```
 

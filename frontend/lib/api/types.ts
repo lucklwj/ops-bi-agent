@@ -121,6 +121,27 @@ export interface ChartSpec {
   annotations?: Array<{ kind: string; value: number }>;
 }
 
+export interface TurnStep {
+  step_id: string;
+  index: number;
+  title: string;
+  purpose: string;
+  chart: ChartSpec;
+  columns: string[];
+  rows: Array<Array<string | number | null>>;
+  row_count: number;
+  truncated?: boolean;
+  sql: string;
+  spec: Record<string, unknown>;
+  status: string;
+}
+
+export interface DiagnosticMeta {
+  anomaly: { period: string; start: string; end: string; pct: number | null };
+  dimension: { field: string; label: string };
+  metric: string;
+}
+
 export interface ChartPayload {
   turn_id: string;
   chart: ChartSpec;
@@ -131,6 +152,8 @@ export interface ChartPayload {
   sql: string;
   spec: Record<string, unknown>;
   metric_names: string[];
+  steps?: TurnStep[];
+  diagnostic?: DiagnosticMeta;
 }
 
 export interface InsightFact {
@@ -170,6 +193,7 @@ export interface TurnDetail {
   spec: Record<string, unknown> | null;
   sql: string | null;
   chart: ChartPayload | null;
+  steps?: TurnStep[] | null;
   insight: Insight | null;
   result: { columns: string[]; rows: Array<Array<string | number | null>> } | null;
   status: string;

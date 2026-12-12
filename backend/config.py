@@ -69,6 +69,7 @@ class Settings:
     data_egress: str = field(default_factory=lambda: os.getenv("DATA_EGRESS", "relaxed").strip().lower())
     session_ttl_seconds: int = field(default_factory=lambda: _int("SESSION_TTL_SECONDS", 1800))
     session_max: int = field(default_factory=lambda: _int("SESSION_MAX", 32))
+    multi_step_enabled: bool = field(default_factory=lambda: _bool("MULTI_STEP_ENABLED", True))
 
     @property
     def resolved_provider(self) -> str:

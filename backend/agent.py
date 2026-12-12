@@ -23,10 +23,11 @@ from .analysis_context import dump_context, render_memory
 from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
+from .diagnose import build_drill_spec, detect_anomaly, pick_dimension, should_diagnose
 from .duck import DuckSession
 from .llm import MockLLM, ModelError, format_value
 from .metadata import DatasetRegistry
-from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet
+from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet, TimeSpec
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
 from .validate import Issue, strip_ungrounded, validate_result
@@ -72,6 +73,32 @@ def _narrow_incompatible_metrics(
         f"（未包含 {', '.join(dropped)}）"
     )
     return spec.model_copy(update={"metrics": compatible}), [note]
+
+
+def _step_payload(
+    step_id: str,
+    index: int,
+    title: str,
+    purpose: str,
+    spec: QuerySpec,
+    compiled: Any,
+    chart: Any,
+    result: ResultSet,
+) -> dict[str, Any]:
+    return {
+        "step_id": step_id,
+        "index": index,
+        "title": title,
+        "purpose": purpose,
+        "spec": spec.model_dump(mode="json"),
+        "sql": compiled.sql,
+        "chart": chart.model_dump(mode="json"),
+        "columns": result.columns,
+        "rows": result.rows,
+        "row_count": result.row_count,
+        "truncated": result.truncated,
+        "status": "ok",
+    }
 
 
 def _stage(stage: str, label: str, status: str, **extra: Any) -> dict[str, Any]:
@@ -149,6 +176,7 @@ def run_turn(
     last_error = ""
     assumptions: list[str] = []
     memory = render_memory(ctx.analysis_context, ctx.meta.id)
+    diagnostic = should_diagnose(question, ctx.meta)
 
     while True:
         try:
@@ -177,6 +205,17 @@ def run_turn(
                 spec.title = question.strip()[:40]
             spec, narrowed = _narrow_incompatible_metrics(spec, ctx.metrics)
             assumptions = assumptions + narrowed
+            if diagnostic:
+                spec = spec.model_copy(
+                    update={
+                        "intent": "trend",
+                        "dimensions": [],
+                        "compare": False,
+                        "chart": "line",
+                        "time": TimeSpec(relative="近12个月", grain="month"),
+                    }
+                )
+                assumptions = [*assumptions, "诊断模式：先看近 12 个月趋势，再定位最大下跌月"]
             spec.assumptions = assumptions
             resolved = resolve_spec(spec, ctx.meta, ctx.metrics)
             compile_started = time.perf_counter()
@@ -323,6 +362,66 @@ def run_turn(
         detail="；".join(issue.message for issue in warnings)[:160] or "通过",
     )
 
+    steps: list[dict[str, Any]] = []
+    drill_result: ResultSet | None = None
+    drill_resolved: QuerySpec | None = None
+    drill_refs: list[MetricRef] = []
+    drill_issues: list[Issue] = []
+    diagnostic_note = ""
+    anomaly: dict[str, Any] | None = None
+    dimension: tuple[str, str] | None = None
+    if diagnostic:
+        anomaly = detect_anomaly(resolved, result, ctx.meta.anchor)
+        dimension = pick_dimension(ctx.meta, resolved.source) if anomaly else None
+        if anomaly and dimension:
+            try:
+                drill_spec = build_drill_spec(
+                    ctx.meta, resolved, anomaly, dimension[0], dimension[1]
+                )
+                drill_resolved = resolve_spec(drill_spec, ctx.meta, ctx.metrics)
+                drill_compiled = compile_spec(drill_resolved, ctx.meta, ctx.metrics)
+                guard2 = guard_sql(drill_compiled.sql, allowed_tables_for(ctx.meta))
+                if not guard2.ok:
+                    raise SpecError(guard2.reason, guard2.code)
+                drill_result = ctx.duck.query(drill_compiled.sql, SETTINGS.max_result_rows)
+                ctx.store.audit(ctx.session_id, "run_sql", drill_compiled.sql)
+                drill_refs = [ctx.metrics[metric_id] for metric_id in drill_resolved.metrics]
+                drill_issues = validate_result(drill_resolved, drill_refs, drill_result, ctx.meta)
+                drill_errors = [issue for issue in drill_issues if issue.level == "error"]
+                if drill_errors:
+                    raise SpecError(drill_errors[0].message, drill_errors[0].code)
+                drill_chart = build_chart(drill_resolved, ctx.meta, drill_refs, drill_result)
+                steps = [
+                    _step_payload(
+                        "s1",
+                        1,
+                        "整体趋势",
+                        "先确认整体走势，并定位最大环比下跌月",
+                        resolved,
+                        compiled,
+                        chart,
+                        result,
+                    ),
+                    _step_payload(
+                        "s2",
+                        2,
+                        f"{anomaly['label']} 的{dimension[1]}贡献",
+                        f"拆解 {anomaly['label']} 的贡献来源",
+                        drill_resolved,
+                        drill_compiled,
+                        drill_chart,
+                        drill_result,
+                    ),
+                ]
+            except Exception as exc:  # noqa: BLE001 - drilldown is best effort
+                LOG.warning("diagnostic drilldown failed: %s", exc)
+                diagnostic_note = f"自动下钻未完成（{type(exc).__name__}），已保留趋势结果"
+                drill_result = None
+                drill_resolved = None
+                steps = []
+        else:
+            diagnostic_note = "近 12 个月未发现明显的环比下跌月，未自动下钻"
+
     chart_payload = {
         "turn_id": turn_id,
         "chart": chart.model_dump(mode="json"),
@@ -334,13 +433,49 @@ def run_turn(
         "spec": resolved.model_dump(mode="json"),
         "metric_names": compiled.metric_names,
     }
+    if len(steps) > 1 and anomaly and dimension:
+        chart_payload["steps"] = steps
+        chart_payload["diagnostic"] = {
+            "anomaly": {
+                "period": anomaly["label"],
+                "start": anomaly["start"].isoformat(),
+                "end": anomaly["end"].isoformat(),
+                "pct": anomaly["pct"],
+            },
+            "dimension": {"field": dimension[0], "label": dimension[1]},
+            "metric": anomaly["metric"],
+        }
     yield {"event": "chart", "data": chart_payload}
 
     # ---------------- present ----------------
     yield record("present", "产出洞察", "start")
     insight_started = time.perf_counter()
     try:
-        reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
+        if len(steps) > 1 and drill_resolved is not None and drill_result is not None:
+            step_infos = [
+                {
+                    "step_id": "s1",
+                    "purpose": "整体趋势",
+                    "spec": resolved,
+                    "metrics": refs,
+                    "result": result,
+                    "issues": issues,
+                },
+                {
+                    "step_id": "s2",
+                    "purpose": steps[1]["purpose"],
+                    "spec": drill_resolved,
+                    "metrics": drill_refs,
+                    "result": drill_result,
+                    "issues": drill_issues,
+                },
+            ]
+            if hasattr(ctx.llm, "write_diagnostic_insight"):
+                reply = ctx.llm.write_diagnostic_insight(ctx.meta, step_infos)
+            else:
+                reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
+        else:
+            reply = ctx.llm.write_insight(ctx.meta, resolved, refs, result, issues)
         tokens_in += reply.tokens_in
         tokens_out += reply.tokens_out
         insight = Insight(**reply.data)
@@ -351,7 +486,10 @@ def run_turn(
             caveats=[f"洞察服务异常：{type(exc).__name__}"],
             generated_by="fallback",
         )
-    insight = strip_ungrounded(insight, result)
+    grounding = {"s1": result, "s2": drill_result} if drill_result is not None else result
+    insight = strip_ungrounded(insight, grounding)
+    if diagnostic_note:
+        insight.caveats.append(diagnostic_note)
     for issue in warnings:
         if issue.code == "PERIOD_INCOMPLETE" and any("末月" in caveat or "不完整" in caveat for caveat in insight.caveats):
             continue
@@ -385,7 +523,7 @@ def run_turn(
         "产出洞察",
         "done",
         latency_ms=int((time.perf_counter() - insight_started) * 1000),
-        detail=f"{len(insight.bullets)} 条要点 · {caveat_total} 条口径说明",
+        detail=f"{len(insight.facts)} 条数据事实 · {caveat_total} 条口径说明",
     )
 
     persist(
@@ -395,6 +533,7 @@ def run_turn(
         chart=chart_payload,
         insight=insight.model_dump(mode="json"),
         result={"columns": result.columns, "rows": result.rows},
+        steps=steps if len(steps) > 1 else None,
     )
     yield {"event": "insight", "data": insight.model_dump(mode="json")}
     yield {

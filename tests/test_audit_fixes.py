@@ -18,6 +18,7 @@ from backend.app import app
 from backend.charts import build_chart
 from backend.compile import SpecError, compile_spec, resolve_spec
 from backend.config import SETTINGS
+from backend.diagnose import should_diagnose
 from backend.duck import DuckSession
 from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
 from backend.metadata import DatasetRegistry, describe_meta
@@ -965,3 +966,78 @@ def test_export_contains_facts_and_hypotheses(client: TestClient):
     assert "## 数据事实" in export.text
     assert "## 归因推测（待验证）" in export.text
     assert "（依据：历史规律）" in export.text
+
+
+# ---------------------------------------------------------------------------
+# M2: bounded two-step diagnostic
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_diagnostic_turn_builds_two_steps():
+    meta = REGISTRY.get("online_retail_ii")
+    assert should_diagnose("为什么最近 GMV 下跌", meta) is True
+    assert should_diagnose("近12个月GMV趋势", meta) is False
+    customer = REGISTRY.get("customer_personality")
+    assert should_diagnose("为什么收入下降", customer) is False
+
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "为什么最近 GMV 下跌"))
+    finally:
+        duck.close()
+    chart = next(event["data"] for event in events if event["event"] == "chart")
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    done = next(event["data"] for event in events if event["event"] == "done")
+
+    assert done["status"] == "ok"
+    assert [step["step_id"] for step in chart["steps"]] == ["s1", "s2"]
+    assert chart["diagnostic"]["dimension"]["field"] == "country"
+    assert chart["diagnostic"]["anomaly"]["period"] != "2011-12"
+    assert any(fact.get("step_id") == "s2" for fact in insight["facts"])
+    stored = STORE.get_turn(done["turn_id"])
+    assert len(stored["steps"]) == 2
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_pin_can_select_a_diagnostic_step(client: TestClient):
+    meta = REGISTRY.get("online_retail_ii")
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "为什么最近 GMV 下跌"))
+    finally:
+        duck.close()
+    done = next(event["data"] for event in events if event["event"] == "done")
+    response = client.post(
+        "/api/boards",
+        json={"turn_id": done["turn_id"], "step_id": "s2", "title": "异常月拆解"},
+    )
+    assert response.status_code == 200
+    card_id = response.json()["card_id"]
+    card = STORE.get_card(card_id)
+    assert card["chart"]["x"] == "country"
+    missing = client.post(
+        "/api/boards",
+        json={"turn_id": done["turn_id"], "step_id": "s9"},
+    )
+    assert missing.status_code == 404

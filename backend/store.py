@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import SETTINGS
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
 
@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS turns (
     chart TEXT,
     insight TEXT,
     result TEXT,
+    steps TEXT,
     status TEXT CHECK (status IN ('running','ok','error','empty','interrupted')),
     error TEXT,
     repairs INTEGER DEFAULT 0,
@@ -109,6 +110,9 @@ class Store:
         for column in ("last_spec", "analysis_context", "updated_at"):
             if column not in session_columns:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
+        turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
+        if "steps" not in turn_columns:
+            self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
         self._conn.execute(
             "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
             (SCHEMA_VERSION, _now()),
@@ -173,7 +177,7 @@ class Store:
         status = payload.get("status")
         if status is not None and status not in TURN_STATUSES:
             raise ValueError(f"invalid turn status: {status!r}")
-        for key in ("spec", "chart", "insight", "result"):
+        for key in ("spec", "chart", "insight", "result", "steps"):
             if payload.get(key) is not None and not isinstance(payload[key], str):
                 payload[key] = json.dumps(payload[key], ensure_ascii=False, default=str)
         payload.setdefault("turn_id", uuid.uuid4().hex[:12])
@@ -187,6 +191,7 @@ class Store:
             "chart",
             "insight",
             "result",
+            "steps",
             "status",
             "error",
             "repairs",
@@ -216,7 +221,7 @@ class Store:
         if not rows:
             return None
         record = dict(rows[0])
-        for key in ("spec", "chart", "insight", "result"):
+        for key in ("spec", "chart", "insight", "result", "steps"):
             if record.get(key):
                 try:
                     record[key] = json.loads(record[key])
