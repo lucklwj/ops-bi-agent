@@ -37,13 +37,15 @@ export function buildChartOption(
 
   const labelFor = (column: string) => chart.labels[column] ?? column;
   const kindFor = (metric: string) => chart.number_format[metric] ?? "number";
+  const displayCategory = (value: unknown) =>
+    value === null || value === undefined || value === "" ? "（空）" : String(value);
   const grain: TimeGrain | null =
     chart.grain ?? (chart.x === "period" ? "month" : null);
   // Only the synthesized period column is grain-formatted. A real date dimension
   // (e.g. order_date) must keep its day-level values even when a monthly range is set.
   const periodAxis = chart.x === "period" && Boolean(grain);
   const dateDimension =
-    !periodAxis && /^\d{4}-\d{2}-\d{2}/.test(String(rows[0][xIndex] ?? ""));
+    !periodAxis && rows.some((row) => /^\d{4}-\d{2}-\d{2}/.test(String(row[xIndex] ?? "")));
   const years = new Set(
     rows
       .map((row) => String(row[xIndex] ?? "").slice(0, 4))
@@ -57,7 +59,7 @@ export function buildChartOption(
     const kind = kindFor(metric);
     const data = rows
       .filter((row) => typeof row[metricIndex] === "number")
-      .map((row) => ({ name: String(row[xIndex] ?? ""), value: Number(row[metricIndex]) }));
+      .map((row) => ({ name: displayCategory(row[xIndex]), value: Number(row[metricIndex]) }));
     return {
       color: PALETTE,
       tooltip: {
@@ -82,9 +84,9 @@ export function buildChartOption(
   const seriesField =
     chart.series && chart.series !== chart.x && columns.includes(chart.series) ? chart.series : null;
   const metricBySeries = new Map<string, string>();
-  const categoriesRaw = unique(rows.map((row) => String(row[xIndex] ?? "")));
+  const categoriesRaw = unique(rows.map((row) => displayCategory(row[xIndex])));
   const seriesValues = seriesField
-    ? unique(rows.map((row) => String(row[columns.indexOf(seriesField)] ?? "")))
+    ? unique(rows.map((row) => displayCategory(row[columns.indexOf(seriesField)])))
     : [];
 
   function baseSeries(name: string, data: Array<number | null>, withMarkLine: boolean) {
@@ -125,9 +127,9 @@ export function buildChartOption(
       for (const seriesValue of seriesValues) {
         const lookup = new Map<string, number | null>();
         for (const row of rows) {
-          if (String(row[seriesIndex] ?? "") !== seriesValue) continue;
+          if (displayCategory(row[seriesIndex]) !== seriesValue) continue;
           const value = row[yIndex];
-          lookup.set(String(row[xIndex] ?? ""), typeof value === "number" ? value : null);
+          lookup.set(displayCategory(row[xIndex]), typeof value === "number" ? value : null);
         }
         const name =
           yIndexes.length > 1

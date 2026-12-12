@@ -298,8 +298,17 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
             dims_sql = ", ".join(_quote(dimension) for dimension in resolved.dimensions)
             metric_sql = _quote(resolved.metrics[0])
             join = " AND ".join(
-                f"r.{_quote(dimension)} = t.{_quote(dimension)}" for dimension in resolved.dimensions
+                f"r.{_quote(dimension)} IS NOT DISTINCT FROM t.{_quote(dimension)}"
+                for dimension in resolved.dimensions
             )
+            if resolved.sort == "metric_asc":
+                rank_order = f"{metric_sql} ASC NULLS LAST"
+            elif resolved.sort == "dim":
+                rank_order = ", ".join(
+                    f"{_quote(dimension)} ASC NULLS LAST" for dimension in resolved.dimensions
+                )
+            else:
+                rank_order = f"{metric_sql} DESC NULLS LAST"
             sql = (
                 "WITH this_period AS (\n"
                 + first
@@ -307,7 +316,7 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
                 + second
                 + "\n),\n"
                 + f"ranked_groups AS (SELECT {dims_sql} FROM this_period "
-                + f"ORDER BY {metric_sql} DESC NULLS LAST LIMIT {limit})\n"
+                + f"ORDER BY {rank_order} LIMIT {limit})\n"
                 + f"SELECT * FROM this_period t WHERE EXISTS "
                 + f"(SELECT 1 FROM ranked_groups r WHERE {join})\n"
                 + "UNION ALL\n"

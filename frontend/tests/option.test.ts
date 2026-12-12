@@ -120,6 +120,47 @@ describe("buildChartOption", () => {
     expect(formatter("2011-12-02 00:00:00")).toBe("2011-12-02");
   });
 
+  it("detects a date dimension even when the first row is null", () => {
+    const option = buildChartOption(
+      {
+        ...base,
+        type: "bar",
+        x: "order_date",
+        grain: "month",
+        labels: { order_date: "下单日期" },
+      },
+      ["order_date", "orders"],
+      [
+        [null, 10],
+        ["2011-12-02 00:00:00", 20],
+      ],
+    );
+    expect((option!.xAxis as any).data).toEqual(["（空）", "2011-12-02 00:00:00"]);
+    const formatter = (option!.xAxis as any).axisLabel.formatter;
+    expect(formatter("2011-12-02 00:00:00")).toBe("2011-12-02");
+  });
+
+  it("labels null compare groups as （空）", () => {
+    const option = buildChartOption(
+      {
+        ...base,
+        x: "country",
+        y: ["gmv"],
+        series: "period",
+        labels: { country: "国家", gmv: "GMV", current: "本期", previous: "上期" },
+        number_format: { gmv: "currency" },
+      },
+      ["country", "period", "gmv"],
+      [
+        [null, "current", 10],
+        [null, "previous", 8],
+        ["英国", "current", 5],
+        ["英国", "previous", 4],
+      ],
+    );
+    expect((option!.xAxis as any).data).toEqual(["（空）", "英国"]);
+  });
+
   it("pivots compare rows into current/previous series", () => {
     const compare: ChartSpec = {
       ...base,

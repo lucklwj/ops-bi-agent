@@ -23,6 +23,7 @@ from backend.metadata import DatasetRegistry, describe_meta
 from backend.models import DatasetMeta, MetricRef, QuerySpec, ResultSet
 from backend.store import STORE, Store
 from backend.sqlguard import allowed_tables_for, guard_sql
+from backend.timeanchor import detect_relative, resolve_relative
 from backend.uploads import UploadError, is_upload_id, load_upload, save_upload
 from backend.validate import validate_result
 
@@ -375,6 +376,90 @@ def test_narrowing_ignores_required_where_order():
     narrowed, notes = _narrow_incompatible_metrics(spec, {"a": first, "b": second})
     assert narrowed.metrics == ["a", "b"]
     assert notes == []
+
+
+def test_repair_exhausted_reports_actual_repair_count():
+    meta = REGISTRY.get("online_retail_ii") if ready("online_retail_ii") else None
+    if meta is None:
+        pytest.skip("dataset not prepared")
+
+    class BrokenPlanner:
+        name = "mock"
+
+        def plan_spec(self, *_args, **_kwargs):
+            raise SpecError("unknown metric", "METRIC_UNKNOWN")
+
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id="test-repairs",
+        meta=meta,
+        metrics=REGISTRY.metrics(meta.id),
+        duck=duck,
+        store=STORE,
+        llm=BrokenPlanner(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, "永远失败的问题"))
+    finally:
+        duck.close()
+    error = next(event["data"] for event in events if event["event"] == "error")
+    assert error["error"]["code"] == "REPAIR_EXHAUSTED"
+    turns = STORE.list_turns("test-repairs", limit=10)
+    assert turns[-1]["repairs"] == SETTINGS.max_repairs
+
+
+def test_relative_phrase_detection_matches_resolver():
+    anchor = date(2011, 12, 9)
+    phrases = ["上个月", "这个月", "上个季度", "这个季度", "年初至今", "全年", "半年", "近3个月"]
+    for phrase in phrases:
+        assert detect_relative(phrase), phrase
+        assert resolve_relative(phrase, anchor), phrase
+
+    meta = REGISTRY.get("online_retail_ii")
+    spec = MockLLM().plan_spec(meta, REGISTRY.metrics(meta.id), "上个月GMV").data["spec"]
+    assert spec["time"]["relative"] == "上个月"
+
+
+def test_compare_keeps_null_dimension_and_honours_sort():
+    csv = (
+        "date,category,amount\n"
+        "2024-02-01,A,10\n"
+        "2024-02-01,,20\n"
+        "2024-02-01,B,30\n"
+        "2024-01-31,A,5\n"
+        "2024-01-31,,6\n"
+        "2024-01-31,B,7\n"
+    )
+    upload = save_upload("null-dim.csv", csv.encode("utf-8"))
+    meta = upload["meta"]
+    metrics = upload["metrics"]
+    payload = {
+        "dataset_id": meta.id,
+        "source": "upload",
+        "intent": "breakdown",
+        "metrics": ["sum_amount"],
+        "dimensions": ["category"],
+        "time": {"range": {"start": "2024-02-01", "end": "2024-02-03"}},
+        "compare": True,
+        "limit": 3,
+    }
+    spec = QuerySpec(**payload)
+    resolved = resolve_spec(spec, meta, metrics)
+    compiled = compile_spec(resolved, meta, metrics)
+    assert "IS NOT DISTINCT FROM" in compiled.sql
+    duck = DuckSession(upload["duck_path"], read_only=True)
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    assert len(result.rows) == 6
+    assert any(row[0] is None for row in result.rows)
+
+    ascending = resolve_spec(QuerySpec(**{**payload, "sort": "metric_asc"}), meta, metrics)
+    assert '"sum_amount" ASC NULLS LAST' in compile_spec(ascending, meta, metrics).sql
+    by_dimension = resolve_spec(QuerySpec(**{**payload, "sort": "dim"}), meta, metrics)
+    assert '"category" ASC NULLS LAST' in compile_spec(by_dimension, meta, metrics).sql
 
 
 # ---------------------------------------------------------------------------

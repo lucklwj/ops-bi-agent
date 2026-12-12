@@ -61,6 +61,12 @@ export function ChatTurn({
             </p>
           ) : null}
 
+          {turn.status === "running" ? (
+            <p className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-[12.5px] text-muted">
+              这条分析仍在后台执行，或来自另一个标签页；可以刷新状态查看最新结果。
+            </p>
+          ) : null}
+
           {turn.status === "empty" && !turn.chart ? (
             <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
               当前条件下没有数据；可以放宽时间范围、去掉过滤条件或换个维度再看。
@@ -103,8 +109,10 @@ export function ChatTurn({
             </p>
           ) : null}
 
-          {turn.status === "succeeded" && !turn.chart && onLoad ? (
-            <Button onClick={() => onLoad(turn)}>加载历史结果</Button>
+          {(turn.status === "succeeded" || turn.status === "running") && !turn.chart && onLoad ? (
+            <Button onClick={() => onLoad(turn)}>
+              {turn.status === "running" ? "刷新状态" : "加载历史结果"}
+            </Button>
           ) : null}
 
           {waiting || (turn.status === "streaming" && !turn.chart) ? (

@@ -226,7 +226,6 @@ def run_turn(
                 return
             last_error = str(exc).splitlines()[0][:300]
             attempts += 1
-            repairs += 1
             if attempts > SETTINGS.max_repairs:
                 message = f"这个问题暂时查不出来：{last_error}"
                 yield record("plan", "拆解指标口径", "error", detail=message, error_code="REPAIR_EXHAUSTED")
@@ -239,6 +238,9 @@ def run_turn(
                     },
                 }
                 return
+            # Count only retries that are actually attempted; the exhausted
+            # attempt above is the fourth failure, not a fourth repair.
+            repairs += 1
             yield record(
                 "plan",
                 "拆解指标口径",

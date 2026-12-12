@@ -168,4 +168,18 @@ describe("ChatTurn", () => {
     render(<ChatTurn turn={turn} {...handlers} />);
     expect(screen.getByText(/口径说明/)).toHaveTextContent("已保留与主指标同口径");
   });
+
+  it("explains a running turn and offers a refresh action", async () => {
+    const turn: UiTurn = {
+      id: "running-1",
+      question: "还在跑的分析",
+      status: "running",
+      stages: [],
+    };
+    const onLoad = vi.fn();
+    render(<ChatTurn turn={turn} onLoad={onLoad} {...handlers} />);
+    expect(screen.getByText(/仍在后台执行/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(onLoad).toHaveBeenCalledOnce();
+  });
 });
