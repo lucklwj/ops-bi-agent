@@ -17,6 +17,7 @@ capabilities:
   returns: true
   category: false
   rfm: true
+  cohort: true
 views:
   customer_rfm:
     row_grain: 一行一个客户（RFM 五等分）
@@ -24,6 +25,9 @@ views:
   customer_segments:
     row_grain: 一行一个客户（含分层标签）
     columns: [customer_id, r_days, f_orders, m_spend, r_score, f_score, m_score, segment]
+  cohort_retention:
+    row_grain: 一行一个首购月 cohort（首购后第 1–12 个月回访人数）
+    columns: [cohort_month, cohort_size, retained_m1, retained_m2, retained_m3, retained_m4, retained_m5, retained_m6, retained_m7, retained_m8, retained_m9, retained_m10, retained_m11, retained_m12]
 columns:
   - {name: invoice_no, label: 订单号, type: varchar, synonyms: [订单号, 发票号, 单号]}
   - {name: stock_code, label: 商品编码, type: varchar, synonyms: [商品编码, SKU]}
@@ -46,3 +50,4 @@ traps:
   - 没有品类字段：不要臆造"品类"，商品维度只能用 description 或 stock_code。
   - 存在 0 或负单价调整行，价格类分析需注意。
   - 英国占绝对多数，按国家分组时注意长尾国家样本量很小。
+  - cohort_retention 的首购月只统计有 customer_id 的正向商品行；retained_mN 是首购后第 N 个月仍有购买的去重客户数，不要求连续每个月购买；未到第 N 个月的 cohort 该列为空。

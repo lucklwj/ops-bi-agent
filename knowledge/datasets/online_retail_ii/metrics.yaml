@@ -103,3 +103,121 @@ metrics:
     format: currency
     default_chart: bar
     caveats: [仅统计有客户ID且正向成交的客户]
+
+  - id: cohort_size
+    name: 首购 cohort 规模
+    synonyms: [首购客户数, 新客数, cohort规模, 首购人数]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(cohort_size)
+    format: integer
+    default_chart: table
+    caveats: [首购月指客户最早一笔正向商品购买月份]
+
+  - id: retained_m1
+    name: 首购后第 1 个月回访客户数
+    synonyms: [首购后第1个月回访, 次月回访, 第1个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m1)
+    format: integer
+    default_chart: table
+
+  - id: retained_m2
+    name: 首购后第 2 个月回访客户数
+    synonyms: [首购后第2个月回访, 第2个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m2)
+    format: integer
+    default_chart: table
+
+  - id: retained_m3
+    name: 首购后第 3 个月回访客户数
+    synonyms: [首购后第3个月回访, 第3个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m3)
+    format: integer
+    default_chart: table
+
+  - id: retained_m4
+    name: 首购后第 4 个月回访客户数
+    synonyms: [首购后第4个月回访, 第4个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m4)
+    format: integer
+    default_chart: table
+
+  - id: retained_m5
+    name: 首购后第 5 个月回访客户数
+    synonyms: [首购后第5个月回访, 第5个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m5)
+    format: integer
+    default_chart: table
+
+  - id: retained_m6
+    name: 首购后第 6 个月回访客户数
+    synonyms: [首购后第6个月回访, 第6个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m6)
+    format: integer
+    default_chart: table
+
+  - id: retained_m7
+    name: 首购后第 7 个月回访客户数
+    synonyms: [首购后第7个月回访, 第7个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m7)
+    format: integer
+    default_chart: table
+
+  - id: retained_m8
+    name: 首购后第 8 个月回访客户数
+    synonyms: [首购后第8个月回访, 第8个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m8)
+    format: integer
+    default_chart: table
+
+  - id: retained_m9
+    name: 首购后第 9 个月回访客户数
+    synonyms: [首购后第9个月回访, 第9个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m9)
+    format: integer
+    default_chart: table
+
+  - id: retained_m10
+    name: 首购后第 10 个月回访客户数
+    synonyms: [首购后第10个月回访, 第10个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m10)
+    format: integer
+    default_chart: table
+
+  - id: retained_m11
+    name: 首购后第 11 个月回访客户数
+    synonyms: [首购后第11个月回访, 第11个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m11)
+    format: integer
+    default_chart: table
+
+  - id: retained_m12
+    name: 首购后第 12 个月回访客户数
+    synonyms: [首购后第12个月回访, 第12个月留存]
+    source: cohort_retention
+    kind: simple
+    expr: SUM(retained_m12)
+    format: integer
+    default_chart: table

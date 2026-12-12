@@ -1,0 +1,51 @@
+"""Deterministic first-purchase cohort retention template.
+
+The question is a cohort analysis, not a single aggregate.  A fixed, compiled
+QuerySpec over the ``cohort_retention`` view keeps it inside the existing
+compiler / SQL guard / chart / insight pipeline.
+"""
+
+from __future__ import annotations
+
+import re
+
+from .models import DatasetMeta, MetricRef, QuerySpec
+
+COHORT_RE = re.compile(r"首购|新客|新客户|cohort|留存|回来购买|回访|次月|后续月份", re.IGNORECASE)
+COHORT_MONTHS = 12
+
+
+def should_cohort(question: str, meta: DatasetMeta) -> bool:
+    if not meta.capabilities.get("cohort", False):
+        return False
+    if "cohort_retention" not in meta.views:
+        return False
+    return bool(COHORT_RE.search(question or ""))
+
+
+def cohort_metrics(metrics: dict[str, MetricRef]) -> list[str]:
+    wanted = ["cohort_size", *[f"retained_m{index}" for index in range(1, COHORT_MONTHS + 1)]]
+    return [metric_id for metric_id in wanted if metric_id in metrics]
+
+
+def cohort_spec(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> QuerySpec | None:
+    metric_ids = cohort_metrics(metrics)
+    if len(metric_ids) < 2:
+        return None
+    return QuerySpec(
+        dataset_id=meta.id,
+        source="cohort_retention",
+        intent="breakdown",
+        metrics=metric_ids,
+        dimensions=["cohort_month"],
+        limit=30,
+        sort="dim",
+        chart="table",
+        title="新客首购后的月度回访人数",
+        assumptions=[
+            "首购月 = 客户最早一笔正向商品购买月份",
+            "mN = 首购后第 N 个月仍有购买的去重客户数，不要求连续每个月购买",
+            "整体 cohort，未按国家/品类拆分",
+            "2011-12 首购月不完整；尚未到第 N 个月的 cohort 该列为空",
+        ],
+    )

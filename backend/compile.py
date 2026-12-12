@@ -203,7 +203,10 @@ def _where_parts(spec: QuerySpec, metrics: list[MetricRef], meta: DatasetMeta) -
     for flt in spec.filters:
         parts.append(_filter_sql(flt))
     if spec.time and spec.time.range:
-        field = spec.time.field or meta.time_field
+        if spec.source == "cohort_retention":
+            field = "cohort_month"
+        else:
+            field = spec.time.field or meta.time_field
         allowed = _allowed_fields(meta, spec.source)
         if field in allowed:
             parts.append(_time_predicate(meta, field, spec.time.range))

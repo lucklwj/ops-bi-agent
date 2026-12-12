@@ -23,6 +23,7 @@ from backend.analysis_context import (
 )
 from backend.app import app
 from backend.charts import build_chart
+from backend.cohort import cohort_spec, should_cohort
 from backend.compile import SpecError, compile_spec, resolve_spec
 from backend.config import SETTINGS
 from backend.diagnose import detect_anomaly, pick_dimension, should_diagnose, source_has_time
@@ -874,6 +875,63 @@ def test_normalize_insight_payload_tolerates_model_drift():
     assert insight.caveats == ["单条说明"]
 
 
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_cohort_question_uses_deterministic_template():
+    meta = REGISTRY.get("online_retail_ii")
+    metrics = REGISTRY.metrics(meta.id)
+    question = "新客户首购后，后续月份还有多少人回来购买？"
+    assert should_cohort(question, meta) is True
+    customer = REGISTRY.get("customer_personality")
+    assert should_cohort("新客户首购后还有多少人回来购买", customer) is False
+
+    spec = cohort_spec(meta, metrics)
+    assert spec is not None
+    assert spec.source == "cohort_retention"
+    assert spec.dimensions == ["cohort_month"]
+    assert len(spec.metrics) == 13
+
+    session_id = STORE.add_session(meta.id, meta.name, "builtin")
+    duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+    context = TurnContext(
+        session_id=session_id,
+        meta=meta,
+        metrics=metrics,
+        duck=duck,
+        store=STORE,
+        llm=MockLLM(),
+        mode="mock",
+    )
+    try:
+        events = list(run_turn(context, question))
+    finally:
+        duck.close()
+    done = next(event["data"] for event in events if event["event"] == "done")
+    chart = next(event["data"] for event in events if event["event"] == "chart")
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert done["status"] == "ok"
+    assert chart["spec"]["source"] == "cohort_retention"
+    assert chart["chart"]["type"] == "table"
+    assert chart["row_count"] == 25
+    assert len(chart["columns"]) == 14
+    assert "cohort_size" in chart["columns"] and "retained_m12" in chart["columns"]
+    assert insight["facts"]
+    assert any("首购" in item for item in chart["spec"]["assumptions"])
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_cohort_time_filter_compiles_on_cohort_month():
+    meta = REGISTRY.get("online_retail_ii")
+    metrics = REGISTRY.metrics(meta.id)
+    spec = cohort_spec(meta, metrics)
+    assert spec is not None
+    payload = spec.model_dump(mode="json")
+    payload["metrics"] = ["cohort_size", "retained_m1", "retained_m3"]
+    payload["time"] = {"range": {"start": "2011-01-01", "end": "2011-01-31"}, "grain": "month"}
+    compiled = compile_spec(QuerySpec(**payload), meta, metrics)
+    assert "cohort_month" in compiled.sql
+    assert "2011-01-01" in compiled.sql
+
+
 def test_followup_words_and_new_question():
     for question in (
         "只看英国",
@@ -883,6 +941,7 @@ def test_followup_words_and_new_question():
         "去掉收入过滤",
         "换成柱状图",
         "那4月呢",
+        "那第3个月呢",
     ):
         assert is_followup(question), question
     assert is_followup("各渠道转化率怎么样呢") is False

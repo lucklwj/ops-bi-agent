@@ -20,6 +20,20 @@ VIEW_LABELS = {
     "r_score": "R 得分",
     "f_score": "F 得分",
     "m_score": "M 得分",
+    "cohort_month": "首购月份",
+    "cohort_size": "首购客户数",
+    "retained_m1": "第 1 个月回访",
+    "retained_m2": "第 2 个月回访",
+    "retained_m3": "第 3 个月回访",
+    "retained_m4": "第 4 个月回访",
+    "retained_m5": "第 5 个月回访",
+    "retained_m6": "第 6 个月回访",
+    "retained_m7": "第 7 个月回访",
+    "retained_m8": "第 8 个月回访",
+    "retained_m9": "第 9 个月回访",
+    "retained_m10": "第 10 个月回访",
+    "retained_m11": "第 11 个月回访",
+    "retained_m12": "第 12 个月回访",
 }
 
 

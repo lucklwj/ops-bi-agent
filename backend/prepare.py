@@ -330,6 +330,68 @@ def views_online_retail_ii(conn: duckdb.DuckDBPyConnection) -> None:
         FROM customer_rfm
         """
     )
+    cohort_columns = ",\n            ".join(
+        f"""CASE
+                WHEN date_diff('month', s.cohort_month, a.max_month) >= {offset}
+                THEN COALESCE(max(CASE WHEN x.month_offset = {offset} THEN x.returning END), 0)
+                ELSE NULL
+            END AS retained_m{offset}"""
+        for offset in range(1, 13)
+    )
+    conn.execute(
+        f"""
+        CREATE VIEW cohort_retention AS
+        WITH first_purchase AS (
+            SELECT customer_id, min(invoice_ts) AS first_ts
+            FROM order_items
+            WHERE customer_id IS NOT NULL
+              AND quantity > 0
+              AND NOT is_cancelled
+              AND is_product
+            GROUP BY customer_id
+        ),
+        cohorts AS (
+            SELECT customer_id, date_trunc('month', first_ts) AS cohort_month
+            FROM first_purchase
+        ),
+        sizes AS (
+            SELECT cohort_month, count(*) AS cohort_size
+            FROM cohorts
+            GROUP BY cohort_month
+        ),
+        activity AS (
+            SELECT
+                c.cohort_month,
+                o.customer_id,
+                date_diff('month', c.cohort_month, date_trunc('month', o.invoice_ts)) AS month_offset
+            FROM order_items o
+            JOIN cohorts c USING (customer_id)
+            WHERE o.customer_id IS NOT NULL
+              AND o.quantity > 0
+              AND NOT o.is_cancelled
+              AND o.is_product
+            GROUP BY 1, 2, 3
+        ),
+        activity_counts AS (
+            SELECT cohort_month, month_offset, count(DISTINCT customer_id) AS returning
+            FROM activity
+            WHERE month_offset >= 1
+            GROUP BY 1, 2
+        ),
+        anchor AS (
+            SELECT date_trunc('month', max(invoice_ts)) AS max_month FROM order_items
+        )
+        SELECT
+            s.cohort_month,
+            s.cohort_size,
+            {cohort_columns}
+        FROM sizes s
+        CROSS JOIN anchor a
+        LEFT JOIN activity_counts x ON x.cohort_month = s.cohort_month
+        GROUP BY s.cohort_month, s.cohort_size, a.max_month
+        ORDER BY s.cohort_month
+        """
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +500,7 @@ def prepare_online_retail_ii(raw: Path) -> dict[str, Any]:
         source="UCI Machine Learning Repository #502 (Online Retail II)",
         license_text="CC BY 4.0 — Daqing Chen, 2012, UCI ML Repository",
     )
-    record["views"] = ["customer_rfm", "customer_segments"]
+    record["views"] = ["customer_rfm", "customer_segments", "cohort_retention"]
     return record
 
 

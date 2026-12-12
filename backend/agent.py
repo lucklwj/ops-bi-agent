@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from .analysis_context import build_context as build_analysis_context
 from .analysis_context import dump_context, is_followup, render_memory
 from .charts import build_chart
+from .cohort import cohort_spec, should_cohort
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
 from .diagnose import (
@@ -193,7 +194,8 @@ def run_turn(
     followup = is_followup(question)
     memory = render_memory(ctx.analysis_context, ctx.meta.id, followup=followup)
     history = previous if followup else None
-    diagnostic = should_diagnose(question, ctx.meta)
+    cohort = should_cohort(question, ctx.meta)
+    diagnostic = should_diagnose(question, ctx.meta) and not cohort
     diagnostic_active = False
 
     while True:
@@ -202,6 +204,9 @@ def run_turn(
                 payload = {"dataset_id": ctx.meta.id, **spec_override}
                 spec = QuerySpec(**payload)
                 assumptions = ["使用推荐问题预设的口径"]
+            elif attempts == 0 and cohort and cohort_spec(ctx.meta, ctx.metrics) is not None:
+                spec = cohort_spec(ctx.meta, ctx.metrics)
+                assumptions = list(spec.assumptions)
             else:
                 prompt = question
                 if attempts > 0 and last_error:
