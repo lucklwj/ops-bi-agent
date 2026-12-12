@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .analysis_context import is_followup
 from .config import SETTINGS, Settings
 from .metadata import describe_meta
 from .models import DatasetMeta, Insight, MetricRef, QuerySpec, ResultSet
@@ -97,11 +98,8 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
-_MEMORY_FOLLOWUP_RE = re.compile(r"刚才|那个|这个|上一步|上面|继续|其中|该月|再看|呢")
-
-
 def _memory_time_range(memory: str | None, question: str) -> dict[str, str] | None:
-    if not memory or not _MEMORY_FOLLOWUP_RE.search(question or ""):
+    if not memory or not is_followup(question):
         return None
     try:
         context = json.loads(memory)

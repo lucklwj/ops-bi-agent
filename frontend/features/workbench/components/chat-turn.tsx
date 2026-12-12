@@ -41,6 +41,10 @@ export function ChatTurn({
   const assumptions = chartAssumptions(turn);
   const steps = turn.chart?.steps ?? [];
   const diagnostic = turn.chart?.diagnostic;
+  const defaultStepId = steps.at(-1)?.step_id;
+  const defaultPinned = defaultStepId
+    ? Boolean(turn.pinnedSteps?.includes(defaultStepId))
+    : Boolean(turn.pinned);
 
   return (
     <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
@@ -171,9 +175,9 @@ export function ChatTurn({
         {hasResult ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
             <Button onClick={() => onOpenSql(turn)}>查看 SQL 与数据明细</Button>
-            <Button onClick={() => onPin(turn)} disabled={turn.pinned}>
+            <Button onClick={() => onPin(turn)} disabled={defaultPinned}>
               <Pin aria-hidden className="h-3.5 w-3.5" />
-              {turn.pinned ? "已固定" : "固定到看板"}
+              {defaultPinned ? "已固定" : "固定到看板"}
             </Button>
             <Button onClick={() => downloadBrief(turn)} disabled={!turn.insight}>
               <Download aria-hidden className="h-3.5 w-3.5" />

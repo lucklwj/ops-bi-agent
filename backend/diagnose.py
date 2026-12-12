@@ -9,6 +9,7 @@ from __future__ import annotations
 import calendar
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from .config import SETTINGS
@@ -64,10 +65,24 @@ def source_has_time(meta: DatasetMeta, source: str) -> bool:
 
 
 def explicit_month_range(question: str, anchor: date | None = None) -> TimeRange | None:
-    """Parse an explicitly named month; the user's date beats planner defaults."""
-    match = EXPLICIT_MONTH_RE.search(question or "")
-    if not match:
+    """Parse an explicitly named month; the user's date beats planner defaults.
+
+    Only a single, unambiguous month qualifies. Multi-month ranges/comparisons,
+    relative phrases like 近1月, and explicit dates are left to the planner.
+    """
+    text = question or ""
+    matches = list(EXPLICIT_MONTH_RE.finditer(text))
+    if len(matches) != 1:
         return None
+    match = matches[0]
+    before = text[max(0, match.start() - 3) : match.start()]
+    if "近" in before or "前" in before:
+        return None
+    if re.search(r"到|至|~|～|—|对比|相比", text):
+        return None
+    if re.search(r"\d{4}-\d{2}-\d{2}|\d{1,2}\s*日", text):
+        return None
+
     year_text = match.group("year") or match.group("iso_year")
     month_text = match.group("month") or match.group("iso_month")
     year = int(year_text) if year_text else (anchor.year if anchor else date.today().year)
@@ -100,7 +115,7 @@ def _month_bounds(period: date, anchor: date | None) -> tuple[date, date]:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def detect_anomaly(spec: QuerySpec, result: ResultSet, anchor: date | None = None) -> dict[str, Any] | None:

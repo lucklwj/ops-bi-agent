@@ -18,7 +18,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 91 · Vitest + RTL 50 · Playwright 5（系统 Chrome） |
+| 测试 | pytest 95 · Vitest + RTL 50 · Playwright 5（系统 Chrome） |
 
 ## 快速开始
 
@@ -134,7 +134,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 91 项
+.venv\Scripts\python -m pytest tests -q      # 95 项
 
 # 前端
 cd frontend

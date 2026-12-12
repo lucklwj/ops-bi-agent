@@ -190,9 +190,9 @@ def run_turn(
     result: ResultSet | None = None
     last_error = ""
     assumptions: list[str] = []
-    memory = render_memory(
-        ctx.analysis_context, ctx.meta.id, followup=is_followup(question)
-    )
+    followup = is_followup(question)
+    memory = render_memory(ctx.analysis_context, ctx.meta.id, followup=followup)
+    history = previous if followup else None
     diagnostic = should_diagnose(question, ctx.meta)
     diagnostic_active = False
 
@@ -209,7 +209,7 @@ def run_turn(
                         f"{question}\n\n上一次查询计划失败，原因：{last_error}\n"
                         "请修正后重新输出完整的 spec（不要解释）。"
                     )
-                reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, previous, memory=memory)
+                reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, history, memory=memory)
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
                 data = reply.data.get("spec", reply.data) if isinstance(reply.data, dict) else {}
@@ -587,7 +587,7 @@ def run_turn(
         "产出洞察",
         "done",
         latency_ms=int((time.perf_counter() - insight_started) * 1000),
-        detail=f"{len(insight.facts)} 条数据事实 · {caveat_total} 条口径说明",
+        detail=f"{len(insight.facts)} 条数据事实 · {len(insight.hypotheses)} 条推测 · {caveat_total} 条口径说明",
     )
 
     persist(

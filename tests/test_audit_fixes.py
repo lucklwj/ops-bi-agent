@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
 import duckdb
 import pytest
@@ -13,7 +14,13 @@ from fastapi.testclient import TestClient
 from backend import api as api_module
 from backend import uploads as uploads_module
 from backend.agent import TurnContext, _narrow_incompatible_metrics, run_turn
-from backend.analysis_context import build_context, dump_context, load_context, render_memory
+from backend.analysis_context import (
+    build_context,
+    dump_context,
+    is_followup,
+    load_context,
+    render_memory,
+)
 from backend.app import app
 from backend.charts import build_chart
 from backend.compile import SpecError, compile_spec, resolve_spec
@@ -867,6 +874,108 @@ def test_normalize_insight_payload_tolerates_model_drift():
     assert insight.caveats == ["单条说明"]
 
 
+def test_followup_words_and_new_question():
+    for question in (
+        "只看英国",
+        "按商品拆解",
+        "异常月各国贡献",
+        "峰值表现",
+        "去掉收入过滤",
+        "换成柱状图",
+        "那4月呢",
+    ):
+        assert is_followup(question), question
+    assert is_followup("各渠道转化率怎么样呢") is False
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_previous_is_only_sent_for_followups():
+    class Capture(MockLLM):
+        def __init__(self) -> None:
+            self.previous_seen: list[QuerySpec | None] = []
+            self.memory_seen: list[str | None] = []
+
+        def plan_spec(self, meta, metrics, question, previous=None, memory=None):  # noqa: ANN001
+            self.previous_seen.append(previous)
+            self.memory_seen.append(memory)
+            return super().plan_spec(meta, metrics, question, previous, memory)
+
+    meta = REGISTRY.get("online_retail_ii")
+    previous = QuerySpec(
+        dataset_id=meta.id,
+        source="order_items",
+        intent="trend",
+        metrics=["gmv"],
+        time={"relative": "近12个月", "grain": "month"},
+    )
+    context = {
+        "goal": "英国 GMV",
+        "dataset_id": meta.id,
+        "confirmed": {"filters": [{"field": "country", "op": "eq", "value": "United Kingdom"}]},
+    }
+
+    for question, expect_previous in (
+        ("近12个月GMV趋势", False),
+        ("只看英国", True),
+    ):
+        llm = Capture()
+        duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+        turn_context = TurnContext(
+            session_id=f"history-{question}",
+            meta=meta,
+            metrics=REGISTRY.metrics(meta.id),
+            duck=duck,
+            store=STORE,
+            llm=llm,
+            mode="mock",
+            analysis_context=context,
+        )
+        try:
+            events = list(run_turn(turn_context, question, previous=previous))
+        finally:
+            duck.close()
+        assert any(event["event"] == "done" for event in events)
+        assert (llm.previous_seen[0] is not None) is expect_previous
+        if expect_previous:
+            assert llm.memory_seen[0] and "United Kingdom" in llm.memory_seen[0]
+        else:
+            assert llm.memory_seen[0] and "不要把历史过滤条件" in llm.memory_seen[0]
+            assert "United Kingdom" not in llm.memory_seen[0]
+
+
+def test_grounding_never_mixes_step_column_stats():
+    first = ResultSet(columns=["a"], rows=[[100.0]], row_count=10)
+    second = ResultSet(columns=["a"], rows=[[50.0]], row_count=20)
+    insight = Insight(
+        headline="总计 150，共 30 行",
+        facts=[InsightFact(text="第一步为 100", step_id="s1")],
+    )
+    stripped = strip_ungrounded(insight, {"s1": first, "s2": second})
+    assert stripped.headline != "总计 150，共 30 行"
+    assert stripped.facts[0].text == "第一步为 100"
+
+
+def test_decimal_values_are_grounded_and_detected():
+    result = ResultSet(
+        columns=["period", "gmv"],
+        rows=[
+            ["2011-01-01", Decimal("100.5")],
+            ["2011-02-01", Decimal("90.5")],
+            ["2011-03-01", Decimal("80.5")],
+        ],
+        row_count=3,
+    )
+    spec = QuerySpec(dataset_id="d", source="t", intent="trend", metrics=["gmv"])
+    anomaly = detect_anomaly(spec, result)
+    assert anomaly is not None and anomaly["label"] == "2011-03"
+    insight = Insight(
+        headline="从 100.5 降到 80.5",
+        facts=[InsightFact(text="期末为 80.5", step_id="s1")],
+    )
+    stripped = strip_ungrounded(insight, result)
+    assert stripped.facts
+
+
 def test_explicit_month_range_and_memory_followup_gating():
     from backend.diagnose import explicit_month_range
 
@@ -874,6 +983,11 @@ def test_explicit_month_range_and_memory_followup_gating():
     month = explicit_month_range("为什么2011-04英国GMV下跌", anchor)
     assert month == TimeRange(start=date(2011, 4, 1), end=date(2011, 4, 30))
     assert explicit_month_range("4月怎么跌了", anchor).start == date(2011, 4, 1)
+    assert explicit_month_range("2011-01 到 2011-11 的 GMV 趋势", anchor) is None
+    assert explicit_month_range("对比 2011-10 和 2011-11", anchor) is None
+    assert explicit_month_range("近1月 GMV 走势", anchor) is None
+    assert explicit_month_range("最近1月 GMV 走势", anchor) is None
+    assert explicit_month_range("2011-04-15 发生了什么", anchor) is None
 
     context = {
         "goal": "看英国 GMV",
@@ -1320,6 +1434,9 @@ def test_pin_can_select_a_diagnostic_step(client: TestClient):
     card_id = response.json()["card_id"]
     card = STORE.get_card(card_id)
     assert card["chart"]["x"] == "country"
+    assert card["insight"]["facts"]
+    assert all(fact.get("step_id") == "s2" for fact in card["insight"]["facts"])
+    assert any("仅包含步骤" in caveat for caveat in card["insight"]["caveats"])
     missing = client.post(
         "/api/boards",
         json={"turn_id": done["turn_id"], "step_id": "s9"},

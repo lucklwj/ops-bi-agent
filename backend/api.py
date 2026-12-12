@@ -529,6 +529,25 @@ def feedback(turn_id: str, request: schemas.FeedbackRequest) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def _insight_for_step(insight: dict[str, Any] | None, step_id: str, step_title: str) -> dict[str, Any] | None:
+    """A pinned step card must not claim facts produced by another step."""
+    if not isinstance(insight, dict):
+        return insight
+    data = json.loads(json.dumps(insight, ensure_ascii=False, default=str))
+    data["facts"] = [
+        fact
+        for fact in data.get("facts", [])
+        if isinstance(fact, dict) and fact.get("step_id") == step_id
+    ]
+    data["bullets"] = []
+    caveats = [str(item) for item in data.get("caveats", []) if item]
+    note = f"该卡片仅包含步骤 {step_title or step_id} 的查询结果"
+    if note not in caveats:
+        caveats.append(note)
+    data["caveats"] = caveats
+    return data
+
+
 @ROUTER.post("/boards", response_model=schemas.PinOut, responses=schemas.ERROR_RESPONSES)
 def pin(request: schemas.PinRequest) -> dict[str, Any]:
     turn = STORE.get_turn(request.turn_id)
@@ -560,12 +579,16 @@ def pin(request: schemas.PinRequest) -> dict[str, Any]:
         chart_data = selected.get("chart")
         result = {"columns": selected.get("columns", []), "rows": selected.get("rows", [])}
         title = request.title or f"{turn.get('question') or '分析卡片'} · {selected.get('title', '')}"[:80]
+        insight = _insight_for_step(
+            turn.get("insight"), selected.get("step_id", ""), selected.get("title", "")
+        )
     else:
         spec = turn.get("spec")
         sql = turn.get("sql")
         chart_data = chart.get("chart") if isinstance(chart, dict) else chart
         result = turn.get("result")
         title = request.title or (turn.get("question") or "分析卡片")[:40]
+        insight = turn.get("insight")
 
     card_id = STORE.add_card(
         {
@@ -575,7 +598,7 @@ def pin(request: schemas.PinRequest) -> dict[str, Any]:
             "spec": spec,
             "sql": sql,
             "chart": chart_data,
-            "insight": turn.get("insight"),
+            "insight": insight,
             "result": result,
         }
     )

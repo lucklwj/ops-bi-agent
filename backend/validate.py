@@ -12,6 +12,7 @@ from __future__ import annotations
 import calendar
 import logging
 import re
+from decimal import Decimal
 from dataclasses import dataclass
 from statistics import mean
 
@@ -144,7 +145,7 @@ def _candidates(result: ResultSet) -> set[float]:
         for index, cell in enumerate(row):
             if isinstance(cell, bool) or cell is None:
                 continue
-            if isinstance(cell, (int, float)):
+            if isinstance(cell, (int, float, Decimal)):
                 number = float(cell)
                 numeric_columns.setdefault(index, []).append(number)
                 values.update({abs(number), abs(number) * 100})
@@ -184,9 +185,7 @@ def _matches(token: float, raw: str, candidates: set[float]) -> bool:
     return False
 
 
-def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
-    """Numbers in ``text`` that cannot be traced to the result set."""
-    candidates = _candidates(result)
+def _ungrounded_from_candidates(text: str, candidates: set[float]) -> list[str]:
     missing: list[str] = []
     for raw in _numbers_in(text):
         token = raw.replace(",", "")
@@ -203,19 +202,23 @@ def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
     return missing
 
 
-def _merged_result(results: dict[str, ResultSet]) -> ResultSet:
-    rows: list[list[Any]] = []
-    row_count = 0
+def ungrounded_numbers(text: str, result: ResultSet) -> list[str]:
+    """Numbers in ``text`` that cannot be traced to the result set."""
+    return _ungrounded_from_candidates(text, _candidates(result))
+
+
+def _candidates_union(results: dict[str, ResultSet]) -> set[float]:
+    """Union per-step candidates; never mix column statistics across steps."""
+    candidates: set[float] = set()
     for result in results.values():
-        rows.extend(result.rows)
-        row_count += result.row_count
-    return ResultSet(columns=[], rows=rows, row_count=row_count)
+        candidates |= _candidates(result)
+    return candidates
 
 
 def _missing_numbers(text: str, results: ResultSet | dict[str, ResultSet]) -> list[str]:
     if isinstance(results, ResultSet):
         return ungrounded_numbers(text, results)
-    return ungrounded_numbers(text, _merged_result(results))
+    return _ungrounded_from_candidates(text, _candidates_union(results))
 
 
 def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):

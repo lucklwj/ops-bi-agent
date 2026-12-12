@@ -159,7 +159,7 @@ describe("InsightBlock", () => {
       hypotheses: [
         { text: "推测一" },
         { text: "推测二" },
-        { text: "推测三" },
+        { text: "推测三", basis: "隐藏依据" },
       ],
       caveats: ["说明一", "说明二", "说明三"],
       next_suggestions: ["不该出现的建议"],
@@ -171,8 +171,10 @@ describe("InsightBlock", () => {
     expect(screen.getByText("归因推测")).toBeInTheDocument();
     expect(screen.getByText(/展开全部洞察/)).toBeInTheDocument();
     expect(screen.queryByText(/不该出现的建议/)).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "步骤 2" }));
+    await userEvent.click(screen.getAllByRole("button", { name: "步骤 2" })[0]);
     expect(onOpenStep).toHaveBeenCalledWith("s2");
+    await userEvent.click(screen.getByText(/展开全部洞察/));
+    expect(screen.getByText(/隐藏依据/)).toBeInTheDocument();
   });
 });
 
@@ -377,10 +379,19 @@ describe("ChatTurn", () => {
       chart,
     };
     const onPin = vi.fn();
-    render(<ChatTurn turn={turn} {...handlers} onPin={onPin} />);
+    const view = render(<ChatTurn turn={turn} {...handlers} onPin={onPin} />);
     const buttons = screen.getAllByRole("button", { name: "固定此步骤" });
     await userEvent.click(buttons[1]);
     expect(onPin).toHaveBeenCalledWith(turn, "s2");
+
+    view.rerender(
+      <ChatTurn
+        turn={{ ...turn, pinned: true, pinnedSteps: ["s1"] }}
+        {...handlers}
+        onPin={onPin}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "固定到看板" })).toBeEnabled();
   });
 });
 

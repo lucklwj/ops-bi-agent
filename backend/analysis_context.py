@@ -11,6 +11,7 @@ import calendar
 import json
 import re
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from .models import DatasetMeta, Insight, QuerySpec, ResultSet
@@ -89,7 +90,7 @@ def _period_range(value: Any, grain: str | None, anchor: date | None) -> dict[st
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def _derive_anchors(spec: QuerySpec, result: ResultSet, anchor: date | None = None) -> list[dict[str, Any]]:
@@ -248,13 +249,15 @@ def build_context(
     return context
 
 
+FOLLOWUP_RE = re.compile(
+    r"只看|只要|去掉|取消|改成|换成|换个|按.{0,12}拆解|拆解|各国|分国家|"
+    r"峰值|表现|再看|其中|另外|继续|刚才|那个|这个|上一步|上面|该月|"
+    r"那(?:个|年|月|\s*\d{1,2}\s*月)"
+)
+
+
 def is_followup(question: str) -> bool:
-    return bool(
-        re.search(
-            r"刚才|那个|这个|上一步|上面|继续|其中|该月|再看|那(?:个|年|月|\s*\d{1,2}\s*月)|呢",
-            question or "",
-        )
-    )
+    return bool(FOLLOWUP_RE.search(question or ""))
 
 
 def render_memory(context: dict[str, Any], dataset_id: str, followup: bool = True) -> str | None:

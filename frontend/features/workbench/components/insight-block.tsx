@@ -8,6 +8,33 @@ function stepLabel(stepId: string): string {
   return match ? `步骤 ${match[1]}` : stepId;
 }
 
+function StepBadge({
+  stepId,
+  onOpenStep,
+}: {
+  stepId?: string;
+  onOpenStep?: (stepId: string) => void;
+}) {
+  if (!stepId) return null;
+  if (onOpenStep) {
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenStep(stepId)}
+        title={`查看${stepLabel(stepId)}的 SQL 与明细`}
+        className="ml-1.5 rounded-full border border-[#bfd3fb] bg-primary-soft px-1.5 py-0 text-[10.5px] font-medium text-primary align-middle hover:border-solid"
+      >
+        {stepLabel(stepId)}
+      </button>
+    );
+  }
+  return (
+    <span className="ml-1.5 rounded-full border border-line bg-surface-muted px-1.5 py-0 text-[10.5px] text-faint align-middle">
+      {stepLabel(stepId)}
+    </span>
+  );
+}
+
 export function InsightBlock({
   insight,
   onAsk,
@@ -45,22 +72,7 @@ export function InsightBlock({
               return (
                 <li key={index}>
                   <span>{fact.text}</span>
-                  {stepId ? (
-                    onOpenStep ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenStep(stepId)}
-                        title={`查看${stepLabel(stepId)}的 SQL 与明细`}
-                        className="ml-1.5 rounded-full border border-[#bfd3fb] bg-primary-soft px-1.5 py-0 text-[10.5px] font-medium text-primary align-middle hover:border-solid"
-                      >
-                        {stepLabel(stepId)}
-                      </button>
-                    ) : (
-                      <span className="ml-1.5 rounded-full border border-line bg-surface-muted px-1.5 py-0 text-[10.5px] text-faint align-middle">
-                        {stepLabel(stepId)}
-                      </span>
-                    )
-                  ) : null}
+                  <StepBadge stepId={stepId} onOpenStep={onOpenStep} />
                 </li>
               );
             })}
@@ -109,11 +121,21 @@ export function InsightBlock({
             展开全部洞察（还有 {hiddenCount} 条）
           </summary>
           <div className="mt-1 space-y-1 text-[12px] text-ink-soft">
-            {facts.slice(factsShown.length).map((fact, index) => (
-              <p key={`fact-${index}`}>· {fact.text}</p>
-            ))}
+            {facts.slice(factsShown.length).map((fact, index) => {
+              const stepId =
+                "step_id" in fact && typeof fact.step_id === "string" ? fact.step_id : undefined;
+              return (
+                <p key={`fact-${index}`}>
+                  · {fact.text}
+                  <StepBadge stepId={stepId} onOpenStep={onOpenStep} />
+                </p>
+              );
+            })}
             {hypotheses.slice(hypothesesShown.length).map((hypothesis, index) => (
-              <p key={`hypothesis-${index}`}>· 推测：{hypothesis.text}</p>
+              <p key={`hypothesis-${index}`}>
+                · 推测：{hypothesis.text}
+                {hypothesis.basis ? `（依据：${hypothesis.basis}）` : ""}
+              </p>
             ))}
             {insight.caveats.slice(caveatsShown.length).map((caveat, index) => (
               <p key={`caveat-${index}`}>· 说明：{caveat}</p>
@@ -124,9 +146,9 @@ export function InsightBlock({
 
       {!compact && onAsk && insight.next_suggestions.length ? (
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {insight.next_suggestions.map((suggestion) => (
+          {insight.next_suggestions.map((suggestion, index) => (
             <button
-              key={suggestion}
+              key={`${suggestion}-${index}`}
               type="button"
               onClick={() => onAsk(suggestion)}
               className="rounded-full border border-dashed border-[#bfd3fb] bg-primary-soft px-2.5 py-0.5 text-[12px] text-primary hover:border-solid"
