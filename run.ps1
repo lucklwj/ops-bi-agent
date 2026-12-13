@@ -64,6 +64,7 @@ try {
   } else {
     Write-Host "reusing existing frontend build; edit a frontend source file to rebuild." -ForegroundColor DarkGray
   }
+  & node "scripts\prepare-standalone.mjs"
 } finally {
   Pop-Location
 }
@@ -81,7 +82,9 @@ try {
   Write-Host "starting frontend http://127.0.0.1:$FrontendPort" -ForegroundColor Green
   Write-Host "open http://127.0.0.1:$FrontendPort/workbench (Ctrl+C stops both)" -ForegroundColor Cyan
   Push-Location frontend
-  & node "node_modules\next\dist\bin\next" start -p $FrontendPort
+  $env:PORT = "$FrontendPort"
+  $env:HOSTNAME = "127.0.0.1"
+  & node ".next\standalone\server.js"
 } finally {
   Pop-Location -ErrorAction SilentlyContinue
   if ($backend -and -not $backend.HasExited) {

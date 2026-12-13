@@ -4,8 +4,8 @@
   "version": "0.2.0",
   "scripts": {
     "dev": "next dev -p 3000",
-    "build": "next build",
-    "start": "next start -p 3000",
+    "build": "next build && node scripts/prepare-standalone.mjs",
+    "start": "node scripts/prepare-standalone.mjs && node .next/standalone/server.js",
     "lint": "eslint app components features lib tests e2e --max-warnings=200",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

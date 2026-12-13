@@ -346,7 +346,7 @@ caveats 写口径与局限；只输出 JSON。
 | 查询 | DuckDB 2.0.1（嵌入式，只读模板库） | 100 万行聚合 12~35ms |
 | 数据准备 | polars 2.2 + fastexcel（xlsx）+ PyYAML | 一次性离线 |
 | 存储 | SQLite（会话/轮次/看板/审计/遥测）+ 文件 | 无外部服务 |
-| 部署 | 两个应用：`next start`（3000，standalone）+ `uvicorn`（8000，纯 API）；Next `rewrites` 把 `/api/*` 同源代理到后端 | `BACKEND_URL` 在构建时注入；`run.ps1` 一键起两个 |
+| 部署 | 两个应用：`node .next/standalone/server.js`（3000，standalone + 静态资源复制）+ `uvicorn`（8000，纯 API）；Next `rewrites` 把 `/api/*` 同源代理到后端 | `BACKEND_URL` 在构建时注入；`run.ps1` 一键起两个 |
 
 ### 4.11 核心契约
 

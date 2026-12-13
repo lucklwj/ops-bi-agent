@@ -57,7 +57,7 @@ npm run dev            # http://localhost:3000，/api 由 Next rewrites 代理�
 cd frontend
 $env:BACKEND_URL="http://127.0.0.1:8000"   # rewrites 在构建时固化
 npm run build
-npm run start          # 3000
+npm run start          # 3000（standalone）
 ```
 
 ## 文档
