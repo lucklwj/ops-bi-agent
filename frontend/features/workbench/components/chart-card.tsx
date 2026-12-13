@@ -1,10 +1,11 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { buildChartOption, isKpi, isTable } from "@/lib/charts/option";
 import { formatValue } from "@/lib/format";
 import type { ChartSpec } from "@/lib/api/types";
+import type { ChartCapture } from "@/components/charts/echart";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const EChart = dynamic(() => import("@/components/charts/echart"), {
@@ -17,13 +18,21 @@ export function ChartCard({
   columns,
   rows,
   hideTitle = false,
+  onCaptureReady,
 }: {
   chart: ChartSpec;
   columns: string[];
   rows: Array<Array<string | number | null>>;
   hideTitle?: boolean;
+  onCaptureReady?: (capture: ChartCapture | null) => void;
 }) {
   const option = useMemo(() => buildChartOption(chart, columns, rows), [chart, columns, rows]);
+
+  useEffect(() => {
+    if (!option || isKpi(chart) || isTable(chart)) {
+      onCaptureReady?.(null);
+    }
+  }, [chart, option, onCaptureReady]);
 
   if (!columns.length || !rows.length) {
     return <p className="py-8 text-center text-sm text-muted">没有可渲染的数据</p>;
@@ -69,7 +78,12 @@ export function ChartCard({
     <div>
       {header}
       {option ? (
-        <EChart option={option} label={`${chart.title ?? "分析结果"}图表`} className="h-[300px] w-full md:h-[340px]" />
+        <EChart
+          option={option}
+          label={`${chart.title ?? "分析结果"}图表`}
+          className="h-[300px] w-full md:h-[340px]"
+          onCaptureReady={onCaptureReady}
+        />
       ) : (
         <p className="py-8 text-center text-sm text-muted">图表配置不完整，已保留数据表</p>
       )}

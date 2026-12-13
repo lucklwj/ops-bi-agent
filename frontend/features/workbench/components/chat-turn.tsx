@@ -1,6 +1,8 @@
 "use client";
 
+import { useRef } from "react";
 import { AlertTriangle, Check, Download, Pin, ThumbsDown, ThumbsUp } from "lucide-react";
+import type { ChartCapture } from "@/components/charts/echart";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -45,6 +47,19 @@ export function ChatTurn({
   const defaultPinned = defaultStepId
     ? Boolean(turn.pinnedSteps?.includes(defaultStepId))
     : Boolean(turn.pinned);
+  const mainCaptureRef = useRef<ChartCapture | null>(null);
+  const stepCaptureRefs = useRef<Record<string, ChartCapture | null>>({});
+
+  function handleDownloadBrief() {
+    const stepImages: Record<string, string | null> = {};
+    for (const step of steps) {
+      stepImages[step.step_id] = stepCaptureRefs.current[step.step_id]?.() ?? null;
+    }
+    downloadBrief(turn, {
+      main: mainCaptureRef.current?.() ?? null,
+      steps: stepImages,
+    });
+  }
 
   return (
     <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
@@ -136,12 +151,26 @@ export function ChatTurn({
                     </Button>
                     <p className="w-full text-[11.5px] text-muted">{step.purpose}</p>
                   </header>
-                  <ChartCard chart={step.chart} columns={step.columns} rows={step.rows} />
+                  <ChartCard
+                    chart={step.chart}
+                    columns={step.columns}
+                    rows={step.rows}
+                    onCaptureReady={(capture) => {
+                      stepCaptureRefs.current[step.step_id] = capture;
+                    }}
+                  />
                 </section>
               ))}
             </div>
           ) : turn.chart ? (
-            <ChartCard chart={turn.chart.chart} columns={turn.chart.columns} rows={turn.chart.rows} />
+            <ChartCard
+              chart={turn.chart.chart}
+              columns={turn.chart.columns}
+              rows={turn.chart.rows}
+              onCaptureReady={(capture) => {
+                mainCaptureRef.current = capture;
+              }}
+            />
           ) : null}
 
           {assumptions.length ? (
@@ -179,7 +208,7 @@ export function ChatTurn({
               <Pin aria-hidden className="h-3.5 w-3.5" />
               {defaultPinned ? "已固定" : "固定到看板"}
             </Button>
-            <Button onClick={() => downloadBrief(turn)} disabled={!turn.insight}>
+            <Button onClick={handleDownloadBrief} disabled={!turn.insight}>
               <Download aria-hidden className="h-3.5 w-3.5" />
               导出简报
             </Button>

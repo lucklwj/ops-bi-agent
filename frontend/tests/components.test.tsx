@@ -8,7 +8,7 @@ import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { Composer } from "@/features/workbench/components/composer";
 import { ChatTurn } from "@/features/workbench/components/chat-turn";
 import { InsightBlock } from "@/features/workbench/components/insight-block";
-import { buildBrief } from "@/features/workbench/export";
+import { buildBrief, buildBriefHtml } from "@/features/workbench/export";
 import type { ChartPayload, Insight } from "@/lib/api/types";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
@@ -467,5 +467,83 @@ describe("buildBrief", () => {
     expect(markdown).toContain("### 步骤 2：2011-04 的国家贡献");
     expect(markdown).toContain("SELECT 2");
     expect(markdown).not.toContain("## 数据\n");
+  });
+});
+
+describe("buildBriefHtml", () => {
+  it("embeds PNG chart images cleanly without heavy report cover styling", () => {
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const barChart = {
+      type: "bar" as const,
+      x: "region",
+      y: ["gmv"],
+      series: null,
+      title: "<script>alert(1)</script> 战区对比",
+      number_format: { gmv: "currency" },
+      labels: { region: "战区", gmv: "GMV" },
+      unit: null,
+      note: "口径：已剔除取消单",
+    };
+    const turn: UiTurn = {
+      id: "brief-html",
+      question: "各战区 GMV 如何",
+      status: "succeeded",
+      stages: [],
+      insight: {
+        headline: "华东最高",
+        facts: [{ text: "华东 GMV 100 元", step_id: "s1" }],
+        hypotheses: [{ text: "头部城市拉动", basis: "华东占比较高" }],
+        caveats: ["仅统计已完成订单"],
+        next_suggestions: [],
+        generated_by: "mock",
+      },
+      chart: {
+        turn_id: "brief-html",
+        chart: barChart,
+        columns: ["region", "gmv"],
+        rows: [["华东", 100]],
+        row_count: 1,
+        truncated: false,
+        sql: "SELECT region, gmv FROM orders",
+        spec: {},
+        metric_names: ["GMV"],
+        steps: [
+          {
+            step_id: "s1",
+            index: 1,
+            title: "步骤一",
+            purpose: "查看整体",
+            chart: barChart,
+            columns: ["region", "gmv"],
+            rows: [["华东", 100]],
+            row_count: 1,
+            sql: "SELECT 1",
+            spec: {},
+            status: "ok",
+          },
+          {
+            step_id: "s2",
+            index: 2,
+            title: "步骤二",
+            purpose: "下钻对比",
+            chart: barChart,
+            columns: ["region", "gmv"],
+            rows: [["华南", 80]],
+            row_count: 1,
+            sql: "SELECT 2",
+            spec: {},
+            status: "ok",
+          },
+        ],
+      },
+    };
+
+    const html = buildBriefHtml(turn, { steps: { s1: png, s2: "javascript:alert(1)" } }) ?? "";
+    expect(html).toContain(png);
+    expect(html).not.toContain("javascript:alert(1)");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("cover-page");
+    expect(html).not.toContain("一、");
   });
 });

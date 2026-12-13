@@ -269,3 +269,95 @@ def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
     if bad_step:
         insight.caveats.append("部分事实引用了不存在的步骤，已被移除")
     return insight
+
+
+def _keep_grounded_sentences(text: str, candidates: set[float]) -> tuple[str, bool]:
+    """Filter out individual sentences containing ungrounded numbers while keeping valid text."""
+    if not text or not _ungrounded_from_candidates(text, candidates):
+        return text, False
+    parts = re.split(r"(?<=[。！？\n])", text)
+    kept: list[str] = []
+    removed = False
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        if _ungrounded_from_candidates(piece, candidates):
+            removed = True
+        else:
+            kept.append(piece)
+    return "".join(kept), removed
+
+
+def strip_ungrounded_report(report, cards: list[dict]):
+    """Validate synthesized report numbers against the selected cards' result sets."""
+    results_by_card: dict[str, ResultSet] = {}
+    all_candidates: set[float] = {float(len(cards))}
+    for card in cards:
+        raw_result = card.get("result") or {}
+        cols = list(raw_result.get("columns") or [])
+        rows = list(raw_result.get("rows") or [])
+        if cols and rows:
+            rs = ResultSet(columns=cols, rows=rows, row_count=len(rows))
+            results_by_card[str(card.get("card_id", ""))] = rs
+            all_candidates |= _candidates(rs)
+
+    removed_any = False
+
+    def clean_para(value: str, fallback: str = "") -> str:
+        nonlocal removed_any
+        cleaned, dropped = _keep_grounded_sentences(value, all_candidates)
+        if dropped:
+            removed_any = True
+        return cleaned or fallback
+
+    report.overview_lead = clean_para(report.overview_lead)
+    report.overview_summary = clean_para(
+        report.overview_summary, "本报告汇总了所选看板的最新数据结果与核心口径。"
+    )
+    report.overall_judgement = clean_para(report.overall_judgement)
+    report.closing = clean_para(report.closing)
+
+    cleaned_narratives = []
+    for item in report.card_narratives:
+        rs = results_by_card.get(item.card_id)
+        cand = _candidates(rs) if rs else all_candidates
+        text, dropped = _keep_grounded_sentences(item.narrative, cand)
+        if dropped:
+            removed_any = True
+        if text:
+            cleaned_narratives.append(item.model_copy(update={"narrative": text}))
+    report.card_narratives = cleaned_narratives
+
+    cleaned_diagnoses = []
+    for diag in report.diagnoses:
+        if _ungrounded_from_candidates(diag.title, all_candidates):
+            removed_any = True
+            continue
+        detail, dropped = _keep_grounded_sentences(diag.detail, all_candidates)
+        if dropped:
+            removed_any = True
+        if detail or diag.title:
+            cleaned_diagnoses.append(diag.model_copy(update={"detail": detail}))
+    report.diagnoses = cleaned_diagnoses
+
+    def clean_list(items: list[str]) -> list[str]:
+        nonlocal removed_any
+        out: list[str] = []
+        for item in items:
+            if _ungrounded_from_candidates(item, all_candidates):
+                removed_any = True
+            else:
+                out.append(item)
+        return out
+
+    report.warnings = clean_list(report.warnings)
+    report.recommendations.short_term = clean_list(report.recommendations.short_term)
+    report.recommendations.mid_term = clean_list(report.recommendations.mid_term)
+    report.recommendations.long_term = clean_list(report.recommendations.long_term)
+
+    if removed_any:
+        note = "部分综合摘要语句因数字无法回溯到所选看板结果集，已被自动移除"
+        if note not in report.warnings:
+            report.warnings.append(note)
+    return report

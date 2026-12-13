@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .models import ChartSpec, Insight
 
@@ -31,8 +31,10 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": ErrorEnvelope, "description": "请求不合法"},
     404: {"model": ErrorEnvelope, "description": "资源不存在"},
     409: {"model": ErrorEnvelope, "description": "资源未就绪"},
+    410: {"model": ErrorEnvelope, "description": "资源已过期"},
     413: {"model": ErrorEnvelope, "description": "上传内容过大"},
     422: {"model": ErrorEnvelope, "description": "参数校验失败"},
+    429: {"model": ErrorEnvelope, "description": "请求过于频繁"},
     500: {"model": ErrorEnvelope, "description": "服务内部错误"},
     503: {"model": ErrorEnvelope, "description": "依赖服务暂不可用"},
 }
@@ -138,6 +140,60 @@ class PinRequest(BaseModel):
     turn_id: str = Field(min_length=1, max_length=64)
     title: str | None = Field(default=None, max_length=80)
     step_id: str | None = Field(default=None, max_length=32)
+
+
+class CardExportRequest(BaseModel):
+    image: str | None = Field(default=None, max_length=3_000_000)
+
+
+class BoardReportRequest(BaseModel):
+    card_ids: list[str] = Field(min_length=1, max_length=20)
+    title: str | None = Field(default=None, max_length=100)
+    subtitle: str | None = Field(default=None, max_length=120)
+    scenario: str | None = Field(default=None, max_length=120)
+    images: dict[str, str] = Field(default_factory=dict)
+    client_request_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("card_ids")
+    @classmethod
+    def _unique_cards(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("card_ids 不能重复")
+        return value
+
+    @field_validator("images")
+    @classmethod
+    def _bound_images(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 20:
+            raise ValueError("images 最多 20 张")
+        total = 0
+        for key, image in value.items():
+            if not key or len(key) > 64:
+                raise ValueError("图片 key 非法")
+            if not isinstance(image, str) or len(image) > 3_000_000:
+                raise ValueError("单张图片不能超过 3MB data URL")
+            total += len(image)
+        if total > 12_000_000:
+            raise ValueError("图片总大小超过限制")
+        return value
+
+
+class ReportJobOut(BaseModel):
+    report_id: str
+    status: str
+    progress: str
+    download_url: str | None = None
+    error: str | None = None
+    model: str | None = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    latency_ms: int = 0
+    created_at: str | None = None
+
+
+class ReportListOut(BaseModel):
+    reports: list[ReportJobOut] = Field(default_factory=list)
+    count: int = 0
 
 
 # ---------------------------------------------------------------------------

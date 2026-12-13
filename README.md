@@ -10,6 +10,7 @@
 - 洞察区分“数据事实”与“归因推测（待验证）”；会话内维护结构化口径/锚点记忆
 - 诊断类问题（“为什么最近下跌”）自动走 2 步：整体趋势 → 异常月按国家拆解，过程可见
 - 首购/新客/留存问题走 cohort 视图：按首购月给出首购规模与第 1–12 个月回访人数
+- 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
 - 内置可观测性面板：耗时 / Token / **自愈率**
 
 ## 技术栈
@@ -19,7 +20,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 97 · Vitest + RTL 50 · Playwright 6（系统 Chrome） |
+| 测试 | pytest 105 · Vitest + RTL 52 · Playwright 7（系统 Chrome） |
 
 ## 快速开始
 
@@ -76,6 +77,7 @@ npm run start          # 3000（standalone）
 | [`docs/audit-fix-2026-12-12.md`](docs/audit-fix-2026-12-12.md) | 二次缺陷核实与修复记录（18 项 + 回归测试） |
 | [`docs/analysis-v2.md`](docs/analysis-v2.md) | 分析闭环 v2：路线意见 + M1（事实/推测、会话记忆） |
 | [`docs/cohort-retention.md`](docs/cohort-retention.md) | 首购 cohort 留存：口径、视图、指标与验证 |
+| [`docs/report-export.md`](docs/report-export.md) | 导出简报（图片）与看板综合报告：实现与手册审计 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -123,10 +125,15 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | POST | `/api/turns/{id}/feedback` | 👍/👎 反馈 |
 | POST/GET/DELETE | `/api/boards` | 看板卡片（固定、列表、删除） |
 | POST | `/api/boards/{id}/refresh` | 按最新口径重算 |
-| GET | `/api/boards/{id}/export.md` | 导出 Markdown 简报 |
+| POST | `/api/boards/{id}/export` | 导出单卡片 HTML 简报（可选 PNG 截图） |
+| GET | `/api/boards/{id}/export.md` | 兼容旧 Markdown 简报 |
+| POST | `/api/boards/reports` | 创建综合报告任务（202，返回 report_id/status） |
+| GET | `/api/boards/reports/{id}` | 查询报告任务状态、下载地址、Token/耗时 |
+| POST | `/api/boards/reports/{id}/cancel` | 取消排队/生成中的报告 |
+| GET | `/api/boards/reports/{id}/download` | 下载完成的 HTML 综合报告 |
 | GET | `/api/monitor/summary?days=7` | 耗时 / Token / 自愈率 / 错误分布 |
 
-所有接口都声明了响应模型（`backend/schemas.py`）与错误响应，OpenAPI 在 `http://127.0.0.1:8000/docs` 可查。
+所有 JSON 接口都声明了响应模型（`backend/schemas.py`）与错误响应；HTML 下载接口声明 `text/html` 与统一错误结构。OpenAPI 在 `http://127.0.0.1:8000/docs` 可查。
 
 ## 离线规则模式
 
@@ -136,18 +143,18 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 97 项
+.venv\Scripts\python -m pytest tests -q      # 105 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，50 项
+npm test            # Vitest + RTL，52 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
 # 真实浏览器（先起 8000 + 3000；使用系统 Chrome）
-npm run e2e         # 6 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 监控
+npm run e2e         # 7 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 综合报告 / 监控
 node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ```
 

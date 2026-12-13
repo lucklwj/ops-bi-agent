@@ -221,7 +221,8 @@ flowchart TB
 | `get_detail_rows` | `turn_id` | 分页明细 | 无 | 只读 |
 | `ingest_upload` | 文件 | upload_id + 通用数据集 meta | 写会话目录 | 白名单 + 限额 |
 | `pin_to_dashboard` | `turn_id` | card_id | 写 SQLite | 审计 |
-| `export_brief` | `card_id` | Markdown | 生成文件 | 审计 |
+| `export_brief` | `card_id` / `report_id` | HTML（内嵌 PNG） | 生成文件 | 审计 |
+| `create_report` | `card_ids/images` | `report_id/status` | 持久化任务 | 审计/轮询 |
 | `monitor_summary` | 天数 | 聚合指标 | 无 | 免 |
 
 ### 4.4 语义层与指标
@@ -465,7 +466,7 @@ ops-bi-agent/
 | 可运行 | `pip install -r requirements.txt` → `fetch → prepare → uvicorn`，一条命令起 |
 | 可容错 | §4.8 降级矩阵 + 上传/空结果/修复失败路径 |
 | 可观测 | `turn_stage` + 监控页（耗时/Token/自愈率/错误） |
-| 可测试 | 97 项 pytest + 50 项前端 vitest（状态机/错误/图表/组件）+ 6 条 Playwright E2E |
+| 可测试 | 105 项 pytest + 52 项前端 vitest（状态机/错误/图表/组件）+ 7 条 Playwright E2E |
 | 可部署 | 双应用（Next standalone + FastAPI）+ `.env` 外置 |
 | 可度量 | 监控页与 `manifest` 提供 TTFV/时延/通过率/自愈率 |
 

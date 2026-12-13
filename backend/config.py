@@ -42,6 +42,7 @@ class Settings:
     prepared_dir: Path = ROOT / "data" / "prepared"
     sessions_dir: Path = ROOT / "data" / "sessions"
     trajectories_dir: Path = ROOT / "data" / "trajectories"
+    reports_dir: Path = ROOT / "data" / "reports"
     db_path: Path = field(
         default_factory=lambda: ROOT / "data" / os.getenv("BI_DB_FILE", "app.sqlite3")
     )
@@ -86,6 +87,7 @@ def get_settings() -> Settings:
         settings.prepared_dir,
         settings.sessions_dir,
         settings.trajectories_dir,
+        settings.reports_dir,
     ):
         path.mkdir(parents=True, exist_ok=True)
     return settings

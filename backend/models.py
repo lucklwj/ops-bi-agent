@@ -310,6 +310,34 @@ class Insight(BaseModel):
         return self
 
 
+class CardNarrative(BaseModel):
+    card_id: str
+    narrative: str = ""
+
+
+class ReportDiagnosis(BaseModel):
+    title: str
+    detail: str = ""
+
+
+class ReportRecommendations(BaseModel):
+    short_term: list[str] = Field(default_factory=list)
+    mid_term: list[str] = Field(default_factory=list)
+    long_term: list[str] = Field(default_factory=list)
+
+
+class ReportSynthesis(BaseModel):
+    overview_lead: str = ""
+    overview_summary: str = ""
+    overall_judgement: str = ""
+    card_narratives: list[CardNarrative] = Field(default_factory=list)
+    diagnoses: list[ReportDiagnosis] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    recommendations: ReportRecommendations = Field(default_factory=ReportRecommendations)
+    closing: str = ""
+    generated_by: str = "model"
+
+
 def normalize_insight_payload(data: Any) -> dict[str, Any]:
     """Tolerate common model shape drift before Pydantic validation."""
     if not isinstance(data, dict):

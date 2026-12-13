@@ -7,6 +7,7 @@ streaming route follows the documented SSE contract
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import time
@@ -17,8 +18,8 @@ from typing import Any
 from uuid import uuid4
 
 import duckdb
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from . import schemas
@@ -31,12 +32,28 @@ from .duck import DuckSession
 from .llm import MockLLM, build_llm, llm_mode_banner
 from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
+from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
+from .report_service import REPORT_EXECUTOR, cleanup_old_reports, process_report_job
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import STORE
 from .uploads import ALLOWED_SUFFIXES, UploadError, is_upload_id, load_upload, save_upload_file
 from .validate import validate_result
 
 ROUTER = APIRouter(prefix="/api")
+_REPORT_RATE_LOCK = threading.Lock()
+_REPORT_RATE: dict[str, list[float]] = {}
+_REPORT_RATE_LIMIT = 6
+_REPORT_RATE_WINDOW = 60.0
+
+
+def _check_report_rate(client_host: str) -> None:
+    now = time.monotonic()
+    with _REPORT_RATE_LOCK:
+        recent = [stamp for stamp in _REPORT_RATE.get(client_host, []) if now - stamp < _REPORT_RATE_WINDOW]
+        if len(recent) >= _REPORT_RATE_LIMIT:
+            raise HTTPException(429, "报告生成请求过于频繁，请稍后再试")
+        recent.append(now)
+        _REPORT_RATE[client_host] = recent
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +161,12 @@ def get_state() -> AppState:
         interrupted = STORE.mark_stale_running()
         if interrupted:
             STORE.audit("system", "resume", f"把 {interrupted} 个中断轮次标记为 interrupted")
+        interrupted_reports = STORE.interrupt_stale_reports()
+        if interrupted_reports:
+            STORE.audit("system", "resume", f"把 {interrupted_reports} 个中断报告标记为 interrupted")
+        removed = cleanup_old_reports()
+        if removed:
+            STORE.audit("system", "cleanup", f"清理 {removed} 个过期报告目录")
     return _STATE
 
 
@@ -740,6 +763,182 @@ def export_card(card_id: str) -> PlainTextResponse:
         "\n".join(lines),
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{card_id}.md"'},
+    )
+
+
+def _report_out(report: dict[str, Any]) -> dict[str, Any]:
+    status = str(report.get("status") or "queued")
+    progress = {
+        "queued": "排队中",
+        "running": "生成中",
+        "ok": "已完成",
+        "error": "生成失败",
+        "cancelled": "已取消",
+        "interrupted": "已中断",
+    }.get(status, status)
+    report_id = str(report.get("report_id") or "")
+    return {
+        "report_id": report_id,
+        "status": status,
+        "progress": progress,
+        "download_url": f"/api/boards/reports/{report_id}/download" if status == "ok" else None,
+        "error": report.get("error"),
+        "model": report.get("model"),
+        "tokens_in": int(report.get("tokens_in") or 0),
+        "tokens_out": int(report.get("tokens_out") or 0),
+        "latency_ms": int(report.get("latency_ms") or 0),
+        "created_at": report.get("created_at"),
+    }
+
+
+@ROUTER.post(
+    "/boards/reports",
+    response_model=schemas.ReportJobOut,
+    status_code=202,
+    responses=schemas.ERROR_RESPONSES,
+)
+def create_board_report(
+    request: schemas.BoardReportRequest, http_request: Request
+) -> dict[str, Any]:
+    if request.client_request_id:
+        existing = STORE.get_report_by_request_id(request.client_request_id)
+        if existing is not None:
+            result_path = Path(str(existing.get("result_path") or ""))
+            if existing.get("status") == "ok" and not result_path.is_file():
+                STORE.update_report(
+                    existing["report_id"],
+                    status="error",
+                    error="报告文件已过期，请重新生成",
+                )
+                existing = STORE.get_report(existing["report_id"]) or existing
+            return _report_out(existing)
+    _check_report_rate(http_request.client.host if http_request.client else "local")
+    # Initialize state before creating the row: get_state() also marks stale
+    # queued/running reports as interrupted on first use.
+    state = get_state()
+
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for card_id in request.card_ids:
+        if card_id not in seen:
+            seen.add(card_id)
+            ordered_ids.append(card_id)
+
+    for card_id in ordered_ids:
+        if STORE.get_card(card_id) is None:
+            raise HTTPException(404, f"看板卡片不存在：{card_id}")
+
+    unknown_images = set(request.images) - set(ordered_ids)
+    if unknown_images:
+        raise HTTPException(422, "图片 key 必须属于所选看板卡片")
+
+    report_id = uuid4().hex[:12]
+    report_dir = SETTINGS.reports_dir / report_id
+    images_dir = report_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for card_id, data_url in request.images.items():
+            canonical = validate_png_data_url(data_url)
+            if canonical is None:
+                raise HTTPException(422, "图表截图必须是有效 PNG")
+            raw = base64.b64decode(canonical[len(PNG_PREFIX) :])
+            (images_dir / f"{card_id}.png").write_bytes(raw)
+        STORE.create_report(
+            {
+                "report_id": report_id,
+                "client_request_id": request.client_request_id,
+                "status": "queued",
+                "card_ids": ordered_ids,
+                "title": (request.title or "").strip() or "运营数据分析综合报告",
+                "subtitle": (request.subtitle or "").strip() or "专项经营复盘与策略优化",
+                "scenario": (request.scenario or "").strip() or "经营汇报、专题复盘、策略评审",
+                "images_dir": str(images_dir),
+            }
+        )
+    except Exception:
+        import shutil
+
+        shutil.rmtree(report_dir, ignore_errors=True)
+        raise
+
+    STORE.audit("", "report_queued", f"{report_id} cards={len(ordered_ids)}")
+    REPORT_EXECUTOR.submit(process_report_job, report_id, state.llm)
+    report = STORE.get_report(report_id)
+    return _report_out(report or {"report_id": report_id, "status": "queued"})
+
+
+@ROUTER.get(
+    "/boards/reports/{report_id}",
+    response_model=schemas.ReportJobOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_board_report(report_id: str) -> dict[str, Any]:
+    report = STORE.get_report(report_id)
+    if report is None:
+        raise HTTPException(404, "报告不存在")
+    return _report_out(report)
+
+
+@ROUTER.post(
+    "/boards/reports/{report_id}/cancel",
+    response_model=schemas.ReportJobOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def cancel_board_report(report_id: str) -> dict[str, Any]:
+    report = STORE.get_report(report_id)
+    if report is None:
+        raise HTTPException(404, "报告不存在")
+    if report.get("status") in {"queued", "running"}:
+        STORE.update_report(report_id, status="cancelled", error="用户已取消报告生成")
+        STORE.audit("", "report_cancelled", report_id)
+    return _report_out(STORE.get_report(report_id) or report)
+
+
+@ROUTER.get(
+    "/boards/reports/{report_id}/download",
+    responses={
+        200: {"content": {"text/html": {"schema": {"type": "string"}}}, "description": "HTML 报告"},
+        **schemas.ERROR_RESPONSES,
+    },
+)
+def download_board_report(report_id: str) -> FileResponse:
+    report = STORE.get_report(report_id)
+    if report is None:
+        raise HTTPException(404, "报告不存在")
+    if report.get("status") != "ok":
+        raise HTTPException(409, "报告尚未生成完成")
+    result_path = Path(str(report.get("result_path") or ""))
+    try:
+        resolved = result_path.resolve()
+        resolved.relative_to(SETTINGS.reports_dir.resolve())
+    except (OSError, ValueError):
+        raise HTTPException(404, "报告文件不存在")
+    if not resolved.is_file():
+        raise HTTPException(410, "报告文件已过期，请重新生成")
+    return FileResponse(
+        resolved,
+        media_type="text/html; charset=utf-8",
+        filename="bi-analysis-report.html",
+    )
+
+
+@ROUTER.post(
+    "/boards/{card_id}/export",
+    responses={
+        200: {"content": {"text/html": {"schema": {"type": "string"}}}, "description": "HTML 简报"},
+        **schemas.ERROR_RESPONSES,
+    },
+)
+def export_card_html(card_id: str, request: schemas.CardExportRequest) -> Response:
+    card = STORE.get_card(card_id)
+    if card is None:
+        raise HTTPException(404, "卡片不存在")
+    html_doc = render_card_brief_html(card, image=request.image)
+    STORE.audit("", "export_card_html", card_id)
+    return Response(
+        content=html_doc,
+        media_type="text/html; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="bi-brief-{card_id}.html"'},
     )
 
 

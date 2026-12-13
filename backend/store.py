@@ -12,9 +12,10 @@ from typing import Any
 
 from .config import SETTINGS
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
+REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -85,6 +86,26 @@ CREATE TABLE IF NOT EXISTS audit (
     action TEXT,
     detail TEXT
 );
+CREATE TABLE IF NOT EXISTS reports (
+    report_id TEXT PRIMARY KEY,
+    client_request_id TEXT,
+    status TEXT CHECK (status IN ('queued','running','ok','error','cancelled','interrupted')),
+    card_ids TEXT,
+    title TEXT,
+    subtitle TEXT,
+    scenario TEXT,
+    images_dir TEXT,
+    result_path TEXT,
+    error TEXT,
+    model TEXT,
+    tokens_in INTEGER DEFAULT 0,
+    tokens_out INTEGER DEFAULT 0,
+    latency_ms INTEGER DEFAULT 0,
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_request_id
+    ON reports(client_request_id) WHERE client_request_id IS NOT NULL;
 """
 
 
@@ -328,6 +349,98 @@ class Store:
     def get_card(self, card_id: str) -> dict[str, Any] | None:
         rows = self.execute("SELECT * FROM boards WHERE card_id = ?", (card_id,))
         return self._decode_card(dict(rows[0])) if rows else None
+
+    # -- reports ---------------------------------------------------------
+    def create_report(self, record: dict[str, Any]) -> str:
+        payload = dict(record)
+        status = payload.get("status", "queued")
+        if status not in REPORT_STATUSES:
+            raise ValueError(f"invalid report status: {status!r}")
+        payload.setdefault("report_id", uuid.uuid4().hex[:12])
+        payload.setdefault("status", "queued")
+        payload.setdefault("created_at", _now())
+        payload.setdefault("updated_at", payload["created_at"])
+        if not isinstance(payload.get("card_ids"), str):
+            payload["card_ids"] = json.dumps(payload.get("card_ids") or [], ensure_ascii=False)
+        columns = [
+            "report_id",
+            "client_request_id",
+            "status",
+            "card_ids",
+            "title",
+            "subtitle",
+            "scenario",
+            "images_dir",
+            "result_path",
+            "error",
+            "model",
+            "tokens_in",
+            "tokens_out",
+            "latency_ms",
+            "created_at",
+            "updated_at",
+        ]
+        values = [payload.get(column) for column in columns]
+        self.execute(
+            f"INSERT INTO reports ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+            tuple(values),
+        )
+        return str(payload["report_id"])
+
+    def get_report(self, report_id: str) -> dict[str, Any] | None:
+        rows = self.execute("SELECT * FROM reports WHERE report_id = ?", (report_id,))
+        if not rows:
+            return None
+        record = dict(rows[0])
+        if record.get("card_ids"):
+            try:
+                record["card_ids"] = json.loads(record["card_ids"])
+            except json.JSONDecodeError:
+                pass
+        return record
+
+    def get_report_by_request_id(self, client_request_id: str) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM reports WHERE client_request_id = ?", (client_request_id,)
+        )
+        if not rows:
+            return None
+        record = dict(rows[0])
+        if record.get("card_ids"):
+            try:
+                record["card_ids"] = json.loads(record["card_ids"])
+            except json.JSONDecodeError:
+                pass
+        return record
+
+    def update_report(self, report_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        if "status" in fields and fields["status"] not in REPORT_STATUSES:
+            raise ValueError(f"invalid report status: {fields['status']!r}")
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.execute(
+            f"UPDATE reports SET {assignments} WHERE report_id = ?",
+            (*fields.values(), report_id),
+        )
+
+    def interrupt_stale_reports(self) -> int:
+        rows = self.execute(
+            "SELECT count(*) AS n FROM reports WHERE status IN ('queued','running')"
+        )
+        count = int(rows[0]["n"]) if rows else 0
+        if count:
+            self.execute(
+                "UPDATE reports SET status = 'interrupted', "
+                "error = '服务重启导致报告生成中断', updated_at = ? "
+                "WHERE status IN ('queued','running')",
+                (_now(),),
+            )
+        return count
+
+    def delete_report(self, report_id: str) -> None:
+        self.execute("DELETE FROM reports WHERE report_id = ?", (report_id,))
 
     def delete_card(self, card_id: str) -> None:
         self.execute("DELETE FROM boards WHERE card_id = ?", (card_id,))

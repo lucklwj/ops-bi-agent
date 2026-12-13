@@ -1,4 +1,11 @@
+import type { ChartSpec } from "@/lib/api/types";
+import { escapeHtml, formatValue } from "@/lib/format";
 import type { UiTurn } from "@/lib/state/turn-machine";
+
+export interface BriefImages {
+  main?: string | null;
+  steps?: Record<string, string | null>;
+}
 
 /** Keep a Markdown table cell on one line; `|` must not split columns. */
 export function markdownCell(value: unknown): string {
@@ -73,16 +80,244 @@ export function buildBrief(turn: UiTurn): string | null {
   return lines.join("\n");
 }
 
-/** Client-side Markdown brief from a completed turn. */
-export function downloadBrief(turn: UiTurn) {
-  if (!turn.chart) return;
-  const markdown = buildBrief(turn);
-  if (!markdown) return;
-  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+function safePngSrc(image: string | null | undefined): string | null {
+  if (!image || typeof image !== "string") return null;
+  const trimmed = image.trim();
+  return /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(trimmed) ? trimmed : null;
+}
+
+function renderHtmlTable(
+  chart: ChartSpec,
+  columns: string[],
+  rows: Array<Array<string | number | null>>,
+  limit: number,
+): string {
+  if (!columns.length || !rows.length) return "";
+  const ths = columns
+    .map((column) => `<th>${escapeHtml(chart.labels[column] ?? column)}</th>`)
+    .join("");
+  const trs = rows
+    .slice(0, limit)
+    .map((row) => {
+      const tds = row
+        .map((cell, index) => {
+          const column = columns[index];
+          const isNum = typeof cell === "number";
+          const text = isNum ? formatValue(cell, chart.number_format[column]) : (cell ?? "—");
+          return `<td${isNum ? ' class="num"' : ""}>${escapeHtml(text)}</td>`;
+        })
+        .join("");
+      return `<tr>${tds}</tr>`;
+    })
+    .join("");
+  return `<div class="table-wrap"><table class="brief-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+}
+
+function renderKpiHtml(
+  chart: ChartSpec,
+  columns: string[],
+  rows: Array<Array<string | number | null>>,
+): string {
+  if (chart.type !== "kpi" || !columns.length || !rows.length) return "";
+  const boxes = chart.y
+    .map((metric) => {
+      const index = columns.indexOf(metric);
+      const value = index >= 0 ? rows[0][index] : null;
+      const fmt = chart.number_format[metric];
+      const unitHtml =
+        fmt !== "percent" && chart.unit
+          ? `<div class="kpi-unit">单位：${escapeHtml(chart.unit)}</div>`
+          : "";
+      return (
+        '<div class="kpi-box">' +
+        `<div class="kpi-label">${escapeHtml(chart.labels[metric] ?? metric)}</div>` +
+        `<div class="kpi-value">${escapeHtml(formatValue(value, fmt))}</div>` +
+        `${unitHtml}</div>`
+      );
+    })
+    .join("");
+  return boxes ? `<div class="kpi-grid">${boxes}</div>` : "";
+}
+
+function renderVisualBlock(
+  chart: ChartSpec,
+  columns: string[],
+  rows: Array<Array<string | number | null>>,
+  image: string | null | undefined,
+  alt: string,
+): string {
+  const src = safePngSrc(image);
+  if (src) {
+    return `<img class="chart-img" src="${src}" alt="${escapeHtml(alt)}" />`;
+  }
+  if (chart.type === "table") return "";
+  const kpi = renderKpiHtml(chart, columns, rows);
+  if (kpi) return kpi;
+  return '<p class="muted">图表截图未生成，请查看下方数据明细。</p>';
+}
+
+/** Build a lightweight self-contained HTML brief with embedded chart PNGs. */
+export function buildBriefHtml(turn: UiTurn, images?: BriefImages): string | null {
+  if (!turn.chart || !turn.insight) return null;
+  const { chart, insight } = turn;
+  const title = chart.chart.title ?? turn.question;
+  const steps = chart.steps ?? [];
+
+  const facts = insight.facts?.length
+    ? insight.facts
+    : (insight.bullets ?? []).map((bullet) => ({ text: bullet.text }));
+  const factsHtml = facts.length
+    ? `<section class="card-block"><h2>数据事实</h2><ul>${facts
+        .map((fact) => `<li>${escapeHtml(fact.text)}</li>`)
+        .join("")}</ul></section>`
+    : "";
+
+  const hypothesesHtml = insight.hypotheses?.length
+    ? `<section class="card-block"><h2>归因推测（待验证）</h2><ul>${insight.hypotheses
+        .map(
+          (item) =>
+            `<li>${escapeHtml(item.text)}${
+              item.basis ? `<span class="muted">（依据：${escapeHtml(item.basis)}）</span>` : ""
+            }</li>`,
+        )
+        .join("")}</ul></section>`
+    : "";
+
+  const caveatsHtml = insight.caveats.length
+    ? `<section class="card-block caveat-box"><h2>口径与局限</h2><ul>${insight.caveats
+        .map((caveat) => `<li>${escapeHtml(caveat)}</li>`)
+        .join("")}</ul></section>`
+    : "";
+
+  let bodySections: string;
+  if (steps.length > 1) {
+    const stepBlocks = steps
+      .map((step) => {
+        const visual = renderVisualBlock(
+          step.chart,
+          step.columns,
+          step.rows,
+          images?.steps?.[step.step_id],
+          step.title,
+        );
+        const table = renderHtmlTable(step.chart, step.columns, step.rows, 20);
+        return (
+          '<section class="card-block">' +
+          `<h2>步骤 ${step.index}：${escapeHtml(step.title)}</h2>` +
+          (step.purpose ? `<p class="muted">${escapeHtml(step.purpose)}</p>` : "") +
+          visual +
+          table +
+          `<pre><code>${escapeHtml(step.sql)}</code></pre>` +
+          "</section>"
+        );
+      })
+      .join("");
+    bodySections = stepBlocks;
+  } else {
+    const visual = renderVisualBlock(
+      chart.chart,
+      chart.columns,
+      chart.rows,
+      images?.main,
+      `${title}图表`,
+    );
+    const visualSection = visual ? `<section class="card-block">${visual}</section>` : "";
+    const table = renderHtmlTable(chart.chart, chart.columns, chart.rows, 50);
+    const tableSection = table
+      ? `<section class="card-block"><h2>数据明细（前 ${Math.min(chart.rows.length, 50)} 行）</h2>${table}</section>`
+      : "";
+    const sqlSection = `<section class="card-block"><h2>SQL（只读）</h2><pre><code>${escapeHtml(
+      chart.sql,
+    )}</code></pre></section>`;
+    bodySections = visualSection + tableSection + sqlSection;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)} - 分析简报</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 28px 16px 48px;
+      background: #f5f7fb; color: #0f172a;
+      font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+      font-size: 14px; line-height: 1.65;
+    }
+    .wrap { max-width: 900px; margin: 0 auto; }
+    .header { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px 24px; margin-bottom: 14px; }
+    .header h1 { margin: 0 0 8px; font-size: 20px; }
+    .meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: #64748b; }
+    .card-block {
+      background: #fff; border: 1px solid #e2e8f0; border-radius: 14px;
+      padding: 18px 22px; margin-bottom: 14px; break-inside: avoid;
+    }
+    h2 { margin: 0 0 10px; font-size: 14.5px; color: #1e293b; }
+    .headline { margin: 0; font-size: 15.5px; font-weight: 600; color: #0f172a; }
+    ul { margin: 0; padding-left: 20px; }
+    li { margin-bottom: 4px; }
+    .muted { color: #64748b; font-size: 12.5px; margin: 0 0 10px; }
+    .caveat-box { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+    .caveat-box h2 { color: #92400e; }
+    .chart-img { display: block; width: 100%; max-width: 780px; height: auto; margin: 0 auto 12px; border-radius: 8px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .kpi-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; }
+    .kpi-label { font-size: 12px; color: #64748b; }
+    .kpi-value { font-size: 22px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .kpi-unit { font-size: 11px; color: #94a3b8; }
+    .table-wrap { overflow-x: auto; margin-bottom: 12px; }
+    .brief-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .brief-table th { background: #f8fafc; color: #475569; text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }
+    .brief-table td { padding: 7px 10px; border-bottom: 1px solid #f1f5f9; }
+    .brief-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    pre { margin: 0; background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.6; }
+    .footer { text-align: center; font-size: 12px; color: #94a3b8; margin-top: 16px; }
+    @media print {
+      body { background: #fff; padding: 0; }
+      .card-block, .header { border-color: #cbd5e1; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="header">
+      <h1>${escapeHtml(title)}</h1>
+      <div class="meta">
+        <span>问题：${escapeHtml(turn.question)}</span>
+        <span>口径：${escapeHtml(chart.chart.note ?? "见 SQL")}</span>
+      </div>
+    </header>
+    <section class="card-block">
+      <h2>结论</h2>
+      <p class="headline">${escapeHtml(insight.headline)}</p>
+    </section>
+    ${factsHtml}
+    ${hypothesesHtml}
+    ${caveatsHtml}
+    ${bodySections}
+    <p class="footer">由「运营对话式自助 BI 助手」导出；数字与 SQL 可复核。</p>
+  </div>
+</body>
+</html>`;
+}
+
+/** Trigger browser download for a generated Blob and immediately release its object URL. */
+export function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = `bi-brief-${turn.chart.turn_id}.md`;
+  anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
+}
+
+/** Client-side self-contained HTML brief (with embedded chart images) from a completed turn. */
+export function downloadBrief(turn: UiTurn, images?: BriefImages) {
+  if (!turn.chart) return;
+  const html = buildBriefHtml(turn, images);
+  if (!html) return;
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  triggerBlobDownload(blob, `bi-brief-${turn.chart.turn_id}.html`);
 }

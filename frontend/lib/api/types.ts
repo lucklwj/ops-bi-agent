@@ -225,6 +225,36 @@ export interface BoardListPayload {
   count: number;
 }
 
+export interface BoardReportRequest {
+  card_ids: string[];
+  title?: string;
+  subtitle?: string;
+  scenario?: string;
+  images?: Record<string, string>;
+  client_request_id?: string;
+}
+
+export type ReportStatus =
+  | "queued"
+  | "running"
+  | "ok"
+  | "error"
+  | "cancelled"
+  | "interrupted";
+
+export interface ReportJob {
+  report_id: string;
+  status: ReportStatus;
+  progress: string;
+  download_url: string | null;
+  error: string | null;
+  model: string | null;
+  tokens_in: number;
+  tokens_out: number;
+  latency_ms: number;
+  created_at: string | null;
+}
+
 export interface RefreshPayload {
   card_id: string;
   sql: string;

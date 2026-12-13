@@ -102,9 +102,9 @@ ORDER BY s.cohort_month;
 
 ## 7. 验证
 
-- `pytest 97`：视图/模板/时间过滤/完整 turn。
-- `vitest 50`。
-- Playwright 6：新增“首购 cohort 留存表可核对”，验证表头、SQL 含 `cohort_retention`。
+- `pytest 105`：视图/模板/时间过滤/完整 turn。
+- `vitest 52`。
+- Playwright 7：新增“首购 cohort 留存表可核对”，验证表头、SQL 含 `cohort_retention`（另有综合报告条）。
 - 真实 DeepSeek：
   - 首问返回 25 行 × 14 列，洞察 5 条事实；
   - 追问“那第3个月呢”返回 `cohort_size` + `retained_m3`。

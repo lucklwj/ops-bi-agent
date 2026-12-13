@@ -46,6 +46,8 @@ PLANNER_SYSTEM = load_prompt("planner")
 
 INSIGHT_SYSTEM = load_prompt("insight")
 
+REPORT_SYSTEM = load_prompt("report")
+
 
 # ---------------------------------------------------------------------------
 # Formatting helpers (shared by the mock and by prompts)
@@ -483,6 +485,103 @@ class MockLLM:
         payload.setdefault("hypotheses", [])
         return LLMResult(payload, model="mock", notes=["离线规则模式：多步诊断洞察"])
 
+    def write_report(self, cards: list[dict[str, Any]], title: str) -> LLMResult:
+        datasets = sorted(
+            {str(card.get("dataset_name") or card.get("dataset_id") or "当前数据集") for card in cards}
+        )
+        headlines: list[str] = []
+        card_narratives: list[dict[str, str]] = []
+        warnings: list[str] = []
+        seen_warnings: set[str] = set()
+
+        for card in cards:
+            card_id = str(card.get("card_id", ""))
+            card_title = str(card.get("title") or "未命名看板")
+            summary = _summarize_card_offline(card)
+            if summary:
+                headlines.append(f"「{card_title}」：{summary}")
+            card_narratives.append(
+                {
+                    "card_id": card_id,
+                    "narrative": summary or f"「{card_title}」已完成最新口径计算，详见下方图表与明细表。",
+                }
+            )
+            insight = card.get("insight") or {}
+            for caveat in insight.get("caveats") or []:
+                text = str(caveat).strip()
+                if text and text not in seen_warnings:
+                    seen_warnings.add(text)
+                    warnings.append(text)
+            note = ((card.get("chart") or {}).get("note") or "").strip()
+            if note and note not in seen_warnings:
+                seen_warnings.add(note)
+                warnings.append(f"{card_title}口径：{note}")
+
+        if len(datasets) > 1:
+            warnings.append("本报告涵盖多个数据集，不同数据源的统计口径与时间锚点各自独立，请勿直接跨源混比。")
+
+        overview_lead = (
+            f"本报告基于所选的 {len(cards)} 项分析看板（覆盖数据集：{'、'.join(datasets)}），"
+            f"围绕核心指标表现、结构特征与口径边界开展综合分析，用于经营复盘与策略评审。"
+        )
+        overview_summary = (
+            "综合各专题结果来看：" + "；".join(headlines[:3]) + "。"
+            if headlines
+            else f"本次共汇总 {len(cards)} 项看板指标与分布结果，各项数据均通过只读 SQL 沙箱校验。"
+        )
+        overall_judgement = (
+            f"从已选的 {len(cards)} 项看板表现来看，核心指标已按预设过滤护栏完成清洗与汇总。"
+            "建议重点关注头部分组贡献集中度与趋势末段波动，并在后续跟踪中结合口径约束持续复核。"
+        )
+        diagnoses = [
+            {
+                "title": "口径一致性与边界核验",
+                "detail": (
+                    f"本次纳入 {len(datasets)} 个数据源、共 {len(cards)} 张看板卡片，"
+                    "各项指标均已自动注入前置过滤（如排除取消单或空值），对比分析时需沿用各自口径范围。"
+                ),
+            },
+            {
+                "title": "结构分化与重点聚焦",
+                "detail": (
+                    headlines[0]
+                    if headlines
+                    else "建议结合各专题柱状/折线图识别头部贡献与长尾波动项，优先跟进异常分组。"
+                ),
+            },
+        ]
+        recommendations = {
+            "short_term": [
+                "结合各专题图表中的头部与异常波动项开展专项排查，确认数据口径与业务动作是否匹配。",
+                "对含末月不完整或高基数提示的指标补充按周/Top N 细分下钻。",
+            ],
+            "mid_term": [
+                "将本报告中高频跟踪的核心指标固化为看板定期重算，持续对比不同周期变化。",
+                "针对核心转化或留存短板制定分层运营动作，并在下一周期验证效果。",
+            ],
+            "long_term": [
+                "沉淀团队统一的指标口径与数据集陷阱说明，推动从「单次看数」向「体系化复盘」演进。",
+            ],
+        }
+        closing = (
+            f"综合来看，「{title}」已覆盖 {len(cards)} 项核心分析视角。"
+            "后续建议围绕核心指标波动项推进专项拆解，并定期通过看板重算跟踪改善成效。"
+        )
+        return LLMResult(
+            {
+                "overview_lead": overview_lead,
+                "overview_summary": overview_summary,
+                "overall_judgement": overall_judgement,
+                "card_narratives": card_narratives,
+                "diagnoses": diagnoses,
+                "warnings": warnings[:6],
+                "recommendations": recommendations,
+                "closing": closing,
+            },
+            model="mock",
+            notes=["离线规则模式：综合报告由所选看板结果汇总生成"],
+        )
+
     def _next_suggestions(self, meta: DatasetMeta, spec: QuerySpec) -> list[str]:
         current = (spec.title or "").strip()
         items = [
@@ -493,6 +592,96 @@ class MockLLM:
         if spec.dimensions:
             items.append(f"按 {spec.dimensions[0]} 看趋势")
         return [item for item in items if item][:2]
+
+
+def _summarize_card_offline(card: dict[str, Any]) -> str:
+    """Build a concise deterministic summary for one card, even if insight was cleared on refresh."""
+    insight = card.get("insight") or {}
+    headline = str(insight.get("headline") or "").strip()
+    facts = insight.get("facts") or insight.get("bullets") or []
+    fact_texts = [str(item.get("text") or "").strip() for item in facts if item.get("text")]
+    if headline:
+        return f"{headline}（{fact_texts[0]}）" if fact_texts else headline
+
+    result = card.get("result") or {}
+    columns = list(result.get("columns") or [])
+    rows = list(result.get("rows") or [])
+    chart = card.get("chart") or {}
+    labels = chart.get("labels") or {}
+    formats = chart.get("number_format") or {}
+    if not columns or not rows:
+        return ""
+    y_cols = [col for col in (chart.get("y") or []) if col in columns]
+    if not y_cols:
+        y_cols = [col for col in columns if any(isinstance(row[columns.index(col)], (int, float)) for row in rows[:5])]
+    if not y_cols:
+        return f"共返回 {len(rows)} 行明细数据。"
+    metric = y_cols[0]
+    m_idx = columns.index(metric)
+    m_label = str(labels.get(metric, metric))
+    m_fmt = str(formats.get(metric, "number"))
+    if len(rows) == 1:
+        val = format_value(rows[0][m_idx], m_fmt)
+        return f"{m_label}为 {val}"
+    x_col = chart.get("x") if chart.get("x") in columns else columns[0]
+    x_idx = columns.index(x_col)
+    numeric_rows = [row for row in rows if isinstance(row[m_idx], (int, float)) and not isinstance(row[m_idx], bool)]
+    if not numeric_rows:
+        return f"共返回 {len(rows)} 行数据。"
+    if chart.get("type") == "line":
+        first, last = numeric_rows[0], numeric_rows[-1]
+        return (
+            f"{m_label}从 {format_period(first[x_idx])} 的 {format_value(first[m_idx], m_fmt)} "
+            f"变化至 {format_period(last[x_idx])} 的 {format_value(last[m_idx], m_fmt)}"
+        )
+    top = max(numeric_rows, key=lambda row: row[m_idx])
+    return f"共 {len(rows)} 项分组，其中「{top[x_idx]}」的{m_label}最高（{format_value(top[m_idx], m_fmt)}）"
+
+
+def report_payload(
+    cards: list[dict[str, Any]],
+    title: str,
+    *,
+    include_rows: bool = True,
+) -> dict[str, Any]:
+    """Compact multi-card payload for comprehensive report synthesis."""
+    def existing_insight(card: dict[str, Any]) -> dict[str, Any]:
+        if not include_rows:
+            # Strict egress: even prior insight text may contain card values.
+            return {"headline": "", "facts": [], "caveats": []}
+        insight = card.get("insight") or {}
+        return {
+            "headline": insight.get("headline", ""),
+            "facts": [
+                item.get("text", "")
+                for item in (insight.get("facts") or insight.get("bullets") or [])
+            ],
+            "caveats": insight.get("caveats") or [],
+        }
+
+    return {
+        "report_title": title,
+        "card_count": len(cards),
+        "datasets": sorted(
+            {str(card.get("dataset_name") or card.get("dataset_id") or "") for card in cards if card.get("dataset_name") or card.get("dataset_id")}
+        ),
+        "cards": [
+            {
+                "card_id": card["card_id"],
+                "title": card.get("title", ""),
+                "dataset": card.get("dataset_name") or card.get("dataset_id") or "",
+                "chart_type": (card.get("chart") or {}).get("type"),
+                "note": (card.get("chart") or {}).get("note"),
+                "labels": (card.get("chart") or {}).get("labels") or {},
+                "number_format": (card.get("chart") or {}).get("number_format") or {},
+                "columns": (card.get("result") or {}).get("columns") or [],
+                "rows": ((card.get("result") or {}).get("rows") or [])[:30] if include_rows else [],
+                "row_count": len((card.get("result") or {}).get("rows") or []),
+                "existing_insight": existing_insight(card),
+            }
+            for card in cards
+        ],
+    }
 
 
 def _allowed(meta: DatasetMeta, source: str) -> set[str]:
@@ -638,6 +827,17 @@ class DeepSeekLLM:
         )
         return self._chat(
             INSIGHT_SYSTEM,
+            json.dumps(payload, ensure_ascii=False, default=str),
+        )
+
+    def write_report(self, cards: list[dict[str, Any]], title: str) -> LLMResult:
+        payload = report_payload(
+            cards,
+            title,
+            include_rows=self.settings.data_egress != "strict",
+        )
+        return self._chat(
+            REPORT_SYSTEM,
             json.dumps(payload, ensure_ascii=False, default=str),
         )
 
