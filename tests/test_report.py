@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import json
 import struct
+import threading
 import time
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import api as api_module
 from backend.api import get_state
 from backend.app import app
 from backend.config import SETTINGS, Settings
@@ -124,6 +127,7 @@ def test_report_prompt_and_mock_synthesis() -> None:
     prompt_text = load_prompt("report")
     assert "card_narratives" in prompt_text
     assert "recommendations" in prompt_text
+    assert "existing_insight.facts" in prompt_text
 
     cards = _sample_cards()
     result = MockLLM().write_report(cards, title="月度诊断")
@@ -269,11 +273,83 @@ def test_normalize_report_payload_and_strict_synthesis() -> None:
     object.__setattr__(SETTINGS, "data_egress", "strict")
     try:
         strict, model, *_ = _synthesize(_sample_cards(), "严格模式", _BombLLM())
+        custom, custom_model, *_ = _synthesize(
+            _sample_cards(),
+            "自定义严格设置",
+            _BombLLM(),
+            Settings(data_egress="strict"),
+        )
     finally:
         object.__setattr__(SETTINGS, "data_egress", original)
     assert model == "local"
+    assert custom_model == "local"
     assert strict.card_narratives
+    assert custom.card_narratives
     assert strict.generated_by == "local"
+
+
+def test_report_store_transitions_and_stale_status() -> None:
+    report_id = "test-transition-report"
+    STORE.create_report(
+        {
+            "report_id": report_id,
+            "client_request_id": "test-transition-request",
+            "status": "queued",
+            "card_ids": [],
+            "title": "transition",
+            "images_dir": str(SETTINGS.reports_dir / report_id / "images"),
+        }
+    )
+    try:
+        assert STORE.start_report(report_id) is True
+        assert STORE.start_report(report_id) is False
+        assert STORE.cancel_report(report_id) is True
+        assert STORE.complete_report(
+            report_id, result_path=str(SETTINGS.reports_dir / report_id / "report.html")
+        ) is False
+        assert STORE.get_report(report_id)["status"] == "cancelled"
+
+        ok_id = "test-stale-report"
+        STORE.create_report(
+            {
+                "report_id": ok_id,
+                "client_request_id": "test-stale-request",
+                "status": "ok",
+                "card_ids": [],
+                "title": "stale",
+                "images_dir": str(SETTINGS.reports_dir / ok_id / "images"),
+                "result_path": str(SETTINGS.reports_dir / ok_id / "missing.html"),
+            }
+        )
+        client = TestClient(app)
+        stale = client.get(f"/api/boards/reports/{ok_id}")
+        assert stale.status_code == 200
+        assert stale.json()["status"] == "error"
+        assert stale.json()["download_url"] is None
+        assert STORE.get_report(ok_id)["status"] == "error"
+        STORE.delete_report(ok_id)
+    finally:
+        STORE.delete_report(report_id)
+
+
+def test_invalid_report_requests_do_not_consume_rate_limit() -> None:
+    client = TestClient(app)
+    api_module._REPORT_RATE.clear()
+    for _ in range(6):
+        response = client.post(
+            "/api/boards/reports",
+            json={"card_ids": ["does-not-exist"], "client_request_id": None},
+        )
+        assert response.status_code == 404
+    assert not api_module._REPORT_RATE.get("testclient")
+
+    card_id = STORE.add_card(_sample_cards()[0])
+    try:
+        response = client.post("/api/boards/reports", json={"card_ids": [card_id]})
+        assert response.status_code == 202
+    finally:
+        STORE.delete_card(card_id)
+        api_module._REPORT_RATE.clear()
 
 
 def test_report_request_bounds_and_store_schema() -> None:
@@ -337,6 +413,30 @@ def _wait_report(client: TestClient, report_id: str, timeout: float = 10.0) -> d
             return job
         time.sleep(0.1)
     raise AssertionError(f"report did not finish: {report_id}")
+
+
+def test_concurrent_same_request_id_returns_one_job() -> None:
+    card_id = STORE.add_card(_sample_cards()[0])
+    request_id = f"concurrent-{uuid.uuid4().hex}"
+    barrier = threading.Barrier(2)
+
+    def submit():
+        client = TestClient(app)
+        barrier.wait()
+        return client.post(
+            "/api/boards/reports",
+            json={"card_ids": [card_id], "client_request_id": request_id},
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(lambda _: submit(), range(2)))
+        assert all(response.status_code == 202 for response in responses)
+        assert len({response.json()["report_id"] for response in responses}) == 1
+    finally:
+        STORE.delete_card(card_id)
+        STORE.execute("DELETE FROM reports WHERE client_request_id = ?", (request_id,))
+        api_module._REPORT_RATE.clear()
 
 
 def test_board_export_and_async_report_routes() -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -49,7 +50,17 @@ _REPORT_RATE_WINDOW = 60.0
 def _check_report_rate(client_host: str) -> None:
     now = time.monotonic()
     with _REPORT_RATE_LOCK:
-        recent = [stamp for stamp in _REPORT_RATE.get(client_host, []) if now - stamp < _REPORT_RATE_WINDOW]
+        # Drop empty/expired buckets so a long-running process does not retain
+        # one entry per client address forever.
+        for key in list(_REPORT_RATE):
+            recent = [
+                stamp for stamp in _REPORT_RATE[key] if now - stamp < _REPORT_RATE_WINDOW
+            ]
+            if recent:
+                _REPORT_RATE[key] = recent
+            else:
+                _REPORT_RATE.pop(key, None)
+        recent = _REPORT_RATE.get(client_host, [])
         if len(recent) >= _REPORT_RATE_LIMIT:
             raise HTTPException(429, "报告生成请求过于频繁，请稍后再试")
         recent.append(now)
@@ -766,7 +777,19 @@ def export_card(card_id: str) -> PlainTextResponse:
     )
 
 
+def _ensure_report_artifact(report: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An ok report whose file was cleaned up is no longer usable."""
+    if not report or report.get("status") != "ok":
+        return report
+    path = Path(str(report.get("result_path") or ""))
+    if path.is_file():
+        return report
+    STORE.expire_report(str(report.get("report_id") or ""))
+    return STORE.get_report(str(report.get("report_id") or "")) or report
+
+
 def _report_out(report: dict[str, Any]) -> dict[str, Any]:
+    report = _ensure_report_artifact(report) or report
     status = str(report.get("status") or "queued")
     progress = {
         "queued": "排队中",
@@ -803,16 +826,7 @@ def create_board_report(
     if request.client_request_id:
         existing = STORE.get_report_by_request_id(request.client_request_id)
         if existing is not None:
-            result_path = Path(str(existing.get("result_path") or ""))
-            if existing.get("status") == "ok" and not result_path.is_file():
-                STORE.update_report(
-                    existing["report_id"],
-                    status="error",
-                    error="报告文件已过期，请重新生成",
-                )
-                existing = STORE.get_report(existing["report_id"]) or existing
             return _report_out(existing)
-    _check_report_rate(http_request.client.host if http_request.client else "local")
     # Initialize state before creating the row: get_state() also marks stale
     # queued/running reports as interrupted on first use.
     state = get_state()
@@ -832,29 +846,50 @@ def create_board_report(
     if unknown_images:
         raise HTTPException(422, "图片 key 必须属于所选看板卡片")
 
+    validated_images: list[tuple[str, bytes]] = []
+    for card_id, data_url in request.images.items():
+        canonical = validate_png_data_url(data_url)
+        if canonical is None:
+            raise HTTPException(422, "图表截图必须是有效 PNG")
+        validated_images.append((card_id, base64.b64decode(canonical[len(PNG_PREFIX) :])))
+
+    # Invalid cards/images must not consume the high-cost-operation quota.
+    _check_report_rate(http_request.client.host if http_request.client else "local")
+
     report_id = uuid4().hex[:12]
     report_dir = SETTINGS.reports_dir / report_id
     images_dir = report_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     try:
-        for card_id, data_url in request.images.items():
-            canonical = validate_png_data_url(data_url)
-            if canonical is None:
-                raise HTTPException(422, "图表截图必须是有效 PNG")
-            raw = base64.b64decode(canonical[len(PNG_PREFIX) :])
+        for card_id, raw in validated_images:
             (images_dir / f"{card_id}.png").write_bytes(raw)
-        STORE.create_report(
-            {
-                "report_id": report_id,
-                "client_request_id": request.client_request_id,
-                "status": "queued",
-                "card_ids": ordered_ids,
-                "title": (request.title or "").strip() or "运营数据分析综合报告",
-                "subtitle": (request.subtitle or "").strip() or "专项经营复盘与策略优化",
-                "scenario": (request.scenario or "").strip() or "经营汇报、专题复盘、策略评审",
-                "images_dir": str(images_dir),
-            }
-        )
+        try:
+            STORE.create_report(
+                {
+                    "report_id": report_id,
+                    "client_request_id": request.client_request_id,
+                    "status": "queued",
+                    "card_ids": ordered_ids,
+                    "title": (request.title or "").strip() or "运营数据分析综合报告",
+                    "subtitle": (request.subtitle or "").strip() or "专项经营复盘与策略优化",
+                    "scenario": (request.scenario or "").strip() or "经营汇报、专题复盘、策略评审",
+                    "images_dir": str(images_dir),
+                }
+            )
+        except sqlite3.IntegrityError:
+            # Concurrent submission with the same idempotency key: the first
+            # writer wins; this request reuses its task.
+            existing = (
+                STORE.get_report_by_request_id(request.client_request_id)
+                if request.client_request_id
+                else None
+            )
+            if existing is None:
+                raise HTTPException(409, "报告任务提交冲突，请重试")
+            import shutil
+
+            shutil.rmtree(report_dir, ignore_errors=True)
+            return _report_out(existing)
     except Exception:
         import shutil
 
@@ -888,8 +923,7 @@ def cancel_board_report(report_id: str) -> dict[str, Any]:
     report = STORE.get_report(report_id)
     if report is None:
         raise HTTPException(404, "报告不存在")
-    if report.get("status") in {"queued", "running"}:
-        STORE.update_report(report_id, status="cancelled", error="用户已取消报告生成")
+    if STORE.cancel_report(report_id):
         STORE.audit("", "report_cancelled", report_id)
     return _report_out(STORE.get_report(report_id) or report)
 
@@ -905,8 +939,9 @@ def download_board_report(report_id: str) -> FileResponse:
     report = STORE.get_report(report_id)
     if report is None:
         raise HTTPException(404, "报告不存在")
+    report = _ensure_report_artifact(report) or report
     if report.get("status") != "ok":
-        raise HTTPException(409, "报告尚未生成完成")
+        raise HTTPException(409, "报告尚未生成完成或已过期")
     result_path = Path(str(report.get("result_path") or ""))
     try:
         resolved = result_path.resolve()

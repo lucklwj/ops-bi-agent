@@ -93,6 +93,7 @@ function makeCard(cardId: string, title: string): BoardCard {
 describe("BoardPage multi-select & exports", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.history.replaceState(null, "", "/");
     HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
       this.open = true;
     });
@@ -181,5 +182,36 @@ describe("BoardPage multi-select & exports", () => {
         "/api/boards/reports/report_1/download",
       );
     });
+
+    // A completed report can be regenerated with a new title without closing
+    // and reopening the dialog.
+    await user.clear(titleInput);
+    await user.type(titleInput, "9月迭代报告");
+    await user.click(screen.getByRole("button", { name: "重新生成并下载" }));
+    await waitFor(() => {
+      expect(mockCreateReportJob).toHaveBeenCalledTimes(2);
+    });
+    expect(mockCreateReportJob).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "9月迭代报告" }),
+    );
+  });
+
+  it("removes a deleted card from the report selection and URL", async () => {
+    const user = userEvent.setup();
+    render(<BoardPage />);
+    await screen.findByText("各战区成交额");
+
+    await user.click(screen.getByLabelText("选择看板「各战区成交额」纳入综合报告"));
+    await user.click(screen.getByLabelText("选择看板「城市逾期率」纳入综合报告"));
+    expect(screen.getByRole("button", { name: /生成综合报告（2）/ })).toBeEnabled();
+
+    const deleteButtons = screen.getAllByRole("button", { name: "删除" });
+    await user.click(deleteButtons[0]);
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /生成综合报告（1）/ })).toBeVisible();
+    });
+    expect(window.location.search).not.toContain("card_a");
   });
 });

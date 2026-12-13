@@ -73,10 +73,14 @@ export default function BoardPage() {
   const [reportJob, setReportJob] = useState<ReportJob | null>(null);
   const [reportError, setReportError] = useState("");
   const [captureProgress, setCaptureProgress] = useState("");
+  const [pollNonce, setPollNonce] = useState(0);
+  const [pollExhausted, setPollExhausted] = useState(false);
   const captureRefs = useRef<Record<string, ChartCapture | null>>({});
   const downloadedReport = useRef<string | null>(null);
+  const pollFailures = useRef(0);
 
   const validSelectedIds = selectedIds.filter((id) => cards.some((card) => card.card_id === id));
+  const selectionKey = validSelectedIds.join(",");
   const selectableCount = Math.min(cards.length, MAX_REPORT_CARDS);
   const allSelected = selectableCount > 0 && validSelectedIds.length === selectableCount;
   const reportActive =
@@ -87,7 +91,7 @@ export default function BoardPage() {
     if (reportActive) return;
     setSelectedIds((prev) => {
       if (prev.includes(cardId)) return prev.filter((id) => id !== cardId);
-      if (prev.length >= MAX_REPORT_CARDS) {
+      if (validSelectedIds.length >= MAX_REPORT_CARDS) {
         setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
         return prev;
       }
@@ -134,6 +138,8 @@ export default function BoardPage() {
     }
     setReportError("");
     setReportJob(null);
+    setPollExhausted(false);
+    pollFailures.current = 0;
     downloadedReport.current = null;
     try {
       const images: Record<string, string> = {};
@@ -181,22 +187,41 @@ export default function BoardPage() {
   useEffect(() => {
     if (!reportJob || TERMINAL_REPORT_STATUSES.has(reportJob.status)) return;
     let cancelled = false;
+    const delay = Math.min(1200 * 2 ** Math.min(pollFailures.current, 2), 5000);
     const timer = setTimeout(async () => {
       try {
         const job = await getReportJob(reportJob.report_id);
         if (!cancelled) {
+          pollFailures.current = 0;
+          setPollExhausted(false);
+          setReportError("");
           setReportJob(job);
           if (job.status === "error") setReportError(job.error || "报告生成失败");
         }
       } catch (error) {
-        if (!cancelled) setReportError(normalizeError(error).userMessage);
+        if (cancelled) return;
+        pollFailures.current += 1;
+        if (pollFailures.current <= 3) {
+          setReportError("状态查询失败，正在重试…");
+          setPollNonce((value) => value + 1);
+        } else {
+          setPollExhausted(true);
+          setReportError(normalizeError(error).userMessage);
+        }
       }
-    }, 1200);
+    }, delay);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [reportJob]);
+  }, [reportJob, pollNonce]);
+
+  const retryReportPolling = () => {
+    pollFailures.current = 0;
+    setPollExhausted(false);
+    setReportError("");
+    setPollNonce((value) => value + 1);
+  };
 
   useEffect(() => {
     if (
@@ -241,10 +266,11 @@ export default function BoardPage() {
   useEffect(() => {
     if (state !== "ready") return;
     const url = new URL(window.location.href);
-    if (selectedIds.length) url.searchParams.set("cards", selectedIds.join(","));
+    const activeIds = selectionKey ? selectionKey.split(",") : [];
+    if (activeIds.length) url.searchParams.set("cards", activeIds.join(","));
     else url.searchParams.delete("cards");
     window.history.replaceState(null, "", url);
-  }, [selectedIds, state]);
+  }, [selectionKey, state]);
 
   useEffect(() => {
     if (!toast) return;
@@ -281,6 +307,7 @@ export default function BoardPage() {
     if (!pendingDelete) return;
     try {
       await deleteCard(pendingDelete.card_id);
+      setSelectedIds((current) => current.filter((id) => id !== pendingDelete.card_id));
       setCards((current) => current.filter((item) => item.card_id !== pendingDelete.card_id));
       setToast("已删除卡片");
     } catch (deleteError) {
@@ -439,11 +466,14 @@ export default function BoardPage() {
               onClick={() => void generateReport()}
               disabled={
                 validSelectedIds.length === 0 ||
-                reportActive ||
-                Boolean(reportJob && reportJob.status === "ok")
+                reportActive
               }
             >
-              {reportActive ? "报告生成中…" : "生成并下载报告"}
+              {reportActive
+                ? "报告生成中…"
+                : reportJob?.status === "ok"
+                  ? "重新生成并下载"
+                  : "生成并下载报告"}
             </Button>
           </>
         }
@@ -467,6 +497,11 @@ export default function BoardPage() {
               <p className="text-muted">尚未提交；提交后可关闭窗口，任务会继续执行。</p>
             )}
             {reportError ? <p className="mt-1 text-warning">{reportError}</p> : null}
+            {pollExhausted && reportActive ? (
+              <Button className="mt-2" onClick={retryReportPolling}>
+                重新查询状态
+              </Button>
+            ) : null}
             {reportJob?.error && reportJob.status !== "ok" ? (
               <p className="mt-1 text-warning">{reportJob.error}</p>
             ) : null}

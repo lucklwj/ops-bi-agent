@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .config import SETTINGS
+from .config import SETTINGS, Settings
 from .llm import MockLLM
 from .models import ReportSynthesis
 from .report import PNG_PREFIX, render_board_report_html, validate_png_data_url
@@ -111,10 +111,14 @@ def _missing_image_warnings(cards: list[dict[str, Any]], images: dict[str, str])
 
 
 def _synthesize(
-    cards: list[dict[str, Any]], title: str, llm: Any
+    cards: list[dict[str, Any]],
+    title: str,
+    llm: Any,
+    settings: Settings | None = None,
 ) -> tuple[ReportSynthesis, str, int, int, int]:
     started = time.perf_counter()
-    strict = SETTINGS.data_egress == "strict"
+    effective = settings or getattr(llm, "settings", SETTINGS)
+    strict = effective.data_egress == "strict"
     if strict:
         # Do not send any card values to a remote model in strict egress mode.
         reply = MockLLM().write_report(cards, title)
@@ -160,10 +164,12 @@ def _synthesize(
 
 
 def process_report_job(report_id: str, llm: Any) -> None:
-    job = STORE.get_report(report_id)
-    if job is None or job.get("status") != "queued":
+    # Atomic transition queued -> running: a cancel that already landed wins.
+    if not STORE.start_report(report_id):
         return
-    STORE.update_report(report_id, status="running", error=None)
+    job = STORE.get_report(report_id)
+    if job is None:
+        return
     started = time.perf_counter()
     try:
         card_ids = job.get("card_ids") or []
@@ -179,7 +185,10 @@ def process_report_job(report_id: str, llm: Any) -> None:
             raise ValueError("report image directory is missing")
         images = image_data_urls(images_dir)
         synthesis, model, tokens_in, tokens_out, latency = _synthesize(
-            cards, str(job.get("title") or "运营数据分析综合报告"), llm
+            cards,
+            str(job.get("title") or "运营数据分析综合报告"),
+            llm,
+            getattr(llm, "settings", SETTINGS),
         )
         # A cancel may arrive while the model is thinking; never publish after it.
         current = STORE.get_report(report_id)
@@ -215,12 +224,8 @@ def process_report_job(report_id: str, llm: Any) -> None:
         temp_path.write_text(html_doc, encoding="utf-8")
         temp_path.replace(result_path)
 
-        current = STORE.get_report(report_id)
-        if current is None or current.get("status") == "cancelled":
-            return
-        STORE.update_report(
+        published = STORE.complete_report(
             report_id,
-            status="ok",
             result_path=str(result_path),
             model=model,
             tokens_in=tokens_in,
@@ -228,17 +233,21 @@ def process_report_job(report_id: str, llm: Any) -> None:
             latency_ms=int((time.perf_counter() - started) * 1000),
             error=None,
         )
+        if not published:
+            # Cancelled between rendering and publication; do not leave an
+            # unreachable artifact behind.
+            try:
+                result_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
         STORE.audit("", "report_ok", f"{report_id} cards={len(cards)} model={model}")
     except Exception as exc:  # noqa: BLE001 - job state carries the recoverable failure
         LOG.exception("report job failed: %s", report_id)
-        current = STORE.get_report(report_id)
-        if current is not None and current.get("status") == "cancelled":
-            return
-        STORE.update_report(
+        STORE.fail_report(
             report_id,
-            status="error",
-            error=f"报告生成失败：{type(exc).__name__}",
-            latency_ms=int((time.perf_counter() - started) * 1000),
+            f"报告生成失败：{type(exc).__name__}",
+            int((time.perf_counter() - started) * 1000),
         )
         STORE.audit("", "report_error", f"{report_id} {type(exc).__name__}")
 

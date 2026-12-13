@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import ROUTER, get_state
 from .config import SETTINGS
+from .report_service import REPORT_EXECUTOR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 LOG = logging.getLogger("bi")
@@ -42,8 +43,13 @@ async def lifespan(_: FastAPI):
     state = get_state()
     ready = [meta.id for meta in state.registry.list() if meta.ready]
     LOG.info("datasets ready: %s | llm=%s", ", ".join(ready) or "none", state.llm_fallback_reason or type(state.llm).__name__)
-    yield
-    state.close()
+    try:
+        yield
+    finally:
+        state.close()
+        # Do not leave queued report jobs or non-daemon workers behind on
+        # shutdown; in-flight LLM calls are bounded by llm_timeout.
+        REPORT_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
 
 app = FastAPI(title="运营对话式自助 BI 助手", version="0.3.0", lifespan=lifespan)

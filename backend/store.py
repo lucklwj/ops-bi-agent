@@ -147,6 +147,14 @@ class Store:
             self._conn.commit()
             return rows
 
+    def execute_rowcount(self, sql: str, params: tuple = ()) -> int:
+        """Execute a mutation and return affected rows (for conditional transitions)."""
+        with self._lock:
+            cursor = self._conn.execute(sql, params)
+            count = cursor.rowcount
+            self._conn.commit()
+            return count
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -424,6 +432,46 @@ class Store:
             f"UPDATE reports SET {assignments} WHERE report_id = ?",
             (*fields.values(), report_id),
         )
+
+    def start_report(self, report_id: str) -> bool:
+        return self.execute_rowcount(
+            "UPDATE reports SET status = 'running', error = NULL, updated_at = ? "
+            "WHERE report_id = ? AND status = 'queued'",
+            (_now(), report_id),
+        ) > 0
+
+    def complete_report(self, report_id: str, **fields: Any) -> bool:
+        """Publish a finished report only if it is still running (cancel wins)."""
+        fields.pop("status", None)
+        fields.pop("updated_at", None)
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        return self.execute_rowcount(
+            f"UPDATE reports SET status = 'ok', {assignments} "
+            "WHERE report_id = ? AND status = 'running'",
+            (*fields.values(), report_id),
+        ) > 0
+
+    def fail_report(self, report_id: str, error: str, latency_ms: int | None = None) -> bool:
+        return self.execute_rowcount(
+            "UPDATE reports SET status = 'error', error = ?, latency_ms = COALESCE(?, latency_ms), "
+            "updated_at = ? WHERE report_id = ? AND status = 'running'",
+            (error, latency_ms, _now(), report_id),
+        ) > 0
+
+    def cancel_report(self, report_id: str) -> bool:
+        return self.execute_rowcount(
+            "UPDATE reports SET status = 'cancelled', error = ?, updated_at = ? "
+            "WHERE report_id = ? AND status IN ('queued','running')",
+            ("用户已取消报告生成", _now(), report_id),
+        ) > 0
+
+    def expire_report(self, report_id: str) -> bool:
+        return self.execute_rowcount(
+            "UPDATE reports SET status = 'error', error = ?, updated_at = ? "
+            "WHERE report_id = ? AND status = 'ok'",
+            ("报告文件已过期，请重新生成", _now(), report_id),
+        ) > 0
 
     def interrupt_stale_reports(self) -> int:
         rows = self.execute(
