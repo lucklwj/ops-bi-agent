@@ -1,0 +1,30 @@
+# veFaaS packaging excludes: never ship secrets, local data or frontend/node_modules.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+data/
+frontend/
+tests/
+docs/
+screens/
+logs/
+.git/
+.gitignore
+.vefaas/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.sqlite3
+*.duckdb
+*.parquet
+node_modules/
+.next/
+test-results/
+playwright-report/
+*.log
+AI Agent 产品上线部署手册(1).md
+AI产品Vibe Coding通用前端技术栈手册(1).md
+AI产品Vibe Coding通用技术栈手册(1).md

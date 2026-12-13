@@ -27,12 +27,14 @@ const mockDownloadReportArtifact = vi.fn<
 
 vi.mock("@/lib/api/client", () => ({
   getBoards: () => mockGetBoards(),
+  getHealth: vi.fn().mockResolvedValue({ upload_mode: "direct" }),
   deleteCard: vi.fn().mockResolvedValue({ status: "ok" }),
   refreshCard: vi.fn(),
   downloadCardHtml: (cardId: string, image?: string | null) => mockDownloadCardHtml(cardId, image),
   createReportJob: (payload: unknown) => mockCreateReportJob(payload),
   getReportJob: vi.fn(),
   cancelReportJob: vi.fn(),
+  presignReportImages: vi.fn(),
   downloadReportArtifact: (url: string) => mockDownloadReportArtifact(url),
 }));
 

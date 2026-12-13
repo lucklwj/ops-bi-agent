@@ -55,8 +55,45 @@ export interface LlmMode {
 
 export interface HealthPayload {
   status: string;
+  env?: string;
+  auth_required?: boolean;
+  storage?: string;
+  upload_mode?: "direct" | "presigned";
   llm: LlmMode;
   datasets: Array<{ id: string; ready: boolean; rows: number }>;
+}
+
+export interface AuthUser {
+  user_id: string;
+  expires_at: number | null;
+}
+
+export interface PresignPayload {
+  upload_id: string;
+  key: string;
+  url: string;
+  headers: Record<string, string>;
+  expires_at: number;
+}
+
+export interface UploadJobPayload {
+  upload_id: string;
+  status: "pending" | "processing" | "ok" | "error";
+  filename: string | null;
+  dataset: Dataset | null;
+  error: string | null;
+}
+
+export interface ReportImageTarget {
+  card_id: string;
+  key: string;
+  url: string;
+  headers: Record<string, string>;
+}
+
+export interface ReportImagePresignPayload {
+  draft_id: string;
+  images: ReportImageTarget[];
 }
 
 export interface DatasetListPayload {
@@ -231,6 +268,7 @@ export interface BoardReportRequest {
   subtitle?: string;
   scenario?: string;
   images?: Record<string, string>;
+  image_keys?: Record<string, string>;
   client_request_id?: string;
 }
 

@@ -10,12 +10,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .bootstrap import ensure_runtime
 from .config import SETTINGS
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
 REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
+UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -24,6 +26,7 @@ CREATE TABLE IF NOT EXISTS schema_version (
 );
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    owner_id TEXT DEFAULT 'local',
     dataset_id TEXT NOT NULL,
     dataset_name TEXT,
     kind TEXT,
@@ -69,6 +72,7 @@ CREATE TABLE IF NOT EXISTS turn_stage (
 );
 CREATE TABLE IF NOT EXISTS boards (
     card_id TEXT PRIMARY KEY,
+    owner_id TEXT DEFAULT 'local',
     title TEXT,
     dataset_id TEXT,
     dataset_name TEXT,
@@ -88,6 +92,7 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 CREATE TABLE IF NOT EXISTS reports (
     report_id TEXT PRIMARY KEY,
+    owner_id TEXT DEFAULT 'local',
     client_request_id TEXT,
     status TEXT CHECK (status IN ('queued','running','ok','error','cancelled','interrupted')),
     card_ids TEXT,
@@ -104,8 +109,17 @@ CREATE TABLE IF NOT EXISTS reports (
     created_at TEXT,
     updated_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_request_id
-    ON reports(client_request_id) WHERE client_request_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS uploads (
+    upload_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    filename TEXT,
+    object_key TEXT,
+    status TEXT CHECK (status IN ('pending','processing','ok','error')),
+    dataset_id TEXT,
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
 """
 
 
@@ -131,9 +145,29 @@ class Store:
         for column in ("last_spec", "analysis_context", "updated_at"):
             if column not in session_columns:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
+        if "owner_id" not in session_columns:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN owner_id TEXT DEFAULT 'local'")
+        self._conn.execute("UPDATE sessions SET owner_id = 'local' WHERE owner_id IS NULL")
+        board_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(boards)")}
+        if "owner_id" not in board_columns:
+            self._conn.execute("ALTER TABLE boards ADD COLUMN owner_id TEXT DEFAULT 'local'")
+        self._conn.execute("UPDATE boards SET owner_id = 'local' WHERE owner_id IS NULL")
+        report_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(reports)")}
+        if "owner_id" not in report_columns:
+            self._conn.execute("ALTER TABLE reports ADD COLUMN owner_id TEXT DEFAULT 'local'")
+        self._conn.execute("UPDATE reports SET owner_id = 'local' WHERE owner_id IS NULL")
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
+        self._conn.execute("DROP INDEX IF EXISTS idx_reports_request_id")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_owner_request "
+            "ON reports(owner_id, client_request_id) WHERE client_request_id IS NOT NULL"
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_owner ON reports(owner_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_id)")
         self._conn.execute(
             "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
             (SCHEMA_VERSION, _now()),
@@ -160,19 +194,31 @@ class Store:
             self._conn.close()
 
     # -- sessions --------------------------------------------------------
-    def add_session(self, dataset_id: str, dataset_name: str, kind: str) -> str:
+    def add_session(self, dataset_id: str, dataset_name: str, kind: str, owner_id: str = "local") -> str:
         session_id = uuid.uuid4().hex[:12]
         now = _now()
         self.execute(
-            "INSERT INTO sessions (session_id, dataset_id, dataset_name, kind, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, dataset_id, dataset_name, kind, now, now),
+            "INSERT INTO sessions (session_id, owner_id, dataset_id, dataset_name, kind, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_id, owner_id, dataset_id, dataset_name, kind, now, now),
         )
         return session_id
 
-    def get_session(self, session_id: str) -> dict[str, Any] | None:
-        rows = self.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,))
+    def get_session(self, session_id: str, owner_id: str = "local") -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM sessions WHERE session_id = ? AND owner_id = ?",
+            (session_id, owner_id),
+        )
         return dict(rows[0]) if rows else None
+
+    def delete_session(self, session_id: str, owner_id: str | None = None) -> None:
+        if owner_id is None:
+            self.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        else:
+            self.execute(
+                "DELETE FROM sessions WHERE session_id = ? AND owner_id = ?",
+                (session_id, owner_id),
+            )
 
     def update_session_spec(self, session_id: str, spec_json: str) -> None:
         self.execute(
@@ -245,8 +291,15 @@ class Store:
         assignments = ", ".join(f"{key} = ?" for key in fields)
         self.execute(f"UPDATE turns SET {assignments} WHERE turn_id = ?", (*fields.values(), turn_id))
 
-    def get_turn(self, turn_id: str) -> dict[str, Any] | None:
-        rows = self.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,))
+    def get_turn(self, turn_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+        if owner_id is None:
+            rows = self.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,))
+        else:
+            rows = self.execute(
+                "SELECT t.* FROM turns t JOIN sessions s ON s.session_id = t.session_id "
+                "WHERE t.turn_id = ? AND s.owner_id = ?",
+                (turn_id, owner_id),
+            )
         if not rows:
             return None
         record = dict(rows[0])
@@ -297,10 +350,11 @@ class Store:
         )
 
     # -- boards ----------------------------------------------------------
-    def add_card(self, payload: dict[str, Any]) -> str:
+    def add_card(self, payload: dict[str, Any], owner_id: str = "local") -> str:
         card_id = uuid.uuid4().hex[:10]
         columns = [
             "card_id",
+            "owner_id",
             "title",
             "dataset_id",
             "dataset_name",
@@ -313,6 +367,7 @@ class Store:
         ]
         row = {
             "card_id": card_id,
+            "owner_id": owner_id,
             "title": payload.get("title") or "未命名图表",
             "dataset_id": payload.get("dataset_id"),
             "dataset_name": payload.get("dataset_name"),
@@ -350,12 +405,16 @@ class Store:
             (*encoded.values(), card_id),
         )
 
-    def list_cards(self) -> list[dict[str, Any]]:
-        rows = self.execute("SELECT * FROM boards ORDER BY created_at DESC")
+    def list_cards(self, owner_id: str = "local") -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM boards WHERE owner_id = ? ORDER BY created_at DESC", (owner_id,)
+        )
         return [self._decode_card(dict(row)) for row in rows]
 
-    def get_card(self, card_id: str) -> dict[str, Any] | None:
-        rows = self.execute("SELECT * FROM boards WHERE card_id = ?", (card_id,))
+    def get_card(self, card_id: str, owner_id: str = "local") -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM boards WHERE card_id = ? AND owner_id = ?", (card_id, owner_id)
+        )
         return self._decode_card(dict(rows[0])) if rows else None
 
     # -- reports ---------------------------------------------------------
@@ -372,6 +431,7 @@ class Store:
             payload["card_ids"] = json.dumps(payload.get("card_ids") or [], ensure_ascii=False)
         columns = [
             "report_id",
+            "owner_id",
             "client_request_id",
             "status",
             "card_ids",
@@ -388,15 +448,21 @@ class Store:
             "created_at",
             "updated_at",
         ]
-        values = [payload.get(column) for column in columns]
+        values = [payload.get(column, "local" if column == "owner_id" else None) for column in columns]
         self.execute(
             f"INSERT INTO reports ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
             tuple(values),
         )
         return str(payload["report_id"])
 
-    def get_report(self, report_id: str) -> dict[str, Any] | None:
-        rows = self.execute("SELECT * FROM reports WHERE report_id = ?", (report_id,))
+    def get_report(self, report_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+        if owner_id is None:
+            rows = self.execute("SELECT * FROM reports WHERE report_id = ?", (report_id,))
+        else:
+            rows = self.execute(
+                "SELECT * FROM reports WHERE report_id = ? AND owner_id = ?",
+                (report_id, owner_id),
+            )
         if not rows:
             return None
         record = dict(rows[0])
@@ -407,10 +473,18 @@ class Store:
                 pass
         return record
 
-    def get_report_by_request_id(self, client_request_id: str) -> dict[str, Any] | None:
-        rows = self.execute(
-            "SELECT * FROM reports WHERE client_request_id = ?", (client_request_id,)
-        )
+    def get_report_by_request_id(
+        self, client_request_id: str, owner_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if owner_id is None:
+            rows = self.execute(
+                "SELECT * FROM reports WHERE client_request_id = ?", (client_request_id,)
+            )
+        else:
+            rows = self.execute(
+                "SELECT * FROM reports WHERE client_request_id = ? AND owner_id = ?",
+                (client_request_id, owner_id),
+            )
         if not rows:
             return None
         record = dict(rows[0])
@@ -490,8 +564,52 @@ class Store:
     def delete_report(self, report_id: str) -> None:
         self.execute("DELETE FROM reports WHERE report_id = ?", (report_id,))
 
-    def delete_card(self, card_id: str) -> None:
-        self.execute("DELETE FROM boards WHERE card_id = ?", (card_id,))
+    def delete_card(self, card_id: str, owner_id: str = "local") -> None:
+        self.execute(
+            "DELETE FROM boards WHERE card_id = ? AND owner_id = ?", (card_id, owner_id)
+        )
+
+    # -- uploads ---------------------------------------------------------
+    def register_upload(
+        self,
+        upload_id: str,
+        owner_id: str,
+        filename: str,
+        object_key: str,
+        *,
+        status: str = "pending",
+        dataset_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        if status not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid upload status: {status!r}")
+        now = _now()
+        self.execute(
+            "INSERT OR REPLACE INTO uploads "
+            "(upload_id, owner_id, filename, object_key, status, dataset_id, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (upload_id, owner_id, filename, object_key, status, dataset_id, error, now, now),
+        )
+
+    def update_upload(self, upload_id: str, **fields: Any) -> None:
+        if "status" in fields and fields["status"] not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid upload status: {fields['status']!r}")
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.execute(
+            f"UPDATE uploads SET {assignments} WHERE upload_id = ?",
+            (*fields.values(), upload_id),
+        )
+
+    def get_upload(self, upload_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
+        if owner_id is None:
+            rows = self.execute("SELECT * FROM uploads WHERE upload_id = ?", (upload_id,))
+        else:
+            rows = self.execute(
+                "SELECT * FROM uploads WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+        return dict(rows[0]) if rows else None
 
     @staticmethod
     def _decode_card(record: dict[str, Any]) -> dict[str, Any]:
@@ -504,13 +622,21 @@ class Store:
         return record
 
     # -- monitor ---------------------------------------------------------
-    def monitor_summary(self, days: int = 7) -> dict[str, Any]:
+    def monitor_summary(self, days: int = 7, owner_id: str | None = None) -> dict[str, Any]:
         since = f"-{max(days, 1)} days"
-        turns = self.execute(
-            "SELECT status, repairs, latency_ms, tokens_in, tokens_out, created_at FROM turns "
-            "WHERE datetime(created_at) >= datetime('now', ?)",
-            (since,),
-        )
+        if owner_id is None:
+            turns = self.execute(
+                "SELECT status, repairs, latency_ms, tokens_in, tokens_out, created_at FROM turns "
+                "WHERE datetime(created_at) >= datetime('now', ?)",
+                (since,),
+            )
+        else:
+            turns = self.execute(
+                "SELECT t.status, t.repairs, t.latency_ms, t.tokens_in, t.tokens_out, t.created_at "
+                "FROM turns t JOIN sessions s ON s.session_id = t.session_id "
+                "WHERE s.owner_id = ? AND datetime(t.created_at) >= datetime('now', ?)",
+                (owner_id, since),
+            )
         rows = [dict(row) for row in turns]
         latencies = sorted(row["latency_ms"] or 0 for row in rows)
         total = len(rows)
@@ -524,11 +650,19 @@ class Store:
         repaired = [row for row in rows if (row["repairs"] or 0) > 0]
         healed = [row for row in repaired if row["status"] == "ok"]
 
-        stages = self.execute(
-            "SELECT stage, latency_ms, outcome, error_code, ts FROM turn_stage "
-            "WHERE datetime(ts) >= datetime('now', ?)",
-            (since,),
-        )
+        if owner_id is None:
+            stages = self.execute(
+                "SELECT stage, latency_ms, outcome, error_code, ts FROM turn_stage "
+                "WHERE datetime(ts) >= datetime('now', ?)",
+                (since,),
+            )
+        else:
+            stages = self.execute(
+                "SELECT st.stage, st.latency_ms, st.outcome, st.error_code, st.ts FROM turn_stage st "
+                "JOIN sessions s ON s.session_id = st.session_id "
+                "WHERE s.owner_id = ? AND datetime(st.ts) >= datetime('now', ?)",
+                (owner_id, since),
+            )
         stage_rows = [dict(row) for row in stages]
         by_stage: dict[str, list[int]] = {}
         for row in stage_rows:
@@ -555,6 +689,23 @@ class Store:
             bucket["tokens_out"] += row["tokens_out"] or 0
 
         ok_turns = sum(1 for row in rows if row["status"] == "ok")
+        if owner_id is None:
+            recent = self.execute(
+                "SELECT turn_id, question, status, error, created_at FROM turns "
+                "WHERE status IN ('error', 'interrupted') "
+                "AND datetime(created_at) >= datetime('now', ?) "
+                "ORDER BY created_at DESC LIMIT 10",
+                (since,),
+            )
+        else:
+            recent = self.execute(
+                "SELECT t.turn_id, t.question, t.status, t.error, t.created_at FROM turns t "
+                "JOIN sessions s ON s.session_id = t.session_id "
+                "WHERE s.owner_id = ? AND t.status IN ('error', 'interrupted') "
+                "AND datetime(t.created_at) >= datetime('now', ?) "
+                "ORDER BY t.created_at DESC LIMIT 10",
+                (owner_id, since),
+            )
         return {
             "range_days": days,
             "total_turns": total,
@@ -569,17 +720,10 @@ class Store:
             "stage_latency": stage_latency,
             "errors": dict(sorted(errors.items(), key=lambda item: item[1], reverse=True)[:8]),
             "daily": dict(sorted(daily.items())),
-            "recent_failures": [
-                dict(row)
-                for row in self.execute(
-                    "SELECT turn_id, question, status, error, created_at FROM turns "
-                    "WHERE status IN ('error', 'interrupted') "
-                    "AND datetime(created_at) >= datetime('now', ?) "
-                    "ORDER BY created_at DESC LIMIT 10",
-                    (since,),
-                )
-            ],
+            "recent_failures": [dict(row) for row in recent],
         }
 
+
+ensure_runtime()
 
 STORE = Store()

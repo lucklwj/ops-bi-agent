@@ -20,7 +20,9 @@ import {
   downloadCardHtml,
   downloadReportArtifact,
   getBoards,
+  getHealth,
   getReportJob,
+  presignReportImages,
   refreshCard,
 } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
@@ -156,12 +158,32 @@ export default function BoardPage() {
         }
       }
       setCaptureProgress("正在提交报告任务");
+      const health = await getHealth();
+      const imageKeys: Record<string, string> = {};
+      if (health.upload_mode === "presigned" && Object.keys(images).length > 0) {
+        setCaptureProgress("正在上传报告图表");
+        const targets = await presignReportImages(Object.keys(images));
+        for (const target of targets.images) {
+          const source = images[target.card_id];
+          if (!source) continue;
+          const blob = await (await fetch(source)).blob();
+          const uploaded = await fetch(target.url, {
+            method: "PUT",
+            headers: target.headers,
+            body: blob,
+          });
+          if (!uploaded.ok) {
+            throw new Error(`图表上传失败：${uploaded.status}`);
+          }
+          imageKeys[target.card_id] = target.key;
+        }
+      }
       const job = await createReportJob({
         card_ids: validSelectedIds,
         title: reportTitle.trim() || "运营数据分析综合报告",
         subtitle: reportSubtitle.trim() || undefined,
         scenario: reportScenario.trim() || undefined,
-        images,
+        ...(health.upload_mode === "presigned" ? { image_keys: imageKeys } : { images }),
         client_request_id: newRequestId(),
       });
       setReportJob(job);

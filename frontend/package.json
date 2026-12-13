@@ -2,6 +2,9 @@
   "name": "ops-bi-frontend",
   "private": true,
   "version": "0.2.0",
+  "engines": {
+    "node": ">=20.9"
+  },
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build && node scripts/prepare-standalone.mjs",

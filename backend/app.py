@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -13,10 +14,15 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import ROUTER, get_state
+from .auth import current_owner
 from .config import SETTINGS
+from .observability import TRACE_ID, configure_logging, init_sentry
+from .persistence import start_backup, stop_backup
 from .report_service import REPORT_EXECUTOR
+from .upload_service import UPLOAD_EXECUTOR
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+configure_logging()
+init_sentry()
 LOG = logging.getLogger("bi")
 
 STATUS_CODES = {
@@ -41,32 +47,67 @@ def error_payload(code: str, message: str, details: dict | None = None) -> dict:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     state = get_state()
+    backup = start_backup()
     ready = [meta.id for meta in state.registry.list() if meta.ready]
     LOG.info("datasets ready: %s | llm=%s", ", ".join(ready) or "none", state.llm_fallback_reason or type(state.llm).__name__)
     try:
         yield
     finally:
+        stop_backup()
         state.close()
         # Do not leave queued report jobs or non-daemon workers behind on
         # shutdown; in-flight LLM calls are bounded by llm_timeout.
         REPORT_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+        UPLOAD_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+        _ = backup
 
 
-app = FastAPI(title="运营对话式自助 BI 助手", version="0.3.0", lifespan=lifespan)
+app = FastAPI(
+    title="运营对话式自助 BI 助手",
+    version="0.3.0",
+    lifespan=lifespan,
+    docs_url=None if SETTINGS.is_prod else "/docs",
+    redoc_url=None if SETTINGS.is_prod else "/redoc",
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-    ],
-    allow_credentials=False,
+    allow_origins=SETTINGS.allowed_origins,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.include_router(ROUTER)
+
+
+@app.middleware("http")
+async def trace_middleware(request: Request, call_next):
+    trace_id = uuid4().hex[:16]
+    TRACE_ID.set(trace_id)
+    request.state.trace_id = trace_id
+    response = await call_next(request)
+    response.headers["X-Trace-ID"] = trace_id
+    return response
+
+
+PUBLIC_API_PATHS = {"/api/health", "/api/auth/login", "/api/auth/logout"}
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api") and path not in PUBLIC_API_PATHS and request.method != "OPTIONS":
+        owner = current_owner(request.headers)
+        if owner is None:
+            trace_id = getattr(request.state, "trace_id", None) or uuid4().hex[:16]
+            return JSONResponse(
+                status_code=401,
+                content=error_payload("UNAUTHORIZED", "请先登录"),
+                headers={"X-Trace-ID": trace_id},
+            )
+        request.state.user_id = owner
+    else:
+        request.state.user_id = "local"
+    return await call_next(request)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -89,7 +130,14 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError) 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     # The stack goes to the server log only; the client gets a stable envelope.
     LOG.exception("unhandled error on %s %s", request.method, request.url.path)
-    return JSONResponse(status_code=500, content=error_payload("INTERNAL", "服务内部错误，请稍后重试"))
+    return JSONResponse(
+        status_code=500,
+        content=error_payload(
+            "INTERNAL",
+            "服务内部错误，请稍后重试",
+            {"trace_id": getattr(request.state, "trace_id", "-")},
+        ),
+    )
 
 
 @app.get("/", include_in_schema=False)

@@ -1,15 +1,19 @@
 import { AppError, errorFromResponse, normalizeError } from "@/lib/api/errors";
 import type {
+  AuthUser,
   BoardListPayload,
   BoardReportRequest,
   DatasetListPayload,
   HealthPayload,
   MonitorSummary,
+  PresignPayload,
   RefreshPayload,
+  ReportImagePresignPayload,
   ReportJob,
   SessionPayload,
   SessionTurnsPayload,
   TurnDetail,
+  UploadJobPayload,
   UploadPayload,
 } from "@/lib/api/types";
 
@@ -33,6 +37,7 @@ async function fetchResponse(path: string, options: RequestOptions = {}): Promis
       method: options.method ?? "GET",
       headers: options.body ? { "content-type": "application/json" } : undefined,
       body: options.body ? JSON.stringify(options.body) : undefined,
+      credentials: "same-origin",
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -89,6 +94,18 @@ export function getHealth(): Promise<HealthPayload> {
   return request<HealthPayload>("/health");
 }
 
+export function login(code: string): Promise<AuthUser> {
+  return request<AuthUser>("/auth/login", { method: "POST", body: { code } });
+}
+
+export function getMe(): Promise<AuthUser> {
+  return request<AuthUser>("/auth/me");
+}
+
+export function logout(): Promise<{ status: string }> {
+  return request<{ status: string }>("/auth/logout", { method: "POST" });
+}
+
 export function getDatasets(): Promise<DatasetListPayload> {
   return request<DatasetListPayload>("/datasets");
 }
@@ -110,9 +127,59 @@ export function getTurn(turnId: string): Promise<TurnDetail> {
 }
 
 export async function uploadCsv(file: File): Promise<UploadPayload> {
+  const health = await getHealth();
+  if (health.upload_mode === "presigned") {
+    const presigned = await request<PresignPayload>("/uploads/presign", {
+      method: "POST",
+      body: { filename: file.name, size: file.size, content_type: file.type || "application/octet-stream" },
+    });
+    const target = await fetch(presigned.url, {
+      method: "PUT",
+      headers: presigned.headers,
+      body: file,
+    });
+    if (!target.ok) {
+      throw new AppError({
+        code: "UPLOAD_FAILED",
+        message: `TOS upload failed: ${target.status}`,
+        userMessage: "文件上传失败，请检查网络后重试",
+        retryable: true,
+      });
+    }
+    await request<UploadJobPayload>(`/uploads/${encodeURIComponent(presigned.upload_id)}/complete`, {
+      method: "POST",
+    });
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const job = await request<UploadJobPayload>(
+        `/uploads/${encodeURIComponent(presigned.upload_id)}`,
+      );
+      if (job.status === "ok" && job.dataset) {
+        return { upload_id: job.upload_id, dataset: job.dataset };
+      }
+      if (job.status === "error") {
+        throw new AppError({
+          code: "UPLOAD_FAILED",
+          message: job.error ?? "upload failed",
+          userMessage: job.error ?? "文件解析失败",
+          retryable: false,
+        });
+      }
+    }
+    throw new AppError({
+      code: "UPLOAD_TIMEOUT",
+      message: "upload timed out",
+      userMessage: "文件处理超时，请稍后在看板/数据页重试",
+      retryable: true,
+    });
+  }
   const form = new FormData();
   form.append("file", file);
-  const response = await fetch(`${API_BASE}/uploads`, { method: "POST", body: form });
+  const response = await fetch(`${API_BASE}/uploads`, {
+    method: "POST",
+    body: form,
+    credentials: "same-origin",
+  });
   if (!response.ok) throw await errorFromResponse(response);
   return (await response.json()) as UploadPayload;
 }
@@ -158,6 +225,14 @@ export function downloadCardHtml(
     },
     `bi-brief-${cardId}.html`,
   );
+}
+
+/** Get direct TOS PUT targets for report chart images. */
+export function presignReportImages(cardIds: string[]): Promise<ReportImagePresignPayload> {
+  return request<ReportImagePresignPayload>("/boards/reports/images/presign", {
+    method: "POST",
+    body: { card_ids: cardIds },
+  });
 }
 
 /** Submit a report synthesis job; returns a persisted job whose progress can be polled. */

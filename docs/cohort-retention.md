@@ -102,7 +102,7 @@ ORDER BY s.cohort_month;
 
 ## 7. 验证
 
-- `pytest 108`：视图/模板/时间过滤/完整 turn。
+- `pytest 115`：视图/模板/时间过滤/完整 turn。
 - `vitest 53`。
 - Playwright 7：新增“首购 cohort 留存表可核对”，验证表头、SQL 含 `cohort_retention`（另有综合报告条）。
 - 真实 DeepSeek：

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -26,6 +28,7 @@ from pydantic import ValidationError
 from . import schemas
 from .agent import TurnContext, run_turn, sse
 from .analysis_context import load_context
+from .auth import auth_cookie, clear_cookie, issue_token, owner_for_code
 from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
@@ -36,7 +39,9 @@ from .models import DatasetMeta, MetricRef, QuerySpec
 from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
 from .report_service import REPORT_EXECUTOR, cleanup_old_reports, process_report_job
 from .sqlguard import allowed_tables_for, guard_sql
+from .storage import StorageError, get_storage, storage_enabled
 from .store import STORE
+from .upload_service import presign_upload, submit_upload
 from .uploads import ALLOWED_SUFFIXES, UploadError, is_upload_id, load_upload, save_upload_file
 from .validate import validate_result
 
@@ -45,6 +50,15 @@ _REPORT_RATE_LOCK = threading.Lock()
 _REPORT_RATE: dict[str, list[float]] = {}
 _REPORT_RATE_LIMIT = 6
 _REPORT_RATE_WINDOW = 60.0
+
+
+def _owner(request: Request) -> str:
+    return str(getattr(request.state, "user_id", "local"))
+
+
+def _assert_owner(report: dict[str, Any], request: Request) -> None:
+    if str(report.get("owner_id") or "local") != _owner(request):
+        raise HTTPException(404, "报告不存在")
 
 
 def _check_report_rate(client_host: str) -> None:
@@ -79,6 +93,7 @@ class SessionState:
     metrics: dict[str, MetricRef]
     duck: DuckSession
     kind: str
+    owner_id: str = "local"
     last_spec: QuerySpec | None = None
     analysis_context: dict[str, Any] = field(default_factory=dict)
     last_used: float = 0.0
@@ -253,14 +268,19 @@ def _session_payload(state: AppState, session: SessionState) -> dict[str, Any]:
     }
 
 
-def _resolve_dataset(dataset_id: str) -> tuple[DatasetMeta, dict[str, MetricRef], Path, str]:
+def _resolve_dataset(
+    dataset_id: str, owner_id: str = "local"
+) -> tuple[DatasetMeta, dict[str, MetricRef], Path, str]:
     """Built-in datasets come from the registry; uploads from their meta file."""
     if not dataset_id:
         raise HTTPException(400, "缺少 dataset_id")
     if dataset_id.startswith("up_"):
         if not is_upload_id(dataset_id):
             raise HTTPException(404, "上传数据集不存在或已被清理")
-        upload = load_upload(dataset_id)
+        try:
+            upload = load_upload(dataset_id, owner_id)
+        except (UploadError, StorageError) as exc:
+            raise HTTPException(503, "上传数据集暂时不可用") from exc
         if upload is None:
             raise HTTPException(404, "上传数据集不存在或已被清理")
         return upload["meta"], upload["metrics"], upload["duck_path"], "upload"
@@ -274,19 +294,21 @@ def _resolve_dataset(dataset_id: str) -> tuple[DatasetMeta, dict[str, MetricRef]
     return meta, registry.metrics(dataset_id), registry.template_path(dataset_id), "builtin"
 
 
-def _load_session(session_id: str) -> SessionState | None:
+def _load_session(session_id: str, owner_id: str = "local") -> SessionState | None:
     """Memory first, then rebuild from SQLite so a restart does not lose the conversation."""
     state = get_state()
     with state.lock:
         session = state.sessions.get(session_id)
     if session is not None:
+        if session.owner_id != owner_id:
+            return None
         state.touch(session)
         return session
-    row = STORE.get_session(session_id)
+    row = STORE.get_session(session_id, owner_id)
     if row is None:
         return None
     try:
-        meta, metrics, duck_path, kind = _resolve_dataset(row["dataset_id"])
+        meta, metrics, duck_path, kind = _resolve_dataset(row["dataset_id"], owner_id)
     except HTTPException:
         return None
     last_spec = None
@@ -297,6 +319,7 @@ def _load_session(session_id: str) -> SessionState | None:
             last_spec = None
     session = SessionState(
         session_id=session_id,
+        owner_id=owner_id,
         meta=meta,
         metrics=metrics,
         duck=DuckSession(duck_path, read_only=True),
@@ -313,6 +336,32 @@ def _load_session(session_id: str) -> SessionState | None:
 
 
 # ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+
+@ROUTER.post("/auth/login", response_model=schemas.AuthMeOut, responses=schemas.ERROR_RESPONSES)
+def login(request: schemas.AuthLoginRequest, response: Response) -> dict[str, Any]:
+    owner = owner_for_code(request.code)
+    if owner is None:
+        raise HTTPException(401, "邀请码不正确")
+    token, expires = issue_token(owner)
+    response.headers.append("set-cookie", auth_cookie(token, expires))
+    return {"user_id": owner, "expires_at": expires}
+
+
+@ROUTER.post("/auth/logout", response_model=schemas.OkOut, responses=schemas.ERROR_RESPONSES)
+def logout(response: Response) -> dict[str, str]:
+    response.headers.append("set-cookie", clear_cookie())
+    return {"status": "ok"}
+
+
+@ROUTER.get("/auth/me", response_model=schemas.AuthMeOut, responses=schemas.ERROR_RESPONSES)
+def me(http_request: Request) -> dict[str, Any]:
+    return {"user_id": _owner(http_request), "expires_at": None}
+
+
+# ---------------------------------------------------------------------------
 # Health & datasets
 # ---------------------------------------------------------------------------
 
@@ -322,6 +371,10 @@ def health() -> dict[str, Any]:
     state = get_state()
     return {
         "status": "ok",
+        "env": SETTINGS.env,
+        "auth_required": SETTINGS.auth_required,
+        "storage": SETTINGS.storage_provider,
+        "upload_mode": SETTINGS.upload_mode,
         "llm": _mode(state),
         "datasets": [
             {"id": meta.id, "ready": meta.ready, "rows": meta.rows} for meta in state.registry.list()
@@ -346,7 +399,8 @@ def list_datasets() -> dict[str, Any]:
 
 
 @ROUTER.post("/uploads", response_model=schemas.UploadOut, responses=schemas.ERROR_RESPONSES)
-async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload(http_request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    owner = _owner(http_request)
     filename = file.filename or "upload.csv"
     suffix = Path(filename).suffix.lower() or ".csv"
     if suffix not in ALLOWED_SUFFIXES:
@@ -369,7 +423,7 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
                 sink.write(chunk)
         if total == 0:
             raise HTTPException(400, "文件为空")
-        result = save_upload_file(filename, temp_path)
+        result = save_upload_file(filename, temp_path, owner_id=owner)
     except HTTPException:
         raise
     except UploadError as exc:
@@ -384,13 +438,72 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"upload_id": result["upload_id"], "dataset": dataset_payload(meta, metrics)}
 
 
+def _upload_out(upload: dict[str, Any], owner: str) -> dict[str, Any]:
+    dataset = None
+    if upload.get("status") == "ok":
+        loaded = load_upload(str(upload["upload_id"]), owner)
+        if loaded is not None:
+            dataset = dataset_payload(loaded["meta"], loaded["metrics"])
+    return {
+        "upload_id": upload.get("upload_id"),
+        "status": upload.get("status"),
+        "filename": upload.get("filename"),
+        "dataset": dataset,
+        "error": upload.get("error"),
+    }
+
+
+@ROUTER.post("/uploads/presign", response_model=schemas.PresignOut, responses=schemas.ERROR_RESPONSES)
+def upload_presign(request: schemas.PresignRequest, http_request: Request) -> dict[str, Any]:
+    try:
+        return presign_upload(_owner(http_request), request.filename, request.size)
+    except UploadError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+
+
+@ROUTER.post(
+    "/uploads/{upload_id}/complete",
+    response_model=schemas.UploadJobOut,
+    status_code=202,
+    responses=schemas.ERROR_RESPONSES,
+)
+def upload_complete(upload_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    upload = STORE.get_upload(upload_id, owner)
+    if upload is None:
+        raise HTTPException(404, "上传任务不存在")
+    try:
+        ready = submit_upload(upload_id, owner)
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+    if not ready:
+        raise HTTPException(409, "上传文件尚未到达 TOS 或任务状态不可提交")
+    return _upload_out(STORE.get_upload(upload_id, owner) or upload, owner)
+
+
+@ROUTER.get(
+    "/uploads/{upload_id}", response_model=schemas.UploadJobOut, responses=schemas.ERROR_RESPONSES
+)
+def upload_status(upload_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    upload = STORE.get_upload(upload_id, owner)
+    if upload is None:
+        raise HTTPException(404, "上传任务不存在")
+    return _upload_out(upload, owner)
+
+
 @ROUTER.post("/sessions", response_model=schemas.SessionOut, responses=schemas.ERROR_RESPONSES)
-def create_session(request: schemas.CreateSessionRequest) -> dict[str, Any]:
+def create_session(request: schemas.CreateSessionRequest, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
     state = get_state()
-    meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id)
-    session_id = STORE.add_session(meta.id, meta.name, kind)
+    meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id, owner)
+    session_id = STORE.add_session(meta.id, meta.name, kind, owner)
     duck = DuckSession(duck_path, read_only=True)
-    session = SessionState(session_id=session_id, meta=meta, metrics=metrics, duck=duck, kind=kind)
+    session = SessionState(
+        session_id=session_id, owner_id=owner, meta=meta, metrics=metrics, duck=duck, kind=kind
+    )
     state.touch(session)
     state.evict()
     STORE.audit(session_id, "create_session", f"{kind}:{meta.id}")
@@ -402,8 +515,8 @@ def create_session(request: schemas.CreateSessionRequest) -> dict[str, Any]:
     response_model=schemas.SessionOut,
     responses=schemas.ERROR_RESPONSES,
 )
-def get_session(session_id: str) -> dict[str, Any]:
-    session = _load_session(session_id)
+def get_session(session_id: str, http_request: Request) -> dict[str, Any]:
+    session = _load_session(session_id, _owner(http_request))
     if session is None:
         raise HTTPException(404, "会话不存在或已过期")
     return _session_payload(get_state(), session)
@@ -416,10 +529,11 @@ def get_session(session_id: str) -> dict[str, Any]:
 )
 def list_session_turns(
     session_id: str,
+    http_request: Request,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     """Chronological turn summaries so a refreshed page can rebuild the conversation."""
-    if STORE.get_session(session_id) is None:
+    if STORE.get_session(session_id, _owner(http_request)) is None:
         raise HTTPException(404, "会话不存在或已过期")
     turns = list(reversed(STORE.list_turns(session_id, limit)))
     return {"session_id": session_id, "turns": turns}
@@ -440,9 +554,10 @@ def list_session_turns(
         **schemas.ERROR_RESPONSES,
     },
 )
-def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
+def chat_stream(request: schemas.ChatRequest, http_request: Request) -> StreamingResponse:
+    owner = _owner(http_request)
     state = get_state()
-    session = _load_session(request.session_id)
+    session = _load_session(request.session_id, owner)
     if session is None:
         raise HTTPException(404, "会话不存在或已过期")
     if not session.begin_turn():
@@ -519,7 +634,7 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
                 except Exception:  # noqa: BLE001
                     pass
             try:
-                row = STORE.get_session(session.session_id)
+                row = STORE.get_session(session.session_id, owner)
                 if row is not None:
                     session.analysis_context = load_context(row.get("analysis_context"))
             except Exception:  # noqa: BLE001 - memory refresh must not break the stream
@@ -539,8 +654,8 @@ def chat_stream(request: schemas.ChatRequest) -> StreamingResponse:
 
 
 @ROUTER.get("/turns/{turn_id}", response_model=schemas.TurnOut, responses=schemas.ERROR_RESPONSES)
-def get_turn(turn_id: str) -> dict[str, Any]:
-    record = STORE.get_turn(turn_id)
+def get_turn(turn_id: str, http_request: Request) -> dict[str, Any]:
+    record = STORE.get_turn(turn_id, _owner(http_request))
     if record is None:
         raise HTTPException(404, "查询不存在")
     return record
@@ -551,8 +666,10 @@ def get_turn(turn_id: str) -> dict[str, Any]:
     response_model=schemas.OkOut,
     responses=schemas.ERROR_RESPONSES,
 )
-def feedback(turn_id: str, request: schemas.FeedbackRequest) -> dict[str, str]:
-    if STORE.get_turn(turn_id) is None:
+def feedback(
+    turn_id: str, request: schemas.FeedbackRequest, http_request: Request
+) -> dict[str, str]:
+    if STORE.get_turn(turn_id, _owner(http_request)) is None:
         raise HTTPException(404, "查询不存在")
     STORE.update_turn(turn_id, feedback=request.value)
     return {"status": "ok"}
@@ -583,15 +700,16 @@ def _insight_for_step(insight: dict[str, Any] | None, step_id: str, step_title: 
 
 
 @ROUTER.post("/boards", response_model=schemas.PinOut, responses=schemas.ERROR_RESPONSES)
-def pin(request: schemas.PinRequest) -> dict[str, Any]:
-    turn = STORE.get_turn(request.turn_id)
+def pin(request: schemas.PinRequest, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    turn = STORE.get_turn(request.turn_id, owner)
     if turn is None:
         raise HTTPException(404, "查询不存在")
     if turn.get("status") != "ok":
         raise HTTPException(409, "只有成功完成的查询才能固定到看板")
     if not turn.get("spec") or not turn.get("chart"):
         raise HTTPException(409, "该轮次缺少可复用的口径或图表，不能固定")
-    session = STORE.get_session(turn["session_id"] or "")
+    session = STORE.get_session(turn["session_id"] or "", owner)
     if session is None:
         raise HTTPException(409, "原始会话不存在，无法固定该查询")
 
@@ -634,22 +752,24 @@ def pin(request: schemas.PinRequest) -> dict[str, Any]:
             "chart": chart_data,
             "insight": insight,
             "result": result,
-        }
+        },
+        owner,
     )
     return {"card_id": card_id}
 
 
 @ROUTER.get("/boards", response_model=schemas.BoardListOut, responses=schemas.ERROR_RESPONSES)
-def list_boards() -> dict[str, Any]:
-    cards = STORE.list_cards()
+def list_boards(http_request: Request) -> dict[str, Any]:
+    cards = STORE.list_cards(_owner(http_request))
     return {"cards": cards, "count": len(cards)}
 
 
 @ROUTER.delete("/boards/{card_id}", response_model=schemas.OkOut, responses=schemas.ERROR_RESPONSES)
-def delete_card(card_id: str) -> dict[str, str]:
-    if STORE.get_card(card_id) is None:
+def delete_card(card_id: str, http_request: Request) -> dict[str, str]:
+    owner = _owner(http_request)
+    if STORE.get_card(card_id, owner) is None:
         raise HTTPException(404, "卡片不存在")
-    STORE.delete_card(card_id)
+    STORE.delete_card(card_id, owner)
     STORE.audit("", "delete_card", card_id)
     return {"status": "deleted"}
 
@@ -659,12 +779,13 @@ def delete_card(card_id: str) -> dict[str, str]:
     response_model=schemas.RefreshOut,
     responses=schemas.ERROR_RESPONSES,
 )
-def refresh_card(card_id: str) -> dict[str, Any]:
-    card = STORE.get_card(card_id)
+def refresh_card(card_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    card = STORE.get_card(card_id, owner)
     if card is None:
         raise HTTPException(404, "卡片不存在")
     try:
-        meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"])
+        meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"], owner)
         spec = QuerySpec(**card["spec"])
         resolved = resolve_spec(spec, meta, metrics)
         compiled = compile_spec(resolved, meta, metrics)
@@ -724,8 +845,8 @@ def _md_cell(value: Any) -> str:
 
 
 @ROUTER.get("/boards/{card_id}/export.md", response_class=PlainTextResponse)
-def export_card(card_id: str) -> PlainTextResponse:
-    card = STORE.get_card(card_id)
+def export_card(card_id: str, http_request: Request) -> PlainTextResponse:
+    card = STORE.get_card(card_id, _owner(http_request))
     if card is None:
         raise HTTPException(404, "卡片不存在")
     chart = card.get("chart") or {}
@@ -777,15 +898,29 @@ def export_card(card_id: str) -> PlainTextResponse:
     )
 
 
-def _ensure_report_artifact(report: dict[str, Any] | None) -> dict[str, Any] | None:
+def _ensure_report_artifact(
+    report: dict[str, Any] | None, owner_id: str | None = None
+) -> dict[str, Any] | None:
     """An ok report whose file was cleaned up is no longer usable."""
     if not report or report.get("status") != "ok":
         return report
+    owner = str(report.get("owner_id") or owner_id or "local")
+    report_id = str(report.get("report_id") or "")
     path = Path(str(report.get("result_path") or ""))
     if path.is_file():
         return report
-    STORE.expire_report(str(report.get("report_id") or ""))
-    return STORE.get_report(str(report.get("report_id") or "")) or report
+    if storage_enabled(SETTINGS) and report_id:
+        key = f"reports/{owner}/{report_id}.html"
+        try:
+            storage = get_storage()
+            if storage.exists(key):
+                storage.download_file(key, path)
+                if path.is_file():
+                    return report
+        except Exception:  # noqa: BLE001 - a TOS hiccup degrades to expired/error
+            pass
+    STORE.expire_report(report_id)
+    return STORE.get_report(report_id, owner) or report
 
 
 def _report_out(report: dict[str, Any]) -> dict[str, Any]:
@@ -815,6 +950,34 @@ def _report_out(report: dict[str, Any]) -> dict[str, Any]:
 
 
 @ROUTER.post(
+    "/boards/reports/images/presign",
+    response_model=schemas.ReportImagePresignOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def report_images_presign(
+    request: schemas.ReportImagePresignRequest, http_request: Request
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    if not storage_enabled(SETTINGS):
+        raise HTTPException(409, "本地存储模式不需要预签名上传")
+    for card_id in request.card_ids:
+        if STORE.get_card(card_id, owner) is None:
+            raise HTTPException(404, f"看板卡片不存在：{card_id}")
+    draft_id = uuid4().hex[:12]
+    images = []
+    for card_id in request.card_ids:
+        key = f"report-images/{owner}/{draft_id}/{card_id}.png"
+        try:
+            url = get_storage().presign_put(key, content_type="image/png")
+        except StorageError as exc:
+            raise HTTPException(503, "对象存储不可用") from exc
+        images.append(
+            {"card_id": card_id, "key": key, "url": url, "headers": {"Content-Type": "image/png"}}
+        )
+    return {"draft_id": draft_id, "images": images}
+
+
+@ROUTER.post(
     "/boards/reports",
     response_model=schemas.ReportJobOut,
     status_code=202,
@@ -823,8 +986,9 @@ def _report_out(report: dict[str, Any]) -> dict[str, Any]:
 def create_board_report(
     request: schemas.BoardReportRequest, http_request: Request
 ) -> dict[str, Any]:
+    owner = _owner(http_request)
     if request.client_request_id:
-        existing = STORE.get_report_by_request_id(request.client_request_id)
+        existing = STORE.get_report_by_request_id(request.client_request_id, owner)
         if existing is not None:
             return _report_out(existing)
     # Initialize state before creating the row: get_state() also marks stale
@@ -839,7 +1003,7 @@ def create_board_report(
             ordered_ids.append(card_id)
 
     for card_id in ordered_ids:
-        if STORE.get_card(card_id) is None:
+        if STORE.get_card(card_id, owner) is None:
             raise HTTPException(404, f"看板卡片不存在：{card_id}")
 
     unknown_images = set(request.images) - set(ordered_ids)
@@ -852,6 +1016,25 @@ def create_board_report(
         if canonical is None:
             raise HTTPException(422, "图表截图必须是有效 PNG")
         validated_images.append((card_id, base64.b64decode(canonical[len(PNG_PREFIX) :])))
+
+    for card_id, object_key in request.image_keys.items():
+        if card_id not in ordered_ids:
+            raise HTTPException(422, "image_keys 的卡片必须属于所选看板")
+        prefix = f"report-images/{owner}/"
+        if not object_key.startswith(prefix) or ".." in object_key:
+            raise HTTPException(403, "图片对象不属于当前用户")
+        try:
+            with tempfile.NamedTemporaryFile(dir=SETTINGS.data_dir, suffix=".png", delete=False) as tmp:
+                temp_path = Path(tmp.name)
+            get_storage().download_file(object_key, temp_path)
+            raw = temp_path.read_bytes()
+            temp_path.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            temp_path.unlink(missing_ok=True)
+            raise HTTPException(422, f"报告图片读取失败：{type(exc).__name__}") from exc
+        if validate_png_data_url(PNG_PREFIX + base64.b64encode(raw).decode("ascii")) is None:
+            raise HTTPException(422, "TOS 中的图表截图不是有效 PNG")
+        validated_images.append((card_id, raw))
 
     # Invalid cards/images must not consume the high-cost-operation quota.
     _check_report_rate(http_request.client.host if http_request.client else "local")
@@ -867,6 +1050,7 @@ def create_board_report(
             STORE.create_report(
                 {
                     "report_id": report_id,
+                    "owner_id": owner,
                     "client_request_id": request.client_request_id,
                     "status": "queued",
                     "card_ids": ordered_ids,
@@ -880,7 +1064,7 @@ def create_board_report(
             # Concurrent submission with the same idempotency key: the first
             # writer wins; this request reuses its task.
             existing = (
-                STORE.get_report_by_request_id(request.client_request_id)
+                STORE.get_report_by_request_id(request.client_request_id, owner)
                 if request.client_request_id
                 else None
             )
@@ -898,7 +1082,7 @@ def create_board_report(
 
     STORE.audit("", "report_queued", f"{report_id} cards={len(ordered_ids)}")
     REPORT_EXECUTOR.submit(process_report_job, report_id, state.llm)
-    report = STORE.get_report(report_id)
+    report = STORE.get_report(report_id, owner)
     return _report_out(report or {"report_id": report_id, "status": "queued"})
 
 
@@ -907,8 +1091,8 @@ def create_board_report(
     response_model=schemas.ReportJobOut,
     responses=schemas.ERROR_RESPONSES,
 )
-def get_board_report(report_id: str) -> dict[str, Any]:
-    report = STORE.get_report(report_id)
+def get_board_report(report_id: str, http_request: Request) -> dict[str, Any]:
+    report = STORE.get_report(report_id, _owner(http_request))
     if report is None:
         raise HTTPException(404, "报告不存在")
     return _report_out(report)
@@ -919,13 +1103,14 @@ def get_board_report(report_id: str) -> dict[str, Any]:
     response_model=schemas.ReportJobOut,
     responses=schemas.ERROR_RESPONSES,
 )
-def cancel_board_report(report_id: str) -> dict[str, Any]:
-    report = STORE.get_report(report_id)
+def cancel_board_report(report_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    report = STORE.get_report(report_id, owner)
     if report is None:
         raise HTTPException(404, "报告不存在")
     if STORE.cancel_report(report_id):
         STORE.audit("", "report_cancelled", report_id)
-    return _report_out(STORE.get_report(report_id) or report)
+    return _report_out(STORE.get_report(report_id, owner) or report)
 
 
 @ROUTER.get(
@@ -935,11 +1120,12 @@ def cancel_board_report(report_id: str) -> dict[str, Any]:
         **schemas.ERROR_RESPONSES,
     },
 )
-def download_board_report(report_id: str) -> FileResponse:
-    report = STORE.get_report(report_id)
+def download_board_report(report_id: str, http_request: Request) -> FileResponse:
+    owner = _owner(http_request)
+    report = STORE.get_report(report_id, owner)
     if report is None:
         raise HTTPException(404, "报告不存在")
-    report = _ensure_report_artifact(report) or report
+    report = _ensure_report_artifact(report, owner) or report
     if report.get("status") != "ok":
         raise HTTPException(409, "报告尚未生成完成或已过期")
     result_path = Path(str(report.get("result_path") or ""))
@@ -964,8 +1150,10 @@ def download_board_report(report_id: str) -> FileResponse:
         **schemas.ERROR_RESPONSES,
     },
 )
-def export_card_html(card_id: str, request: schemas.CardExportRequest) -> Response:
-    card = STORE.get_card(card_id)
+def export_card_html(
+    card_id: str, request: schemas.CardExportRequest, http_request: Request
+) -> Response:
+    card = STORE.get_card(card_id, _owner(http_request))
     if card is None:
         raise HTTPException(404, "卡片不存在")
     html_doc = render_card_brief_html(card, image=request.image)
@@ -983,5 +1171,5 @@ def export_card_html(card_id: str, request: schemas.CardExportRequest) -> Respon
 
 
 @ROUTER.get("/monitor/summary", response_model=schemas.MonitorOut, responses=schemas.ERROR_RESPONSES)
-def monitor(days: int = Query(default=7, ge=1, le=90)) -> dict[str, Any]:
-    return STORE.monitor_summary(days)
+def monitor(http_request: Request, days: int = Query(default=7, ge=1, le=90)) -> dict[str, Any]:
+    return STORE.monitor_summary(days, _owner(http_request))

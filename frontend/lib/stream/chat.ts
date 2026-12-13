@@ -75,6 +75,7 @@ export async function streamChat(
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    credentials: "same-origin",
     signal,
   });
   if (!response.ok || !response.body) {

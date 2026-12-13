@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { Activity, LayoutDashboard, Pin, Sparkles } from "lucide-react";
-import { getHealth } from "@/lib/api/client";
-import type { LlmMode } from "@/lib/api/types";
+import { Activity, LayoutDashboard, LogOut, Pin, Sparkles } from "lucide-react";
+import { getHealth, getMe, logout } from "@/lib/api/client";
+import type { AuthUser, LlmMode } from "@/lib/api/types";
 
 const NAV = [
   { href: "/workbench", label: "分析工作台", icon: LayoutDashboard },
@@ -15,21 +15,43 @@ const NAV = [
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [mode, setMode] = useState<LlmMode | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
 
   useEffect(() => {
     let alive = true;
     getHealth()
       .then((health) => {
-        if (alive) setMode(health.llm);
+        if (alive) {
+          setMode(health.llm);
+          setAuthRequired(Boolean(health.auth_required));
+        }
       })
       .catch(() => {
         if (alive) setMode(null);
       });
+    getMe()
+      .then((me) => {
+        if (alive) setUser(me);
+      })
+      .catch(() => {
+        if (alive) setUser(null);
+      });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [pathname]);
+
+  const signOut = async () => {
+    try {
+      await logout();
+    } finally {
+      setUser(null);
+      router.replace("/login");
+    }
+  };
 
   const active = (href: string) => pathname === href || pathname.startsWith(`${href}/`);
 
@@ -73,7 +95,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             ))}
           </nav>
 
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-2">
+            {authRequired && user && pathname !== "/login" ? (
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-[12px] font-semibold text-muted hover:text-ink"
+                aria-label="退出登录"
+              >
+                <LogOut aria-hidden className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">退出</span>
+              </button>
+            ) : null}
             {mode ? (
               <span
                 title={mode.fallback_reason ?? mode.message}

@@ -11,6 +11,7 @@ export interface AppErrorInit {
 
 const USER_MESSAGES: Record<number, { message: string; retryable: boolean }> = {
   400: { message: "请求不被接受，请检查输入", retryable: false },
+  401: { message: "请先登录", retryable: false },
   403: { message: "没有访问权限", retryable: false },
   404: { message: "对象不存在或已过期", retryable: false },
   409: { message: "数据尚未就绪，请稍后重试", retryable: true },

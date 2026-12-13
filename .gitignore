@@ -29,6 +29,9 @@ frontend/out/
 frontend/test-results/
 frontend/playwright-report/
 frontend/.env.local
+.vefaas/
+dist/
+deploy-*.zip
 
 # TypeScript build cache
 *.tsbuildinfo

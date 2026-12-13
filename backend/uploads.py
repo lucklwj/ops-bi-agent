@@ -12,7 +12,9 @@ import codecs
 import json
 import re
 import shutil
+import tempfile
 import uuid
+import zipfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from .config import SETTINGS
 from .duck import create_upload_database
 from .models import DatasetMeta, MetricRef
 from .prepare import _column_profile
+from .storage import get_storage, storage_enabled
 
 UPLOAD_ROOT = SETTINGS.data_dir / "uploads"
 UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8}$")
@@ -331,7 +334,12 @@ def _prepare_upload(raw_name: str) -> tuple[str, Path, str, str]:
 
 
 def _finalize_upload(
-    upload_id: str, folder: Path, filename: str, suffix: str, raw_path: Path
+    upload_id: str,
+    folder: Path,
+    filename: str,
+    suffix: str,
+    raw_path: Path,
+    owner_id: str = "local",
 ) -> dict[str, Any]:
     if suffix in {".xlsx", ".xls"}:
         frame = pl.read_excel(raw_path, engine="calamine")
@@ -358,12 +366,17 @@ def _finalize_upload(
 
     (folder / "meta.json").write_text(
         json.dumps(
-            {"meta": meta.model_dump(mode="json"), "metrics": [m.model_dump() for m in metrics.values()]},
+            {
+                "owner_id": owner_id,
+                "meta": meta.model_dump(mode="json"),
+                "metrics": [m.model_dump() for m in metrics.values()],
+            },
             ensure_ascii=False,
             indent=2,
         ),
         encoding="utf-8",
     )
+    _archive_upload(upload_id, folder, owner_id)
     return {
         "upload_id": upload_id,
         "meta": meta,
@@ -373,7 +386,7 @@ def _finalize_upload(
     }
 
 
-def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
+def save_upload(raw_name: str, payload: bytes, owner_id: str = "local") -> dict[str, Any]:
     """Bytes entry point (tests / small programmatic uploads)."""
     if not payload:
         raise UploadError("文件为空")
@@ -385,13 +398,13 @@ def save_upload(raw_name: str, payload: bytes) -> dict[str, Any]:
     try:
         raw_path = folder / f"raw{suffix}"
         raw_path.write_bytes(payload)
-        return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+        return _finalize_upload(upload_id, folder, filename, suffix, raw_path, owner_id)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
 
-def save_upload_file(raw_name: str, source: Path) -> dict[str, Any]:
+def save_upload_file(raw_name: str, source: Path, owner_id: str = "local") -> dict[str, Any]:
     """Streamed entry point: the API has already written the body to a temp file."""
     size = source.stat().st_size
     if size == 0:
@@ -406,13 +419,47 @@ def save_upload_file(raw_name: str, source: Path) -> dict[str, Any]:
     try:
         raw_path = folder / f"raw{suffix}"
         shutil.move(str(source), raw_path)
-        return _finalize_upload(upload_id, folder, filename, suffix, raw_path)
+        return _finalize_upload(upload_id, folder, filename, suffix, raw_path, owner_id)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
 
-def load_upload(upload_id: str) -> dict[str, Any] | None:
+def _archive_upload(upload_id: str, folder: Path, owner_id: str) -> None:
+    if not storage_enabled(SETTINGS):
+        return
+    key = f"uploads/{owner_id}/{upload_id}.zip"
+    with tempfile.TemporaryDirectory(dir=SETTINGS.data_dir) as tmp:
+        archive = Path(tmp) / f"{upload_id}.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(folder))
+        get_storage().upload_file(archive, key, content_type="application/zip")
+
+
+def _restore_upload(upload_id: str, owner_id: str) -> Path | None:
+    if not storage_enabled(SETTINGS):
+        return None
+    key = f"uploads/{owner_id}/{upload_id}.zip"
+    storage = get_storage()
+    if not storage.exists(key):
+        return None
+    folder = UPLOAD_ROOT / upload_id
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=SETTINGS.data_dir) as tmp:
+        archive = Path(tmp) / f"{upload_id}.zip"
+        storage.download_file(key, archive)
+        with zipfile.ZipFile(archive) as bundle:
+            for member in bundle.infolist():
+                destination = (folder / member.filename).resolve()
+                if folder.resolve() not in destination.parents and destination != folder.resolve():
+                    raise UploadError("上传归档包含非法路径")
+            bundle.extractall(folder)
+    return folder
+
+
+def load_upload(upload_id: str, owner_id: str = "local") -> dict[str, Any] | None:
     if not is_upload_id(upload_id):
         return None
     root = UPLOAD_ROOT.resolve()
@@ -421,8 +468,13 @@ def load_upload(upload_id: str) -> dict[str, Any] | None:
         return None
     meta_path = folder / "meta.json"
     if not meta_path.exists():
+        _restore_upload(upload_id, owner_id)
+    if not meta_path.exists():
         return None
     payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    stored_owner = str(payload.get("owner_id") or "local")
+    if stored_owner != owner_id:
+        return None
     meta = DatasetMeta(**payload["meta"])
     metrics = {entry["id"]: MetricRef(**entry) for entry in payload.get("metrics", [])}
     return {"upload_id": upload_id, "meta": meta, "metrics": metrics, "duck_path": folder / "session.duckdb"}

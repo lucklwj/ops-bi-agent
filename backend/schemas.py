@@ -108,6 +108,10 @@ class DatasetHealthOut(BaseModel):
 
 class HealthOut(BaseModel):
     status: str
+    env: str = "dev"
+    auth_required: bool = False
+    storage: str = "local"
+    upload_mode: str = "direct"
     llm: LlmModeOut
     datasets: list[DatasetHealthOut]
 
@@ -124,6 +128,53 @@ class DatasetListOut(BaseModel):
 
 class CreateSessionRequest(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=64)
+
+
+class AuthLoginRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=128)
+
+
+class AuthMeOut(BaseModel):
+    user_id: str
+    expires_at: int | None = None
+
+
+class PresignRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    size: int = Field(ge=1, le=50 * 1024 * 1024)
+    content_type: str = Field(default="application/octet-stream", max_length=100)
+
+
+class PresignOut(BaseModel):
+    upload_id: str
+    key: str
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    expires_at: int
+
+
+class ReportImagePresignRequest(BaseModel):
+    card_ids: list[str] = Field(min_length=1, max_length=20)
+
+
+class ReportImageTarget(BaseModel):
+    card_id: str
+    key: str
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
+class ReportImagePresignOut(BaseModel):
+    draft_id: str
+    images: list[ReportImageTarget]
+
+
+class UploadJobOut(BaseModel):
+    upload_id: str
+    status: str
+    filename: str | None = None
+    dataset: DatasetCardOut | None = None
+    error: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -152,6 +203,7 @@ class BoardReportRequest(BaseModel):
     subtitle: str | None = Field(default=None, max_length=120)
     scenario: str | None = Field(default=None, max_length=120)
     images: dict[str, str] = Field(default_factory=dict)
+    image_keys: dict[str, str] = Field(default_factory=dict)
     client_request_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("card_ids")
@@ -175,6 +227,20 @@ class BoardReportRequest(BaseModel):
             total += len(image)
         if total > 12_000_000:
             raise ValueError("图片总大小超过限制")
+        return value
+
+    @field_validator("image_keys")
+    @classmethod
+    def _bound_image_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 20:
+            raise ValueError("image_keys 最多 20 张")
+        for key, object_key in value.items():
+            if not key or len(key) > 64:
+                raise ValueError("图片 key 非法")
+            if not isinstance(object_key, str) or not object_key.startswith("report-images/"):
+                raise ValueError("image_keys 必须是 TOS 直传对象 key")
+            if ".." in object_key or len(object_key) > 512:
+                raise ValueError("image_keys 路径非法")
         return value
 
 

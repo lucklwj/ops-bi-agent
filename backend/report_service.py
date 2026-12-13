@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import SETTINGS, Settings
+from .storage import get_storage, storage_enabled
 from .llm import MockLLM
 from .models import ReportSynthesis
 from .report import PNG_PREFIX, render_board_report_html, validate_png_data_url
@@ -170,12 +171,13 @@ def process_report_job(report_id: str, llm: Any) -> None:
     job = STORE.get_report(report_id)
     if job is None:
         return
+    owner = str(job.get("owner_id") or "local")
     started = time.perf_counter()
     try:
         card_ids = job.get("card_ids") or []
         cards = []
         for card_id in card_ids:
-            card = STORE.get_card(str(card_id))
+            card = STORE.get_card(str(card_id), owner)
             if card is None:
                 raise ValueError(f"card missing: {card_id}")
             cards.append(card)
@@ -241,6 +243,15 @@ def process_report_job(report_id: str, llm: Any) -> None:
             except OSError:
                 pass
             return
+        if storage_enabled(SETTINGS):
+            try:
+                get_storage().upload_file(
+                    result_path,
+                    f"reports/{owner}/{report_id}.html",
+                    content_type="text/html; charset=utf-8",
+                )
+            except Exception:  # noqa: BLE001 - local artifact still works in this instance
+                LOG.exception("failed to archive report to TOS: %s", report_id)
         STORE.audit("", "report_ok", f"{report_id} cards={len(cards)} model={model}")
     except Exception as exc:  # noqa: BLE001 - job state carries the recoverable failure
         LOG.exception("report job failed: %s", report_id)

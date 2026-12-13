@@ -20,14 +20,14 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 108 · Vitest + RTL 53 · Playwright 7（系统 Chrome） |
+| 测试 | pytest 115 · Vitest + RTL 53 · Playwright 7（系统 Chrome） |
 
 ## 快速开始
 
 ```powershell
 # 1) 后端依赖与数据（首次）
 python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.lock.txt
+.venv\Scripts\python -m pip install -r requirements-dev.txt
 copy .env.example .env        # 填 DEEPSEEK_API_KEY；不填则离线规则模式
 .venv\Scripts\python scripts/fetch_datasets.py
 .venv\Scripts\python scripts/prepare_datasets.py
@@ -78,6 +78,7 @@ npm run start          # 3000（standalone）
 | [`docs/analysis-v2.md`](docs/analysis-v2.md) | 分析闭环 v2：路线意见 + M1（事实/推测、会话记忆） |
 | [`docs/cohort-retention.md`](docs/cohort-retention.md) | 首购 cohort 留存：口径、视图、指标与验证 |
 | [`docs/report-export.md`](docs/report-export.md) | 导出简报（图片）与看板综合报告：实现与手册审计 |
+| [`docs/deployment-volcengine.md`](docs/deployment-volcengine.md) | 火山引擎 veFaaS 上线：TOS、登录隔离、备份与部署命令 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -116,7 +117,14 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 |---|---|---|
 | GET | `/api/health` | 健康检查 + 模型模式 + 数据集就绪状态 |
 | GET | `/api/datasets` | 数据集卡片、字段概览、指标口径、推荐问题 |
-| POST | `/api/uploads` | 上传 CSV/TSV/XLSX，返回 upload_id 与通用数据集元信息 |
+| POST | `/api/auth/login` | 邀请码换短期 HttpOnly Cookie；生产 `/api/*` 需登录 |
+| POST | `/api/auth/logout` | 清除登录 Cookie |
+| GET | `/api/auth/me` | 当前用户 |
+| POST | `/api/uploads` | 直接上传 CSV/TSV/XLSX（本地开发 / 小文件） |
+| POST | `/api/uploads/presign` | 生产环境 TOS 预签名直传 |
+| POST | `/api/uploads/{id}/complete` | 完成 TOS 上传，返回 202 并异步解析 |
+| GET | `/api/uploads/{id}` | 上传任务状态与数据集 |
+| POST | `/api/boards/reports/images/presign` | 报告图表图片 TOS 直传 |
 | POST | `/api/sessions` | 按 dataset_id 开会话 |
 | GET | `/api/sessions/{id}` | 会话详情（数据集 + 模型模式） |
 | GET | `/api/sessions/{id}/turns` | 轮次摘要列表（刷新恢复用） |
@@ -143,7 +151,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 108 项
+.venv\Scripts\python -m pytest tests -q      # 115 项
 
 # 前端
 cd frontend
