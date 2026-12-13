@@ -4,8 +4,8 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Activity, LayoutDashboard, LogOut, Pin, Sparkles } from "lucide-react";
-import { getHealth, getMe, logout } from "@/lib/api/client";
-import type { AuthUser, LlmMode } from "@/lib/api/types";
+import { getHealth, logout } from "@/lib/api/client";
+import type { LlmMode } from "@/lib/api/types";
 
 const NAV = [
   { href: "/workbench", label: "分析工作台", icon: LayoutDashboard },
@@ -17,7 +17,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [mode, setMode] = useState<LlmMode | null>(null);
-  const [user, setUser] = useState<AuthUser | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
 
   useEffect(() => {
@@ -32,13 +31,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       .catch(() => {
         if (alive) setMode(null);
       });
-    getMe()
-      .then((me) => {
-        if (alive) setUser(me);
-      })
-      .catch(() => {
-        if (alive) setUser(null);
-      });
     return () => {
       alive = false;
     };
@@ -48,7 +40,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     try {
       await logout();
     } finally {
-      setUser(null);
       router.replace("/login");
     }
   };
@@ -96,7 +87,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
 
           <div className="ml-auto flex items-center gap-2">
-            {authRequired && user && pathname !== "/login" ? (
+            {authRequired && pathname !== "/login" ? (
               <button
                 type="button"
                 onClick={() => void signOut()}

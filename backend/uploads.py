@@ -323,11 +323,17 @@ def _suffix_for(raw_name: str) -> str:
     return suffix
 
 
-def _prepare_upload(raw_name: str) -> tuple[str, Path, str, str]:
+def _prepare_upload(
+    raw_name: str, upload_id: str | None = None
+) -> tuple[str, Path, str, str]:
     original = Path(raw_name or "upload.csv")
     suffix = _suffix_for(original.name)
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
-    upload_id = "up_" + uuid.uuid4().hex[:8]
+    if upload_id is not None:
+        if not is_upload_id(upload_id):
+            raise UploadError("上传任务 ID 非法")
+    else:
+        upload_id = "up_" + uuid.uuid4().hex[:8]
     folder = UPLOAD_ROOT / upload_id
     folder.mkdir(parents=True, exist_ok=True)
     return upload_id, folder, original.name, suffix
@@ -386,7 +392,12 @@ def _finalize_upload(
     }
 
 
-def save_upload(raw_name: str, payload: bytes, owner_id: str = "local") -> dict[str, Any]:
+def save_upload(
+    raw_name: str,
+    payload: bytes,
+    owner_id: str = "local",
+    upload_id: str | None = None,
+) -> dict[str, Any]:
     """Bytes entry point (tests / small programmatic uploads)."""
     if not payload:
         raise UploadError("文件为空")
@@ -394,7 +405,7 @@ def save_upload(raw_name: str, payload: bytes, owner_id: str = "local") -> dict[
         raise UploadError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限")
     suffix = _suffix_for(raw_name)
     _validate_content(payload, suffix)
-    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name, upload_id)
     try:
         raw_path = folder / f"raw{suffix}"
         raw_path.write_bytes(payload)
@@ -404,7 +415,12 @@ def save_upload(raw_name: str, payload: bytes, owner_id: str = "local") -> dict[
         raise
 
 
-def save_upload_file(raw_name: str, source: Path, owner_id: str = "local") -> dict[str, Any]:
+def save_upload_file(
+    raw_name: str,
+    source: Path,
+    owner_id: str = "local",
+    upload_id: str | None = None,
+) -> dict[str, Any]:
     """Streamed entry point: the API has already written the body to a temp file."""
     size = source.stat().st_size
     if size == 0:
@@ -415,7 +431,7 @@ def save_upload_file(raw_name: str, source: Path, owner_id: str = "local") -> di
     with source.open("rb") as handle:
         head = handle.read(8192)
     _validate_content(head, suffix)
-    upload_id, folder, filename, suffix = _prepare_upload(raw_name)
+    upload_id, folder, filename, suffix = _prepare_upload(raw_name, upload_id)
     try:
         raw_path = folder / f"raw{suffix}"
         shutil.move(str(source), raw_path)

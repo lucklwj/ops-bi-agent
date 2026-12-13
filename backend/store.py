@@ -12,8 +12,9 @@ from typing import Any
 
 from .bootstrap import ensure_runtime
 from .config import SETTINGS
+from .startup import initialize_process
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
 REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
@@ -86,6 +87,7 @@ CREATE TABLE IF NOT EXISTS boards (
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT,
+    owner_id TEXT DEFAULT 'local',
     session_id TEXT,
     action TEXT,
     detail TEXT
@@ -156,6 +158,10 @@ class Store:
         if "owner_id" not in report_columns:
             self._conn.execute("ALTER TABLE reports ADD COLUMN owner_id TEXT DEFAULT 'local'")
         self._conn.execute("UPDATE reports SET owner_id = 'local' WHERE owner_id IS NULL")
+        audit_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(audit)")}
+        if "owner_id" not in audit_columns:
+            self._conn.execute("ALTER TABLE audit ADD COLUMN owner_id TEXT DEFAULT 'local'")
+        self._conn.execute("UPDATE audit SET owner_id = 'local' WHERE owner_id IS NULL")
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
@@ -343,10 +349,23 @@ class Store:
             tuple(fields.get(column) for column in columns),
         )
 
-    def audit(self, session_id: str, action: str, detail: str) -> None:
+    def audit(
+        self,
+        session_id: str,
+        action: str,
+        detail: str,
+        owner_id: str | None = None,
+    ) -> None:
+        resolved = owner_id
+        if resolved is None and session_id:
+            rows = self.execute(
+                "SELECT owner_id FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            if rows and rows[0]["owner_id"]:
+                resolved = str(rows[0]["owner_id"])
         self.execute(
-            "INSERT INTO audit (ts, session_id, action, detail) VALUES (?, ?, ?, ?)",
-            (_now(), session_id, action, detail[:2000]),
+            "INSERT INTO audit (ts, owner_id, session_id, action, detail) VALUES (?, ?, ?, ?, ?)",
+            (_now(), resolved or "local", session_id, action, detail[:2000]),
         )
 
     # -- boards ----------------------------------------------------------
@@ -561,6 +580,20 @@ class Store:
             )
         return count
 
+    def interrupt_stale_uploads(self) -> int:
+        rows = self.execute(
+            "SELECT count(*) AS n FROM uploads WHERE status = 'processing'"
+        )
+        count = int(rows[0]["n"]) if rows else 0
+        if count:
+            self.execute(
+                "UPDATE uploads SET status = 'error', "
+                "error = '服务重启导致上传中断，请重新上传', updated_at = ? "
+                "WHERE status = 'processing'",
+                (_now(),),
+            )
+        return count
+
     def delete_report(self, report_id: str) -> None:
         self.execute("DELETE FROM reports WHERE report_id = ?", (report_id,))
 
@@ -724,6 +757,7 @@ class Store:
         }
 
 
+initialize_process()
 ensure_runtime()
 
 STORE = Store()

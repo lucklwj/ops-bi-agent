@@ -15,6 +15,7 @@ openpyxl==3.1.5
 python-multipart==0.0.20
 PyYAML==6.0.2
 boto3==1.35.0
+botocore==1.35.0
 sentry-sdk==2.20.0
 
 # Dev

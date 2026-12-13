@@ -252,7 +252,7 @@ def process_report_job(report_id: str, llm: Any) -> None:
                 )
             except Exception:  # noqa: BLE001 - local artifact still works in this instance
                 LOG.exception("failed to archive report to TOS: %s", report_id)
-        STORE.audit("", "report_ok", f"{report_id} cards={len(cards)} model={model}")
+        STORE.audit("", "report_ok", f"{report_id} cards={len(cards)} model={model}", owner)
     except Exception as exc:  # noqa: BLE001 - job state carries the recoverable failure
         LOG.exception("report job failed: %s", report_id)
         STORE.fail_report(
@@ -260,7 +260,7 @@ def process_report_job(report_id: str, llm: Any) -> None:
             f"报告生成失败：{type(exc).__name__}",
             int((time.perf_counter() - started) * 1000),
         )
-        STORE.audit("", "report_error", f"{report_id} {type(exc).__name__}")
+        STORE.audit("", "report_error", f"{report_id} {type(exc).__name__}", owner)
 
 
 def cleanup_old_reports(max_age_days: int = 7) -> int:

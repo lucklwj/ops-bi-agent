@@ -5,6 +5,7 @@ import { useState } from "react";
 import { KeyRound } from "lucide-react";
 import { login } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
+import { safeNextPath } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -22,8 +23,8 @@ export default function LoginPage() {
     try {
       await login(code.trim());
       const params = new URLSearchParams(window.location.search);
-      const next = params.get("next");
-      router.replace(next && next.startsWith("/") ? next : "/workbench");
+      const next = safeNextPath(params.get("next"));
+      router.replace(next ?? "/workbench");
     } catch (loginError) {
       setError(normalizeError(loginError).userMessage);
     } finally {

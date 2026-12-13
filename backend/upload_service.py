@@ -60,15 +60,20 @@ def process_upload_job(upload_id: str, owner_id: str) -> None:
             suffix = Path(str(record.get("filename") or "upload.csv")).suffix.lower() or ".csv"
             temp_path = Path(tmp) / f"source{suffix}"
             get_storage().download_file(str(record.get("object_key") or ""), temp_path)
-            result = save_upload_file(str(record.get("filename") or "upload.csv"), temp_path, owner_id)
+            result = save_upload_file(
+                str(record.get("filename") or "upload.csv"),
+                temp_path,
+                owner_id,
+                upload_id=upload_id,
+            )
         STORE.update_upload(
             upload_id,
             status="ok",
             dataset_id=result["upload_id"],
             error=None,
         )
-        STORE.audit("", "upload_ok", f"{upload_id} rows={result.get('rows')}")
+        STORE.audit("", "upload_ok", f"{upload_id} rows={result.get('rows')}", owner_id)
     except Exception as exc:  # noqa: BLE001
         LOG.exception("presigned upload failed: %s", upload_id)
         STORE.update_upload(upload_id, status="error", error=f"文件解析失败：{type(exc).__name__}")
-        STORE.audit("", "upload_error", f"{upload_id} {type(exc).__name__}")
+        STORE.audit("", "upload_error", f"{upload_id} {type(exc).__name__}", owner_id)

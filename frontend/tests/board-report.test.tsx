@@ -35,6 +35,7 @@ vi.mock("@/lib/api/client", () => ({
   getReportJob: vi.fn(),
   cancelReportJob: vi.fn(),
   presignReportImages: vi.fn(),
+  putToPresigned: vi.fn(),
   downloadReportArtifact: (url: string) => mockDownloadReportArtifact(url),
 }));
 

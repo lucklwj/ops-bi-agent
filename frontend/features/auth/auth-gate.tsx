@@ -4,6 +4,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { getMe } from "@/lib/api/client";
 import { AppError } from "@/lib/api/errors";
+import { safeNextPath } from "@/lib/auth";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
@@ -24,8 +25,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       .catch((error) => {
         if (!alive) return;
         if (error instanceof AppError && error.status === 401) {
-          const next = `${window.location.pathname}${window.location.search}`;
-          router.replace(`/login?next=${encodeURIComponent(next)}`);
+          const next = safeNextPath(`${window.location.pathname}${window.location.search}`);
+          router.replace(`/login?next=${encodeURIComponent(next ?? "/workbench")}`);
           return;
         }
         setReady(true);

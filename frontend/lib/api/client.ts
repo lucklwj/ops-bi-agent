@@ -1,4 +1,5 @@
 import { AppError, errorFromResponse, normalizeError } from "@/lib/api/errors";
+import { safeNextPath } from "@/lib/auth";
 import type {
   AuthUser,
   BoardListPayload,
@@ -19,6 +20,46 @@ import type {
 
 export const API_BASE = "/api";
 const DEFAULT_TIMEOUT_MS = 30_000;
+export const TOS_UPLOAD_TIMEOUT_MS = 120_000;
+
+export async function putToPresigned(
+  url: string,
+  body: Blob | File,
+  headers: Record<string, string>,
+  timeoutMs = TOS_UPLOAD_TIMEOUT_MS,
+): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: "PUT",
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new AppError({
+        code: "UPLOAD_FAILED",
+        message: `TOS upload failed: ${response.status}`,
+        userMessage: "文件上传失败，请检查网络后重试",
+        retryable: true,
+        status: response.status,
+      });
+    }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new AppError({
+        code: "UPLOAD_TIMEOUT",
+        message: "TOS upload timed out",
+        userMessage: "文件上传超时，请检查网络后重试",
+        retryable: true,
+      });
+    }
+    throw normalizeError(error);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface RequestOptions {
   method?: "GET" | "POST" | "DELETE";
@@ -41,6 +82,16 @@ async function fetchResponse(path: string, options: RequestOptions = {}): Promis
       signal: controller.signal,
     });
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        typeof window !== "undefined" &&
+        window.location.pathname !== "/login" &&
+        !path.startsWith("/auth/login") &&
+        !path.startsWith("/auth/logout")
+      ) {
+        const next = safeNextPath(`${window.location.pathname}${window.location.search}`);
+        window.location.replace(`/login?next=${encodeURIComponent(next ?? "/workbench")}`);
+      }
       throw await errorFromResponse(response);
     }
     return response;
@@ -133,19 +184,7 @@ export async function uploadCsv(file: File): Promise<UploadPayload> {
       method: "POST",
       body: { filename: file.name, size: file.size, content_type: file.type || "application/octet-stream" },
     });
-    const target = await fetch(presigned.url, {
-      method: "PUT",
-      headers: presigned.headers,
-      body: file,
-    });
-    if (!target.ok) {
-      throw new AppError({
-        code: "UPLOAD_FAILED",
-        message: `TOS upload failed: ${target.status}`,
-        userMessage: "文件上传失败，请检查网络后重试",
-        retryable: true,
-      });
-    }
+    await putToPresigned(presigned.url, file, presigned.headers);
     await request<UploadJobPayload>(`/uploads/${encodeURIComponent(presigned.upload_id)}/complete`, {
       method: "POST",
     });
@@ -155,7 +194,7 @@ export async function uploadCsv(file: File): Promise<UploadPayload> {
         `/uploads/${encodeURIComponent(presigned.upload_id)}`,
       );
       if (job.status === "ok" && job.dataset) {
-        return { upload_id: job.upload_id, dataset: job.dataset };
+        return { upload_id: job.dataset.id, dataset: job.dataset };
       }
       if (job.status === "error") {
         throw new AppError({

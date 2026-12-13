@@ -12,5 +12,6 @@ fastexcel>=0.12
 openpyxl>=3.1
 python-multipart>=0.0.9
 PyYAML>=6.0,<7.0
-boto3>=1.35,<2.0
+boto3==1.35.0
+botocore==1.35.0
 sentry-sdk>=2.20,<3.0

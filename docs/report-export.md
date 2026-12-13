@@ -23,7 +23,7 @@
 | 同步报告请求最长 90s，无任务 ID/恢复/取消（后端 §9.1 `[A]`/`[C]`） | 改为持久化任务：`POST /api/boards/reports` → 202；`GET` 轮询；`cancel`；`download`；重启标记 interrupted |
 | LLM 调用散落在 API 路由（后端 §9.3 `[B]`） | 收到 `backend/report_service.py`；路由只做校验/提交/查询 |
 | `DATA_EGRESS=strict` 仍发送 insight 数值 | strict 直接本地 Mock 合成，不调用远端；`report_payload` 同步清空 facts/headline |
-| 无服务端幂等/并发/请求体上限（后端 §9.4 `[A]`、前端 §18.4） | `client_request_id` 唯一索引；线程池 2；每 IP 6 次/分钟；图片单张/总量/尺寸上限 |
+| 无服务端幂等/并发/请求体上限（后端 §9.4 `[A]`、前端 §18.4） | `client_request_id` 唯一索引；线程池 2；每 owner 6 次/分钟；图片单张/总量/尺寸上限 |
 | 无 token/耗时/错误记录（后端 §9.3 `[A]`） | `reports` 表记录 model/tokens/latency/error，审计事件 `report_queued/report_ok/report_error` |
 | 前端只有 `reporting` 布尔（前端 §9） | queued/running/ok/error/cancelled 状态、轮询、取消、重试/重新下载 |
 | 图片截图失败静默丢弃（前端 §14.2） | 可见占位/内容表兜底；报告 warnings 统计缺失截图 |
@@ -54,6 +54,6 @@
 
 ## 5. 验证
 
-- 后端 115 项、前端 53 项、Playwright 7 条通过；
+- 后端 122 项、前端 55 项、Playwright 7 条通过；
 - 报告 E2E：工作台简报含 PNG；看板多选 → 生成 → 自动下载 HTML，含封面/章节/图注/图片；
 - 真实 DeepSeek 报告已通过 E2E 冒烟；严格模式本地合成单测通过。

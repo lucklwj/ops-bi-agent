@@ -8,7 +8,9 @@ streaming route follows the documented SSE contract
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import logging
 import shutil
 import sqlite3
 import tempfile
@@ -46,10 +48,58 @@ from .uploads import ALLOWED_SUFFIXES, UploadError, is_upload_id, load_upload, s
 from .validate import validate_result
 
 ROUTER = APIRouter(prefix="/api")
+LOG = logging.getLogger("bi.api")
 _REPORT_RATE_LOCK = threading.Lock()
 _REPORT_RATE: dict[str, list[float]] = {}
 _REPORT_RATE_LIMIT = 6
 _REPORT_RATE_WINDOW = 60.0
+_LOGIN_RATE_LOCK = threading.Lock()
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_LOGIN_IP_LIMIT = 20
+_LOGIN_CODE_LIMIT = 5
+_LOGIN_RATE_WINDOW = 300.0
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _prune_rate_bucket(bucket: dict[str, list[float]], key: str, window: float, now: float) -> list[float]:
+    recent = [stamp for stamp in bucket.get(key, []) if now - stamp < window]
+    if recent:
+        bucket[key] = recent
+    else:
+        bucket.pop(key, None)
+    return recent
+
+
+def _check_login_rate(client_ip: str, code: str) -> None:
+    now = time.monotonic()
+    code_key = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+    ip_key = f"ip:{client_ip}"
+    code_attempt_key = f"code:{client_ip}:{code_key}"
+    with _LOGIN_RATE_LOCK:
+        for key in list(_LOGIN_ATTEMPTS):
+            _prune_rate_bucket(_LOGIN_ATTEMPTS, key, _LOGIN_RATE_WINDOW, now)
+        if len(_LOGIN_ATTEMPTS.get(ip_key, [])) >= _LOGIN_IP_LIMIT:
+            raise HTTPException(429, "登录尝试过于频繁，请稍后再试")
+        if len(_LOGIN_ATTEMPTS.get(code_attempt_key, [])) >= _LOGIN_CODE_LIMIT:
+            raise HTTPException(429, "登录尝试过于频繁，请稍后再试")
+
+
+def _record_login_failure(client_ip: str, code: str) -> None:
+    now = time.monotonic()
+    code_key = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+    with _LOGIN_RATE_LOCK:
+        _LOGIN_ATTEMPTS.setdefault(f"ip:{client_ip}", []).append(now)
+        _LOGIN_ATTEMPTS.setdefault(f"code:{client_ip}:{code_key}", []).append(now)
+
+
+def _clear_login_failures(client_ip: str, code: str) -> None:
+    code_key = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+    with _LOGIN_RATE_LOCK:
+        _LOGIN_ATTEMPTS.pop(f"code:{client_ip}:{code_key}", None)
+        _LOGIN_ATTEMPTS.pop(f"ip:{client_ip}", None)
 
 
 def _owner(request: Request) -> str:
@@ -61,7 +111,7 @@ def _assert_owner(report: dict[str, Any], request: Request) -> None:
         raise HTTPException(404, "报告不存在")
 
 
-def _check_report_rate(client_host: str) -> None:
+def _check_report_rate(owner_id: str) -> None:
     now = time.monotonic()
     with _REPORT_RATE_LOCK:
         # Drop empty/expired buckets so a long-running process does not retain
@@ -74,11 +124,11 @@ def _check_report_rate(client_host: str) -> None:
                 _REPORT_RATE[key] = recent
             else:
                 _REPORT_RATE.pop(key, None)
-        recent = _REPORT_RATE.get(client_host, [])
+        recent = _REPORT_RATE.get(owner_id, [])
         if len(recent) >= _REPORT_RATE_LIMIT:
             raise HTTPException(429, "报告生成请求过于频繁，请稍后再试")
         recent.append(now)
-        _REPORT_RATE[client_host] = recent
+        _REPORT_RATE[owner_id] = recent
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +240,9 @@ def get_state() -> AppState:
         interrupted_reports = STORE.interrupt_stale_reports()
         if interrupted_reports:
             STORE.audit("system", "resume", f"把 {interrupted_reports} 个中断报告标记为 interrupted")
+        interrupted_uploads = STORE.interrupt_stale_uploads()
+        if interrupted_uploads:
+            STORE.audit("system", "resume", f"把 {interrupted_uploads} 个中断上传标记为 error")
         removed = cleanup_old_reports()
         if removed:
             STORE.audit("system", "cleanup", f"清理 {removed} 个过期报告目录")
@@ -341,10 +394,16 @@ def _load_session(session_id: str, owner_id: str = "local") -> SessionState | No
 
 
 @ROUTER.post("/auth/login", response_model=schemas.AuthMeOut, responses=schemas.ERROR_RESPONSES)
-def login(request: schemas.AuthLoginRequest, response: Response) -> dict[str, Any]:
+def login(
+    request: schemas.AuthLoginRequest, response: Response, http_request: Request
+) -> dict[str, Any]:
+    client_ip = _client_ip(http_request)
+    _check_login_rate(client_ip, request.code)
     owner = owner_for_code(request.code)
     if owner is None:
+        _record_login_failure(client_ip, request.code)
         raise HTTPException(401, "邀请码不正确")
+    _clear_login_failures(client_ip, request.code)
     token, expires = issue_token(owner)
     response.headers.append("set-cookie", auth_cookie(token, expires))
     return {"user_id": owner, "expires_at": expires}
@@ -440,8 +499,9 @@ async def upload(http_request: Request, file: UploadFile = File(...)) -> dict[st
 
 def _upload_out(upload: dict[str, Any], owner: str) -> dict[str, Any]:
     dataset = None
+    dataset_id = upload.get("dataset_id") or upload.get("upload_id")
     if upload.get("status") == "ok":
-        loaded = load_upload(str(upload["upload_id"]), owner)
+        loaded = load_upload(str(dataset_id), owner)
         if loaded is not None:
             dataset = dataset_payload(loaded["meta"], loaded["metrics"])
     return {
@@ -506,7 +566,7 @@ def create_session(request: schemas.CreateSessionRequest, http_request: Request)
     )
     state.touch(session)
     state.evict()
-    STORE.audit(session_id, "create_session", f"{kind}:{meta.id}")
+    STORE.audit(session_id, "create_session", f"{kind}:{meta.id}", owner)
     return _session_payload(state, session)
 
 
@@ -770,7 +830,7 @@ def delete_card(card_id: str, http_request: Request) -> dict[str, str]:
     if STORE.get_card(card_id, owner) is None:
         raise HTTPException(404, "卡片不存在")
     STORE.delete_card(card_id, owner)
-    STORE.audit("", "delete_card", card_id)
+    STORE.audit("", "delete_card", card_id, owner)
     return {"status": "deleted"}
 
 
@@ -898,6 +958,10 @@ def export_card(card_id: str, http_request: Request) -> PlainTextResponse:
     )
 
 
+def _report_local_path(report_id: str) -> Path:
+    return SETTINGS.reports_dir / report_id / "report.html"
+
+
 def _ensure_report_artifact(
     report: dict[str, Any] | None, owner_id: str | None = None
 ) -> dict[str, Any] | None:
@@ -906,7 +970,7 @@ def _ensure_report_artifact(
         return report
     owner = str(report.get("owner_id") or owner_id or "local")
     report_id = str(report.get("report_id") or "")
-    path = Path(str(report.get("result_path") or ""))
+    path = _report_local_path(report_id) if report_id else Path("")
     if path.is_file():
         return report
     if storage_enabled(SETTINGS) and report_id:
@@ -916,6 +980,7 @@ def _ensure_report_artifact(
             if storage.exists(key):
                 storage.download_file(key, path)
                 if path.is_file():
+                    STORE.update_report(report_id, result_path=str(path))
                     return report
         except Exception:  # noqa: BLE001 - a TOS hiccup degrades to expired/error
             pass
@@ -1023,6 +1088,7 @@ def create_board_report(
         prefix = f"report-images/{owner}/"
         if not object_key.startswith(prefix) or ".." in object_key:
             raise HTTPException(403, "图片对象不属于当前用户")
+        temp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(dir=SETTINGS.data_dir, suffix=".png", delete=False) as tmp:
                 temp_path = Path(tmp.name)
@@ -1030,14 +1096,20 @@ def create_board_report(
             raw = temp_path.read_bytes()
             temp_path.unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
             raise HTTPException(422, f"报告图片读取失败：{type(exc).__name__}") from exc
+        finally:
+            try:
+                get_storage().delete(object_key)
+            except Exception:  # noqa: BLE001 - lifecycle rule is the fallback
+                LOG.warning("failed to delete temporary report image %s", object_key)
         if validate_png_data_url(PNG_PREFIX + base64.b64encode(raw).decode("ascii")) is None:
             raise HTTPException(422, "TOS 中的图表截图不是有效 PNG")
         validated_images.append((card_id, raw))
 
     # Invalid cards/images must not consume the high-cost-operation quota.
-    _check_report_rate(http_request.client.host if http_request.client else "local")
+    _check_report_rate(owner)
 
     report_id = uuid4().hex[:12]
     report_dir = SETTINGS.reports_dir / report_id
@@ -1080,7 +1152,7 @@ def create_board_report(
         shutil.rmtree(report_dir, ignore_errors=True)
         raise
 
-    STORE.audit("", "report_queued", f"{report_id} cards={len(ordered_ids)}")
+    STORE.audit("", "report_queued", f"{report_id} cards={len(ordered_ids)}", owner)
     REPORT_EXECUTOR.submit(process_report_job, report_id, state.llm)
     report = STORE.get_report(report_id, owner)
     return _report_out(report or {"report_id": report_id, "status": "queued"})
@@ -1109,7 +1181,7 @@ def cancel_board_report(report_id: str, http_request: Request) -> dict[str, Any]
     if report is None:
         raise HTTPException(404, "报告不存在")
     if STORE.cancel_report(report_id):
-        STORE.audit("", "report_cancelled", report_id)
+        STORE.audit("", "report_cancelled", report_id, owner)
     return _report_out(STORE.get_report(report_id, owner) or report)
 
 
@@ -1128,7 +1200,7 @@ def download_board_report(report_id: str, http_request: Request) -> FileResponse
     report = _ensure_report_artifact(report, owner) or report
     if report.get("status") != "ok":
         raise HTTPException(409, "报告尚未生成完成或已过期")
-    result_path = Path(str(report.get("result_path") or ""))
+    result_path = _report_local_path(report_id)
     try:
         resolved = result_path.resolve()
         resolved.relative_to(SETTINGS.reports_dir.resolve())
@@ -1157,7 +1229,7 @@ def export_card_html(
     if card is None:
         raise HTTPException(404, "卡片不存在")
     html_doc = render_card_brief_html(card, image=request.image)
-    STORE.audit("", "export_card_html", card_id)
+    STORE.audit("", "export_card_html", card_id, _owner(http_request))
     return Response(
         content=html_doc,
         media_type="text/html; charset=utf-8",

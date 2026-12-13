@@ -23,6 +23,7 @@ import {
   getHealth,
   getReportJob,
   presignReportImages,
+  putToPresigned,
   refreshCard,
 } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
@@ -167,14 +168,7 @@ export default function BoardPage() {
           const source = images[target.card_id];
           if (!source) continue;
           const blob = await (await fetch(source)).blob();
-          const uploaded = await fetch(target.url, {
-            method: "PUT",
-            headers: target.headers,
-            body: blob,
-          });
-          if (!uploaded.ok) {
-            throw new Error(`图表上传失败：${uploaded.status}`);
-          }
+          await putToPresigned(target.url, blob, target.headers);
           imageKeys[target.card_id] = target.key;
         }
       }

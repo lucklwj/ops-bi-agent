@@ -109,14 +109,31 @@ def ensure_runtime(settings: Settings = SETTINGS) -> None:
         return
     if not storage_enabled(settings):
         if not (settings.prepared_dir / "manifest.json").is_file():
-            raise RuntimeError("生产本地存储模式缺少 data/prepared/manifest.json")
+            exc = RuntimeError("生产本地存储模式缺少 data/prepared/manifest.json")
+            LOG.error("%s", exc)
+            try:
+                import sentry_sdk
+
+                sentry_sdk.capture_exception(exc)
+            except Exception:  # noqa: BLE001
+                pass
+            raise exc
         return
     try:
         storage = get_storage(settings)
         restore_database(storage, settings)
         restore_prepared_data(storage, settings)
-    except StorageError as exc:
-        raise RuntimeError(f"对象存储初始化失败：{exc}") from exc
+    except Exception as exc:
+        LOG.exception("production startup bootstrap failed")
+        try:
+            import sentry_sdk
+
+            sentry_sdk.capture_exception(exc)
+        except Exception:  # noqa: BLE001 - never mask the startup failure
+            pass
+        if isinstance(exc, StorageError):
+            raise RuntimeError(f"对象存储初始化失败：{exc}") from exc
+        raise
 
 
 def reset_bootstrap() -> None:

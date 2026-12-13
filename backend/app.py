@@ -16,13 +16,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .api import ROUTER, get_state
 from .auth import current_owner
 from .config import SETTINGS
-from .observability import TRACE_ID, configure_logging, init_sentry
+from .observability import TRACE_ID
 from .persistence import start_backup, stop_backup
 from .report_service import REPORT_EXECUTOR
+from .startup import initialize_process
 from .upload_service import UPLOAD_EXECUTOR
 
-configure_logging()
-init_sentry()
+initialize_process()
 LOG = logging.getLogger("bi")
 
 STATUS_CODES = {
@@ -53,12 +53,13 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        # Wait for running report/upload jobs so their final DB state is
+        # included in the last backup. In-flight model calls are bounded by
+        # LLM_TIMEOUT_SECONDS.
+        REPORT_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+        UPLOAD_EXECUTOR.shutdown(wait=True, cancel_futures=True)
         stop_backup()
         state.close()
-        # Do not leave queued report jobs or non-daemon workers behind on
-        # shutdown; in-flight LLM calls are bounded by llm_timeout.
-        REPORT_EXECUTOR.shutdown(wait=False, cancel_futures=True)
-        UPLOAD_EXECUTOR.shutdown(wait=False, cancel_futures=True)
         _ = backup
 
 

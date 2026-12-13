@@ -19,6 +19,8 @@
 - 大文件：CSV `presign -> TOS PUT -> complete(202) -> 轮询`；报告图片预签名直传后只提交 `image_keys`。
 - 可观测：`X-Trace-ID`、JSON 日志、可选 Sentry。
 - 打包：`.vefaasignore` 排除 `.env`、`.venv`、`data/`、`frontend/`、测试和文档。
+- 依赖：`boto3==1.35.0` / `botocore==1.35.0` 固定；1.36+ 的 checksum 默认变化未验证，禁止自动升级。
+- 入口：生产让 API 网关按 `/api/*` 直达后端、`/*` 到前端；前端关闭 Next rewrites，避免 SSE 双跳。
 
 ## 3. 你需要准备
 
@@ -124,7 +126,7 @@ vefaas inspect
 vefaas deploy \
   --newApp ops-bi-backend \
   --gatewayName <gateway> \
-  --command "python -m uvicorn backend.app:app --host 0.0.0.0 --port 8000" \
+  --command "python -m uvicorn backend.app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*" \
   --port 8000 \
   --yes
 ```
@@ -145,9 +147,16 @@ curl https://<backend-gateway>/api/health
 
 前端 `next.config.ts` 已 `output: "standalone"`；`npm run build` 会执行 `prepare-standalone.mjs` 复制静态资源。
 
+**推荐：同一网关按路径分流**
+
+- `/api/*` → 后端 veFaaS（**保留 `/api` 前缀**，后端路由本身是 `/api`）；
+- `/*` → 前端 veFaaS。
+
+这种模式浏览器 `/api` 直达后端，不经过 Next.js Node 代理，SSE 更稳。构建时设置：
+
 ```bash
 cd frontend
-BACKEND_URL="https://<backend-gateway>" vefaas deploy \
+NEXT_DISABLE_REWRITES=1 vefaas deploy \
   --newApp ops-bi-frontend \
   --gatewayName <gateway> \
   --buildCommand "npm run build" \
@@ -157,14 +166,32 @@ BACKEND_URL="https://<backend-gateway>" vefaas deploy \
   --yes
 ```
 
+**备选：Next rewrites 代理**
+
+如果网关不能按路径分流，必须把 `BACKEND_URL` 配在 **veFaaS 平台构建环境**（不是只写在本地 CLI 命令前），并设置 `REQUIRE_BACKEND_URL=1`，构建会在缺失时直接失败，避免把 localhost 固化进产物：
+
+```bash
+cd frontend
+BACKEND_URL="https://<backend-gateway>" REQUIRE_BACKEND_URL=1 vefaas deploy \
+  --newApp ops-bi-frontend \
+  --gatewayName <gateway> \
+  --buildCommand "npm run build" \
+  --outputPath ".next/standalone" \
+  --command "node server.js" \
+  --port 3000 \
+  --yes
+```
+
+这条路径是 浏览器 → 前端网关 → Next rewrites → 后端网关 → FastAPI，SSE 多一跳，必须在云端实测；一旦发现缓冲/超时，改用上面的路径分流或 ECS/容器。
+
 `BACKEND_URL` 必须在 build 时注入，部署后再 `vefaas env set` 不会改已固化的 rewrites。前端网关地址作为正式入口。
 
 ## 9. 上线验收
 
 1. 打开前端 HTTPS 地址，未登录应跳 `/login`。
-2. 错误邀请码 401；正确邀请码登录后进入工作台。
+2. 错误邀请码 401；同一 IP/邀请码连续失败会返回 429；正确邀请码登录后进入工作台。
 3. 用户 A 登录，用户 B 不能读取 A 的 session/board/report/upload（返回 404）。
-4. 上传 >10MB CSV：走 TOS 直传，前端轮询直到数据集就绪。
+4. 上传 >10MB CSV：走 TOS 直传，前端轮询直到数据集就绪；实例重启时 processing 任务会转 error，前端提示重新上传。
 5. 看板选择 20 张卡片生成报告：图片直传 TOS，报告生成后自动下载。
 6. 强制实例重启：数据库从备份恢复，历史会话/看板还在；上传数据集和报告能从 TOS 恢复。
 7. TOS 中能看到：
