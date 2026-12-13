@@ -35,10 +35,32 @@ if ($backendOwner) {
 $python = if (Test-Path ".venv\Scripts\python.exe") { ".venv\Scripts\python.exe" } else { "python" }
 Write-Host "python: $python" -ForegroundColor DarkGray
 
-if (-not $SkipData -and -not (Test-Path "data/prepared/manifest.json")) {
-  Write-Host "preparing datasets (first run)..." -ForegroundColor Cyan
-  & $python scripts/fetch_datasets.py
-  & $python scripts/prepare_datasets.py
+if (-not $SkipData) {
+  $needsData = -not (Test-Path "data/prepared/manifest.json")
+  if (-not $needsData) {
+    try {
+      $manifest = Get-Content "data/prepared/manifest.json" -Raw | ConvertFrom-Json
+      $views = @($manifest.datasets.online_retail_ii.views)
+      if ($views -notcontains "cohort_retention") {
+        Write-Host "dataset view cohort_retention missing; rebuilding datasets..." -ForegroundColor Cyan
+        $needsData = $true
+      }
+    } catch {
+      Write-Host "dataset manifest unreadable; rebuilding datasets..." -ForegroundColor Yellow
+      $needsData = $true
+    }
+  }
+  if ($needsData) {
+    Write-Host "preparing datasets (first run or schema update)..." -ForegroundColor Cyan
+    if (-not (Test-Path "data/raw")) {
+      & $python scripts/fetch_datasets.py
+    }
+    $prepareArgs = @("scripts/prepare_datasets.py")
+    if (Test-Path "data/prepared/manifest.json") {
+      $prepareArgs += "--force"
+    }
+    & $python @prepareArgs
+  }
 }
 
 $env:BACKEND_URL = "http://127.0.0.1:$BackendPort"
