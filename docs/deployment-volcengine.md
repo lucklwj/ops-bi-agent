@@ -101,14 +101,26 @@ FEWSHOT_ENABLED=true
 FEWSHOT_MAX_EXAMPLES=2
 CLARIFY_ENABLED=true
 INSPECTION_ENABLED=true
+# Optional P2 project limits (defaults shown):
+MAX_UPLOAD_FILES=5
+MAX_UPLOAD_PROJECT_MB=100
+MAX_PROJECT_JOINS=2
+PROJECT_VIEW_TIMEOUT_SECONDS=30
 SENTRY_DSN=<可选>
 LOG_JSON=true
 ```
 
-P1 使用 schema v8；首次启动会备份旧 SQLite 并重建 `turns`（SQLite 不能原地扩展
-CHECK 状态）。数据库快照由现有 TOS 备份自动覆盖。若升级了
-`DATA_BUNDLE_KEY` 指向的数据包，需要同步更新 `DATA_BUNDLE_SHA256`；当前
-`prepared-data-v1` 的 RFM 分位在 v8 中增加了稳定 tie-breaker，避免随机分组。
+P2 使用 schema v9；首次启动会在旧 SQLite 上写 `.pre-v9.bak`，然后做加法迁移
+（新增 `upload_files` / `upload_relations` 和 `uploads` 关联字段）。数据库快照由
+现有 TOS 备份自动覆盖。若升级了 `DATA_BUNDLE_KEY` 指向的数据包，需要同步更新
+`DATA_BUNDLE_SHA256`；当前 `prepared-data-v1` 的 RFM 分位在 v8 中增加了稳定
+tie-breaker，避免随机分组。
+
+多文件项目在 TOS 模式下会为每个文件生成独立预签名地址，上传完成后项目归档仍为
+`uploads/{owner}/{project_id}.zip`；API Gateway 只接收小 JSON，不接收文件本体。
+首次上线 P2 前请确认函数环境已配置 `MAX_UPLOAD_PROJECT_MB` 等限制，并在重启后
+保留 `.pre-v9.bak` 与数据库快照，以便回滚。
+
 `DATA_EGRESS=strict` 时不会注入历史示例；生产如需启用示例飞轮，使用
 `DATA_EGRESS=relaxed` 并确保业务允许将必要查询上下文发送给模型。
 

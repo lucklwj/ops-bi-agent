@@ -4,13 +4,16 @@ import type {
   AuthUser,
   BoardListPayload,
   BoardReportRequest,
+  ConfirmProjectRelationsPayload,
   DatasetListPayload,
   ExampleListPayload,
   HealthPayload,
   InspectionPayload,
   MonitorSummary,
   PresignPayload,
+  ProjectFile,
   RefreshPayload,
+  RelationSuggestionList,
   ReportImagePresignPayload,
   ReportJob,
   SemanticsPayload,
@@ -21,6 +24,7 @@ import type {
   TurnDetail,
   UploadJobPayload,
   UploadPayload,
+  UploadProject,
 } from "@/lib/api/types";
 
 export const API_BASE = "/api";
@@ -226,6 +230,110 @@ export async function uploadCsv(file: File): Promise<UploadPayload> {
   });
   if (!response.ok) throw await errorFromResponse(response);
   return (await response.json()) as UploadPayload;
+}
+
+async function uploadProjectFile(target: ProjectFile, file: File): Promise<void> {
+  if (!target.upload_url) {
+    throw new AppError({
+      code: "UPLOAD_TARGET_MISSING",
+      message: "upload target missing",
+      userMessage: "上传目标缺失，请重新创建项目",
+    });
+  }
+  if (target.direct) {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TOS_UPLOAD_TIMEOUT_MS);
+    try {
+      const response = await fetch(target.upload_url as string, {
+        method: "POST",
+        body: form,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!response.ok) throw await errorFromResponse(response);
+    } finally {
+      clearTimeout(timer);
+    }
+    return;
+  }
+  await putToPresigned(
+    target.upload_url,
+    file,
+    target.headers ?? { "Content-Type": "application/octet-stream" },
+  );
+}
+
+/**
+ * Multi-file project: create, upload every file to its target, complete, then
+ * poll until parsing finishes. The project is not queryable until the user
+ * explicitly confirms its relationships.
+ */
+export async function uploadProjectFiles(name: string, files: File[]): Promise<UploadProject> {
+  const created = await request<UploadProject>("/upload-projects", {
+    method: "POST",
+    body: {
+      name,
+      files: files.map((file) => ({ filename: file.name, size: file.size })),
+    },
+  });
+  if (created.files.length !== files.length) {
+    throw new AppError({
+      code: "PROJECT_FILES_MISMATCH",
+      message: "project file targets mismatch",
+      userMessage: "上传目标数量不一致，请重试",
+    });
+  }
+  for (let index = 0; index < files.length; index += 1) {
+    await uploadProjectFile(created.files[index], files[index]);
+  }
+  await request<UploadProject>(`/upload-projects/${encodeURIComponent(created.project_id)}/complete`, {
+    method: "POST",
+  });
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const project = await getUploadProject(created.project_id);
+    if (project.status === "ok") return project;
+    if (project.status === "error") {
+      throw new AppError({
+        code: "PROJECT_FAILED",
+        message: project.error ?? "project upload failed",
+        userMessage: project.error ?? "项目文件解析失败",
+        retryable: false,
+      });
+    }
+  }
+  throw new AppError({
+    code: "PROJECT_TIMEOUT",
+    message: "project upload timed out",
+    userMessage: "项目解析超时，请稍后重试",
+    retryable: true,
+  });
+}
+
+export function getUploadProject(projectId: string): Promise<UploadProject> {
+  return request<UploadProject>(`/upload-projects/${encodeURIComponent(projectId)}`);
+}
+
+export function getProjectRelations(
+  projectId: string,
+  primary?: string,
+): Promise<RelationSuggestionList> {
+  const query = primary ? `?primary=${encodeURIComponent(primary)}` : "";
+  return request<RelationSuggestionList>(
+    `/upload-projects/${encodeURIComponent(projectId)}/relations${query}`,
+  );
+}
+
+export function confirmProjectRelations(
+  projectId: string,
+  payload: ConfirmProjectRelationsPayload,
+): Promise<UploadProject> {
+  return request<UploadProject>(`/upload-projects/${encodeURIComponent(projectId)}/relations`, {
+    method: "POST",
+    body: payload,
+  });
 }
 
 export function pinTurn(

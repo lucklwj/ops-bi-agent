@@ -11,6 +11,7 @@
 - 诊断类问题（“为什么最近下跌”）自动走 2 步：整体趋势 → 异常月按国家拆解，过程可见
 - 首购/新客/留存问题走 cohort 视图：按首购月给出首购规模与第 1–12 个月回访人数
 - 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
+- 多文件上传项目：自动探测同名关联键，用户确认主表与 join 后生成只读 VIEW，再进入同一套分析链路
 - 内置可观测性面板：耗时 / Token / **自愈率**
 - 36 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
 - 业务术语 / 上传数据自定义口径（受限公式 AST，不存 SQL）；点赞生成待审核 Planner 示例，按 owner + dataset 检索 Top 2
@@ -23,7 +24,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 133 · Vitest + RTL 60 · Playwright 7（系统 Chrome） |
+| 测试 | pytest 146 · Vitest + RTL 62 · Playwright 8（系统 Chrome） |
 
 ## 快速开始
 
@@ -84,6 +85,7 @@ npm run start          # 3000（standalone）
 | [`docs/deployment-volcengine.md`](docs/deployment-volcengine.md) | 火山引擎 veFaaS 上线：TOS、登录隔离、备份与部署命令 |
 | [`benchmarks/README.md`](benchmarks/README.md) | 离线评测题库、指标定义、运行方式与诚实性边界 |
 | [`docs/phase1-semantics-benchmark.md`](docs/phase1-semantics-benchmark.md) | P1：Benchmark、业务口径、示例飞轮、澄清协议与数据体检 |
+| [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md) | P2：多文件上传、关系确认、只读 VIEW 与防锁/防冲突设计 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -147,6 +149,12 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | POST | `/api/uploads/presign` | 生产环境 TOS 预签名直传 |
 | POST | `/api/uploads/{id}/complete` | 完成 TOS 上传，返回 202 并异步解析 |
 | GET | `/api/uploads/{id}` | 上传任务状态与数据集 |
+| POST | `/api/upload-projects` | 创建多文件项目与各文件上传目标 |
+| POST | `/api/upload-projects/{id}/files/{file_id}` | 本地模式项目文件直传 |
+| POST | `/api/upload-projects/{id}/complete` | 项目文件齐全后异步解析（202） |
+| GET | `/api/upload-projects/{id}` | 项目与文件状态 |
+| GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键与右侧键诊断 |
+| POST | `/api/upload-projects/{id}/relations` | 确认主表/关联/join 并构建 VIEW |
 | POST | `/api/boards/reports/images/presign` | 报告图表图片 TOS 直传 |
 | POST | `/api/sessions` | 按 dataset_id 开会话 |
 | GET | `/api/sessions/{id}` | 会话详情（数据集 + 模型模式） |
@@ -177,18 +185,18 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 133 项
+.venv\Scripts\python -m pytest tests -q      # 146 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，60 项
+npm test            # Vitest + RTL，62 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
 # 真实浏览器（先起 8000 + 3000；使用系统 Chrome）
-npm run e2e         # 7 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 综合报告 / 监控
+npm run e2e         # 8 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 综合报告 / 监控 / 多表项目
 node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ```
 
@@ -207,7 +215,7 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **统一错误结构**：所有非 2xx 响应为 `{"error":{"code","message","details"}}`（含 422）；堆栈只进服务端日志。
 - **SSE 事件**：常规 `stage* → chart → insight →（notice 可选）→ done | error`；歧义时 `stage* → clarify → done`，`done.status=needs_clarification`，没有 `chart/insight`，用户点击选项后携带该 option 的 `spec` 重新请求，不再次调用 planner。`error` 使用同一结构。
 - **会话可恢复**：会话与上一版 `QuerySpec` 落 SQLite；前端用 `?session=` + `/turns` 重建设对话。
-- **状态受控**：`turns.status ∈ {running, ok, error, empty, interrupted}`；客户端断开时标记 `interrupted`。
+- **状态受控**：`turns.status ∈ {running, ok, error, empty, interrupted, needs_clarification}`；客户端断开时标记 `interrupted`。
 - **时间锚点**：相对时间一律以数据集最大日期为准，禁止 `CURRENT_DATE/NOW`。
 
 ## 界面
@@ -225,7 +233,8 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 
 - 只允许单条 `SELECT`；表名白名单；禁用 `read_csv/read_parquet/attach/install/copy/pragma` 等函数；必须带 `LIMIT`；解析失败即拒绝（fail closed）。
 - 会话以**只读**方式打开模板库，并关闭 DuckDB 外部文件访问：`FROM 'x.csv'` 与 `ATTACH` 都会被引擎拒绝。
-- 上传文件仅存本地 `data/uploads/`，限制 50MB / 200 万行；每轮 SQL 均写审计。
+- 上传文件仅存本地 `data/uploads/`（或 TOS），单文件限制 50MB / 200 万行；多文件项目最多 5 个文件、总计 100MB、最多 2 个单列一跳关联；每轮 SQL 均写审计。
+- 多表项目只暴露只读 VIEW `upload`；基础表不进入 SQL guard 的表白名单，右侧关联键必须唯一且非空。
 - 洞察中的数字做**接地校验**：无法回溯到结果集的断言会被移除，而不是照发。
 - 前端不持有任何 API Key；Next 只做同源代理。
 
@@ -235,16 +244,16 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **接地会移除部分断言**：模型偶尔写结果集之外的派生数字，系统会删掉该条并加提示（刻意取舍）。
 - **生产鉴权**：生产使用邀请码换 HttpOnly Cookie，数据按 owner 隔离；本地 dev 默认无登录。多个团队成员共用一个邀请码时共享同一工作区。
 - **示例只做人工审核后生效**：点赞只代表洞察准确，不能直接证明 QuerySpec 正确；示例库中的 `pending` 示例不会进入 Prompt。`DATA_EGRESS=strict` 时禁用示例注入。
-- **自定义口径仅限上传数据集**：内置数据集只能加术语别名；上传数据集支持 sum/avg/count 的受限加减乘除公式，不支持任意 SQL 或跨表字段。
+- **自定义口径仅限上传数据集**：内置数据集只能加术语别名；上传数据集（包括多表项目生成的 VIEW 字段）支持 sum/avg/count 的受限加减乘除公式，不支持任意 SQL；关联变更会锁定术语、自定义口径、示例和看板卡片。
 - **数据体检不调用模型**：只识别月度明显突变、高缺失字段、低基数维度头部集中度；不构成因果判断。
 - **Benchmark 是小型工程回归集**：36 题、内置数据集、结果集等价，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
-- **多表上传仍未支持**：当前上传仍是一文件一数据集；关联建模单独立项，详见 `docs/phase1-semantics-benchmark.md` 的 P2 边界。
+- **多表 v1 的边界**：最多 5 个文件、主表 + 最多 2 个一跳关联、仅单列关联键、仅 one-to-one / many-to-one、`left`/`inner` join；不做复合键、多对多、自关联、多跳或自动启用关联。确认关联前不能创建会话；关联变更会关闭空闲会话并清空追问上下文，详见 [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md)。
 - **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。
 - 客户画像是快照数据，不能做「近 N 天复购」这类窗口口径，只能用累计购买次数近似（会显式标注）。
 - 交易数据没有品类字段，商品维度只能用 `description` / `stock_code`。
-- 上传数据集默认提供通用指标（行数、数值列求和/均值）；可在“业务术语与口径”中为单表上传数据定义受限自定义口径，业务含义仍由 owner 确认。
+- 上传数据集默认提供通用指标（行数、数值列求和/均值）；可在“业务术语与口径”中为上传数据（单表或多表 VIEW 暴露的字段）定义受限自定义口径，业务含义仍由 owner 确认。
 
 ## Git
 

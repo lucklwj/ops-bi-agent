@@ -97,6 +97,34 @@ class DuckSession:
             return self._conn.execute(sql).fetchone()[0]
 
 
+def create_project_database(
+    target: Path,
+    tables: dict[str, Path],
+    view_sql: str | None = None,
+) -> None:
+    """Build a multi-table project DB with one writer connection.
+
+    Each source is first converted to its own Parquet file; this function is the
+    only place that writes tables (and optionally the final `upload` VIEW) into
+    the project DB. It is deliberately not called concurrently for one project.
+    """
+    if target.exists():
+        target.unlink()
+    loader = duckdb.connect(str(target))
+    try:
+        loader.execute(f"SET memory_limit = '{SETTINGS.duck_memory_limit}'")
+        for table, parquet in tables.items():
+            quoted = '"' + table.replace('"', '""') + '"'
+            loader.execute(
+                f"CREATE TABLE {quoted} AS SELECT * FROM read_parquet(?)",
+                [str(parquet)],
+            )
+        if view_sql:
+            loader.execute(view_sql)
+    finally:
+        loader.close()
+
+
 def create_upload_database(target: Path, parquet: Path, table: str = "upload") -> None:
     """Build a fresh session database from a normalized parquet file.
 

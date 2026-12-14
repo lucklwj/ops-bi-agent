@@ -36,14 +36,14 @@ export function DatasetPicker({
   busy: boolean;
   onRetry: () => void;
   onSelect: (dataset: Dataset) => void;
-  onUpload: (file: File) => void;
+  onUpload: (files: File[]) => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
 
   function handleFiles(files: FileList | null) {
-    const file = files?.[0];
-    if (file) onUpload(file);
+    const list = files ? Array.from(files) : [];
+    if (list.length) onUpload(list);
     if (inputRef.current) inputRef.current.value = "";
   }
 
@@ -139,6 +139,7 @@ export function DatasetPicker({
               ref={inputRef}
               id="csv-upload"
               type="file"
+              multiple
               accept=".csv,.tsv,.txt,.xlsx"
               className="sr-only"
               disabled={busy}
@@ -147,7 +148,7 @@ export function DatasetPicker({
             <UploadCloud aria-hidden className="h-6 w-6 text-muted" />
             <span className="text-[14px] font-semibold">{busy ? "正在解析…" : "拖入 CSV / 点击上传"}</span>
             <span className="text-[12px] text-muted">支持 UTF-8 / GBK，≤ 50MB 或 200 万行</span>
-            <span className="text-[11.5px] text-faint">上传后自动生成字段概览与推荐问题</span>
+            <span className="text-[11.5px] text-faint">一次选择多个文件可建立关联项目；单个文件保持原流程</span>
           </label>
         </div>
       )}

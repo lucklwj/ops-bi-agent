@@ -152,6 +152,61 @@ export interface InspectionPayload {
   updated_at?: string | null;
 }
 
+export interface ProjectFile {
+  file_id: string;
+  filename: string;
+  table_name: string;
+  status: "pending" | "processing" | "ready" | "error";
+  rows: number;
+  error: string | null;
+  upload_url?: string | null;
+  headers?: Record<string, string> | null;
+  direct?: boolean | null;
+}
+
+export interface UploadProject {
+  project_id: string;
+  name: string | null;
+  status: "pending" | "processing" | "ok" | "error";
+  files: ProjectFile[];
+  primary_table: string | null;
+  relations_confirmed: boolean;
+  needs_relations: boolean;
+  error: string | null;
+}
+
+export interface RelationSuggestion {
+  left_table: string;
+  left_column: string;
+  right_table: string;
+  right_column: string;
+  left_type: string | null;
+  right_type: string | null;
+  eligible: boolean;
+  reason: string;
+  total_rows: number;
+  non_null: number;
+  unique: number;
+  null_count: number;
+  duplicate_count: number;
+}
+
+export interface RelationSuggestionList {
+  primary_table: string;
+  tables: string[];
+  suggestions: RelationSuggestion[];
+}
+
+export interface ConfirmProjectRelationsPayload {
+  primary_table: string;
+  relations: Array<{
+    right_table: string;
+    left_column: string;
+    right_column: string;
+    join_type: "left" | "inner";
+  }>;
+}
+
 export interface PresignPayload {
   upload_id: string;
   key: string;

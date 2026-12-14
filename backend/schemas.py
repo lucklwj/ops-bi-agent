@@ -169,6 +169,73 @@ class ReportImagePresignOut(BaseModel):
     images: list[ReportImageTarget]
 
 
+class ProjectFileCreateRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    size: int = Field(gt=0)
+
+
+class UploadProjectCreateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    files: list[ProjectFileCreateRequest] = Field(min_length=1)
+
+
+class ProjectFileOut(BaseModel):
+    file_id: str
+    filename: str
+    table_name: str
+    status: str
+    rows: int = 0
+    error: str | None = None
+    upload_url: str | None = None
+    headers: dict[str, str] | None = None
+    direct: bool | None = None
+
+
+class UploadProjectOut(BaseModel):
+    project_id: str
+    name: str | None = None
+    status: str
+    files: list[ProjectFileOut] = Field(default_factory=list)
+    primary_table: str | None = None
+    relations_confirmed: bool = False
+    needs_relations: bool = False
+    error: str | None = None
+
+
+class RelationSuggestionOut(BaseModel):
+    left_table: str
+    left_column: str
+    right_table: str
+    right_column: str
+    left_type: str | None = None
+    right_type: str | None = None
+    eligible: bool = False
+    reason: str = ""
+    total_rows: int = 0
+    non_null: int = 0
+    unique: int = 0
+    null_count: int = 0
+    duplicate_count: int = 0
+
+
+class RelationSuggestionListOut(BaseModel):
+    primary_table: str
+    tables: list[str] = Field(default_factory=list)
+    suggestions: list[RelationSuggestionOut] = Field(default_factory=list)
+
+
+class RelationConfirmItem(BaseModel):
+    right_table: str = Field(min_length=1, max_length=64)
+    left_column: str = Field(min_length=1, max_length=128)
+    right_column: str = Field(min_length=1, max_length=128)
+    join_type: Literal["left", "inner"] = "left"
+
+
+class RelationsConfirmRequest(BaseModel):
+    primary_table: str = Field(min_length=1, max_length=64)
+    relations: list[RelationConfirmItem] = Field(default_factory=list)
+
+
 class UploadJobOut(BaseModel):
     upload_id: str
     status: str

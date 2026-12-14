@@ -39,6 +39,15 @@ from .inspection_service import schedule_inspection
 from .llm import MockLLM, build_llm, llm_mode_banner
 from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
+from .project_uploads import (
+    ProjectError,
+    complete_project,
+    confirm_project_relations,
+    create_project,
+    direct_upload,
+    ensure_project_folder,
+    suggest_relations,
+)
 from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
 from .report_service import REPORT_EXECUTOR, cleanup_old_reports, process_report_job
 from .semantics import (
@@ -698,6 +707,233 @@ def upload_status(upload_id: str, http_request: Request) -> dict[str, Any]:
     return _upload_out(upload, owner)
 
 
+def _project_payload(owner: str, project_id: str, *, include_targets: bool = False) -> dict[str, Any]:
+    project = STORE.get_upload(project_id, owner)
+    if project is None or project.get("kind") != "project":
+        raise HTTPException(404, "上传项目不存在")
+    files = STORE.list_upload_files(project_id, owner)
+    file_payloads = []
+    for item in files:
+        payload = {
+            "file_id": item["file_id"],
+            "filename": item.get("filename"),
+            "table_name": item["table_name"],
+            "status": item["status"],
+            "rows": item.get("rows") or 0,
+            "error": item.get("error"),
+        }
+        if include_targets:
+            payload["upload_url"] = None
+            payload["headers"] = None
+            payload["direct"] = None
+        file_payloads.append(payload)
+    return {
+        "project_id": project_id,
+        "name": project.get("filename"),
+        "status": project.get("status"),
+        "files": file_payloads,
+        "primary_table": project.get("primary_table"),
+        "relations_confirmed": bool(project.get("relations_confirmed")),
+        "needs_relations": project.get("kind") == "project"
+        and project.get("status") == "ok"
+        and not bool(project.get("relations_confirmed")),
+        "error": project.get("error"),
+    }
+
+
+def _project_error(exc: ProjectError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=str(exc))
+
+
+@ROUTER.post(
+    "/upload-projects",
+    response_model=schemas.UploadProjectOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def create_upload_project(
+    request: schemas.UploadProjectCreateRequest, http_request: Request
+) -> dict[str, Any]:
+    try:
+        result = create_project(
+            _owner(http_request),
+            request.name or "",
+            [item.model_dump() for item in request.files],
+        )
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+    files = result.pop("files", [])
+    payload = _project_payload(_owner(http_request), result["project_id"])
+    payload["files"] = files
+    return payload
+
+
+@ROUTER.post(
+    "/upload-projects/{project_id}/files/{file_id}",
+    response_model=schemas.ProjectFileOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+async def upload_project_file(
+    project_id: str,
+    file_id: str,
+    http_request: Request,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    suffix = Path(file.filename or "upload.csv").suffix.lower() or ".csv"
+    incoming = SETTINGS.data_dir / "uploads" / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    temp_path = incoming / f"{uuid4().hex}{suffix}"
+    try:
+        with temp_path.open("wb") as sink:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                sink.write(chunk)
+        try:
+            direct_upload(owner, project_id, file_id, temp_path, file.filename or "upload.csv")
+        except ProjectError as exc:
+            raise _project_error(exc) from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
+    record = STORE.get_upload_file(project_id, file_id, owner)
+    if record is None:
+        raise HTTPException(404, "项目文件不存在")
+    return {
+        "file_id": record["file_id"],
+        "filename": record.get("filename"),
+        "table_name": record["table_name"],
+        "status": record["status"],
+        "rows": record.get("rows") or 0,
+        "error": record.get("error"),
+    }
+
+
+@ROUTER.post(
+    "/upload-projects/{project_id}/complete",
+    response_model=schemas.UploadProjectOut,
+    status_code=202,
+    responses=schemas.ERROR_RESPONSES,
+)
+def complete_upload_project(project_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    try:
+        complete_project(owner, project_id)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+    return _project_payload(owner, project_id)
+
+
+@ROUTER.get(
+    "/upload-projects/{project_id}",
+    response_model=schemas.UploadProjectOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_upload_project(project_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    project = STORE.get_upload(project_id, owner)
+    if project is None or project.get("kind") != "project":
+        raise HTTPException(404, "上传项目不存在")
+    try:
+        ensure_project_folder(project_id, owner)
+    except StorageError:
+        LOG.warning("project restore unavailable: %s", project_id)
+    return _project_payload(owner, project_id)
+
+
+@ROUTER.get(
+    "/upload-projects/{project_id}/relations",
+    response_model=schemas.RelationSuggestionListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_project_relations(
+    project_id: str,
+    http_request: Request,
+    primary: str | None = Query(default=None, max_length=64),
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    project = STORE.get_upload(project_id, owner)
+    if project is None or project.get("kind") != "project":
+        raise HTTPException(404, "上传项目不存在")
+    try:
+        ensure_project_folder(project_id, owner)
+        return suggest_relations(owner, project_id, primary)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+
+
+def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
+    project = STORE.get_upload(project_id, owner)
+    if project is None or project.get("kind") != "project":
+        raise HTTPException(404, "上传项目不存在")
+    if STORE.list_terms(owner, project_id):
+        raise HTTPException(409, "项目已有业务术语，不能修改关联关系")
+    if STORE.list_custom_metrics(owner, project_id):
+        raise HTTPException(409, "项目已有自定义口径，不能修改关联关系")
+    if STORE.list_examples(owner, project_id):
+        raise HTTPException(409, "项目已有 Planner 示例，不能修改关联关系")
+    if any(card.get("dataset_id") == project_id for card in STORE.list_cards(owner)):
+        raise HTTPException(409, "项目已有看板卡片，不能修改关联关系")
+    if STORE.has_running_turn_for_dataset(owner, project_id):
+        raise HTTPException(409, "项目有正在执行的分析，请等待结束后再修改关联")
+    inspection = STORE.get_inspection(owner, project_id)
+    if inspection and inspection.get("status") in {"pending", "running"}:
+        raise HTTPException(409, "项目正在执行数据巡检，请稍后再修改关联")
+    state = get_state()
+    with state.lock:
+        active = [
+            session
+            for session in state.sessions.values()
+            if session.owner_id == owner
+            and session.meta.id == project_id
+            and session.active_turn
+        ]
+        if active:
+            raise HTTPException(409, "项目有正在执行的分析，请等待结束后再修改关联")
+        idle = [
+            session
+            for session in state.sessions.values()
+            if session.owner_id == owner and session.meta.id == project_id
+        ]
+        for session in idle:
+            state.sessions.pop(session.session_id, None)
+    for session in idle:
+        session.duck.close()
+
+
+@ROUTER.post(
+    "/upload-projects/{project_id}/relations",
+    response_model=schemas.UploadProjectOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def confirm_project_relations_endpoint(
+    project_id: str,
+    request: schemas.RelationsConfirmRequest,
+    http_request: Request,
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    _ensure_relation_change_allowed(owner, project_id)
+    try:
+        ensure_project_folder(project_id, owner)
+        confirm_project_relations(
+            owner,
+            project_id,
+            request.primary_table,
+            [item.model_dump() for item in request.relations],
+        )
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise HTTPException(503, "对象存储不可用") from exc
+    return _project_payload(owner, project_id)
+
+
 def _inspection_payload(record: dict[str, Any] | None) -> dict[str, Any]:
     record = record or {"status": "pending", "findings": []}
     return {
@@ -742,6 +978,9 @@ def refresh_dataset_inspection(dataset_id: str, http_request: Request) -> dict[s
 def create_session(request: schemas.CreateSessionRequest, http_request: Request) -> dict[str, Any]:
     owner = _owner(http_request)
     state = get_state()
+    upload = STORE.get_upload(request.dataset_id, owner)
+    if upload is not None and upload.get("kind") == "project" and not upload.get("relations_confirmed"):
+        raise HTTPException(409, "请先确认项目的表关联关系")
     meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id, owner)
     session_id = STORE.add_session(meta.id, meta.name, kind, owner)
     duck = DuckSession(duck_path, read_only=True)

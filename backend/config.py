@@ -122,6 +122,12 @@ class Settings:
     llm_thinking_disabled: bool = field(default_factory=lambda: _bool("LLM_THINKING_DISABLED", True))
 
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 50))
+    max_upload_files: int = field(default_factory=lambda: _int("MAX_UPLOAD_FILES", 5))
+    max_upload_project_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_PROJECT_MB", 100))
+    max_project_joins: int = field(default_factory=lambda: _int("MAX_PROJECT_JOINS", 2))
+    project_view_timeout_seconds: int = field(
+        default_factory=lambda: _int("PROJECT_VIEW_TIMEOUT_SECONDS", 30)
+    )
     max_upload_rows: int = field(default_factory=lambda: _int("MAX_UPLOAD_ROWS", 2_000_000))
     max_result_rows: int = field(default_factory=lambda: _int("MAX_RESULT_ROWS", 2000))
     sql_timeout_seconds: float = field(default_factory=lambda: _float("SQL_TIMEOUT_SECONDS", 10.0))

@@ -15,11 +15,12 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
 UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
+UPLOAD_FILE_STATUSES = ("pending", "processing", "ready", "error")
 EXAMPLE_STATUSES = ("pending", "approved", "rejected")
 INSPECTION_STATUSES = ("pending", "running", "ok", "error")
 
@@ -123,8 +124,37 @@ CREATE TABLE IF NOT EXISTS uploads (
     status TEXT CHECK (status IN ('pending','processing','ok','error')),
     dataset_id TEXT,
     error TEXT,
+    kind TEXT NOT NULL DEFAULT 'single',
+    primary_table TEXT,
+    relations_confirmed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS upload_files (
+    file_id TEXT PRIMARY KEY,
+    upload_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    table_name TEXT NOT NULL,
+    filename TEXT,
+    object_key TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','processing','ready','error')),
+    rows INTEGER DEFAULT 0,
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(upload_id, table_name)
+);
+CREATE TABLE IF NOT EXISTS upload_relations (
+    relation_id TEXT PRIMARY KEY,
+    upload_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    left_table TEXT NOT NULL,
+    left_column TEXT NOT NULL,
+    right_table TEXT NOT NULL,
+    right_column TEXT NOT NULL,
+    join_type TEXT NOT NULL CHECK (join_type IN ('left','inner')),
+    created_at TEXT,
+    UNIQUE(upload_id, right_table)
 );
 CREATE TABLE IF NOT EXISTS dataset_terms (
     term_id TEXT PRIMARY KEY,
@@ -197,11 +227,8 @@ class Store:
             self._conn.commit()
 
     def _pre_migration_backup(self) -> None:
-        """Keep one pre-v8 copy before a v7 turns table is rebuilt."""
+        """Keep one copy before each structural migration that needs it."""
         if not self.path.exists():
-            return
-        backup = self.path.with_name(self.path.name + ".pre-v8.bak")
-        if backup.exists():
             return
         try:
             probe = sqlite3.connect(str(self.path))
@@ -212,8 +239,14 @@ class Store:
             version = int(rows[0][0]) if rows and rows[0][0] is not None else 0
         except Exception:  # noqa: BLE001 - legacy/partial DBs are handled by normal migration
             return
-        if version < SCHEMA_VERSION:
-            shutil.copy2(self.path, backup)
+        if version < 8:
+            backup = self.path.with_name(self.path.name + ".pre-v8.bak")
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
+        if version < 9:
+            backup = self.path.with_name(self.path.name + ".pre-v9.bak")
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
@@ -236,6 +269,15 @@ class Store:
         if "owner_id" not in audit_columns:
             self._conn.execute("ALTER TABLE audit ADD COLUMN owner_id TEXT DEFAULT 'local'")
         self._conn.execute("UPDATE audit SET owner_id = 'local' WHERE owner_id IS NULL")
+        upload_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(uploads)")}
+        if "kind" not in upload_columns:
+            self._conn.execute("ALTER TABLE uploads ADD COLUMN kind TEXT NOT NULL DEFAULT 'single'")
+        if "primary_table" not in upload_columns:
+            self._conn.execute("ALTER TABLE uploads ADD COLUMN primary_table TEXT")
+        if "relations_confirmed" not in upload_columns:
+            self._conn.execute(
+                "ALTER TABLE uploads ADD COLUMN relations_confirmed INTEGER NOT NULL DEFAULT 0"
+            )
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
@@ -291,6 +333,8 @@ class Store:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_owner ON reports(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_upload_files_project ON upload_files(upload_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_upload_relations_project ON upload_relations(upload_id)")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_terms_owner_dataset ON dataset_terms(owner_id, dataset_id)"
         )
@@ -709,16 +753,21 @@ class Store:
 
     def interrupt_stale_uploads(self) -> int:
         rows = self.execute(
-            "SELECT count(*) AS n FROM uploads WHERE status = 'processing'"
+            "SELECT count(*) AS n FROM uploads WHERE status IN ('pending','processing')"
         )
         count = int(rows[0]["n"]) if rows else 0
         if count:
             self.execute(
                 "UPDATE uploads SET status = 'error', "
                 "error = '服务重启导致上传中断，请重新上传', updated_at = ? "
-                "WHERE status = 'processing'",
+                "WHERE status IN ('pending','processing')",
                 (_now(),),
             )
+        self.execute(
+            "UPDATE upload_files SET status = 'error', error = '服务重启导致文件解析中断', "
+            "updated_at = ? WHERE status = 'processing'",
+            (_now(),),
+        )
         return count
 
     def delete_report(self, report_id: str) -> None:
@@ -740,15 +789,30 @@ class Store:
         status: str = "pending",
         dataset_id: str | None = None,
         error: str | None = None,
+        kind: str = "single",
     ) -> None:
         if status not in UPLOAD_STATUSES:
             raise ValueError(f"invalid upload status: {status!r}")
         now = _now()
         self.execute(
             "INSERT OR REPLACE INTO uploads "
-            "(upload_id, owner_id, filename, object_key, status, dataset_id, error, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (upload_id, owner_id, filename, object_key, status, dataset_id, error, now, now),
+            "(upload_id, owner_id, filename, object_key, status, dataset_id, error, kind, "
+            "primary_table, relations_confirmed, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                upload_id,
+                owner_id,
+                filename,
+                object_key,
+                status,
+                dataset_id,
+                error,
+                kind,
+                None,
+                0,
+                now,
+                now,
+            ),
         )
 
     def update_upload(self, upload_id: str, **fields: Any) -> None:
@@ -770,6 +834,110 @@ class Store:
                 (upload_id, owner_id),
             )
         return dict(rows[0]) if rows else None
+
+    # -- multi-file upload projects --------------------------------------
+    def register_upload_file(
+        self,
+        upload_id: str,
+        owner_id: str,
+        file_id: str,
+        table_name: str,
+        filename: str,
+        object_key: str | None,
+        status: str = "pending",
+    ) -> None:
+        if status not in UPLOAD_FILE_STATUSES:
+            raise ValueError(f"invalid upload file status: {status!r}")
+        now = _now()
+        self.execute(
+            "INSERT INTO upload_files "
+            "(file_id, upload_id, owner_id, table_name, filename, object_key, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (file_id, upload_id, owner_id, table_name, filename, object_key, status, now, now),
+        )
+
+    def update_upload_file(self, file_id: str, **fields: Any) -> None:
+        if "status" in fields and fields["status"] not in UPLOAD_FILE_STATUSES:
+            raise ValueError(f"invalid upload file status: {fields['status']!r}")
+        if not fields:
+            return
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.execute(
+            f"UPDATE upload_files SET {assignments} WHERE file_id = ?",
+            (*fields.values(), file_id),
+        )
+
+    def get_upload_file(
+        self, upload_id: str, file_id: str, owner_id: str
+    ) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM upload_files WHERE upload_id = ? AND file_id = ? AND owner_id = ?",
+            (upload_id, file_id, owner_id),
+        )
+        return dict(rows[0]) if rows else None
+
+    def list_upload_files(self, upload_id: str, owner_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM upload_files WHERE upload_id = ? AND owner_id = ? ORDER BY rowid",
+            (upload_id, owner_id),
+        )
+        return [dict(row) for row in rows]
+
+    def clear_upload_relations(self, upload_id: str, owner_id: str | None = None) -> None:
+        if owner_id is None:
+            self.execute("DELETE FROM upload_relations WHERE upload_id = ?", (upload_id,))
+        else:
+            self.execute(
+                "DELETE FROM upload_relations WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+
+    def replace_upload_relations(
+        self, upload_id: str, owner_id: str, relations: list[dict[str, Any]]
+    ) -> None:
+        self.clear_upload_relations(upload_id, owner_id)
+        now = _now()
+        for item in relations:
+            self.execute(
+                "INSERT INTO upload_relations "
+                "(relation_id, upload_id, owner_id, left_table, left_column, right_table, right_column, "
+                "join_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "rel_" + uuid.uuid4().hex[:10],
+                    upload_id,
+                    owner_id,
+                    item["left_table"],
+                    item["left_column"],
+                    item["right_table"],
+                    item["right_column"],
+                    item["join_type"],
+                    now,
+                ),
+            )
+
+    def list_upload_relations(self, upload_id: str, owner_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM upload_relations WHERE upload_id = ? AND owner_id = ? ORDER BY rowid",
+            (upload_id, owner_id),
+        )
+        return [dict(row) for row in rows]
+
+    def clear_project_session_contexts(self, owner_id: str, dataset_id: str) -> int:
+        """Historical turns stay, but follow-up specs/anchors must not outlive a view rebuild."""
+        return self.execute_rowcount(
+            "UPDATE sessions SET last_spec = NULL, analysis_context = NULL, updated_at = ? "
+            "WHERE owner_id = ? AND dataset_id = ?",
+            (_now(), owner_id, dataset_id),
+        )
+
+    def has_running_turn_for_dataset(self, owner_id: str, dataset_id: str) -> bool:
+        rows = self.execute(
+            "SELECT COUNT(*) AS n FROM turns t JOIN sessions s ON s.session_id = t.session_id "
+            "WHERE s.owner_id = ? AND s.dataset_id = ? AND t.status = 'running'",
+            (owner_id, dataset_id),
+        )
+        return bool(rows and int(rows[0]["n"]) > 0)
 
     # -- owner-defined semantics ----------------------------------------
     def add_term(

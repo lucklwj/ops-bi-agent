@@ -16,6 +16,7 @@ import { DatasetPicker } from "@/features/workbench/components/dataset-picker";
 import { DatasetSummary, ProfilePanel } from "@/features/workbench/components/dataset-summary";
 import { ExamplesDialog } from "@/features/workbench/components/examples-dialog";
 import { InspectionPanel } from "@/features/workbench/components/inspection-panel";
+import { ProjectRelationsDialog } from "@/features/workbench/components/project-relations-dialog";
 import { QuestionChips } from "@/features/workbench/components/question-chips";
 import { SemanticsDialog } from "@/features/workbench/components/semantics-dialog";
 import { SqlDrawer } from "@/features/workbench/components/sql-drawer";
@@ -28,9 +29,10 @@ import {
   pinTurn,
   sendFeedback,
   uploadCsv,
+  uploadProjectFiles,
 } from "@/lib/api/client";
 import { isAppError, normalizeError } from "@/lib/api/errors";
-import type { ChartPayload, Dataset, LlmMode, SessionPayload } from "@/lib/api/types";
+import type { ChartPayload, Dataset, LlmMode, SessionPayload, UploadProject } from "@/lib/api/types";
 import { streamChat } from "@/lib/stream/chat";
 import {
   applyChart,
@@ -77,6 +79,7 @@ export default function WorkbenchPage() {
   const [highlightField, setHighlightField] = useState("");
   const [toast, setToast] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [project, setProject] = useState<UploadProject | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -188,17 +191,34 @@ export default function WorkbenchPage() {
     }
   }
 
-  async function handleUpload(file: File) {
+  async function handleUploadFiles(files: File[]) {
+    if (!files.length) return;
     setUploading(true);
     try {
-      const uploaded = await uploadCsv(file);
-      const payload = await createSession(uploaded.upload_id);
-      router.replace(`/workbench?session=${payload.session_id}`);
-      setToast(`已解析 ${uploaded.dataset.rows.toLocaleString("zh-CN")} 行，字段概览已就绪`);
+      if (files.length === 1) {
+        const uploaded = await uploadCsv(files[0]);
+        const payload = await createSession(uploaded.upload_id);
+        router.replace(`/workbench?session=${payload.session_id}`);
+        setToast(`已解析 ${uploaded.dataset.rows.toLocaleString("zh-CN")} 行，字段概览已就绪`);
+        return;
+      }
+      const uploadedProject = await uploadProjectFiles(files[0].name, files);
+      setProject(uploadedProject);
+      setToast("文件已解析，请确认表关联后开始分析");
     } catch (error) {
       setToast(`上传失败：${normalizeError(error).userMessage}`);
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function startProject(projectId: string) {
+    try {
+      const payload = await createSession(projectId);
+      router.replace(`/workbench?session=${payload.session_id}`);
+      setToast("关联视图已就绪，开始分析");
+    } catch (error) {
+      setToast(`创建会话失败：${normalizeError(error).userMessage}`);
     }
   }
 
@@ -338,7 +358,15 @@ export default function WorkbenchPage() {
           busy={uploading}
           onRetry={() => void loadDatasets()}
           onSelect={(dataset) => void startDataset(dataset)}
-          onUpload={(file) => void handleUpload(file)}
+          onUpload={(files) => void handleUploadFiles(files)}
+        />
+        <ProjectRelationsDialog
+          project={project}
+          onClose={() => setProject(null)}
+          onConfirmed={(projectId) => {
+            setProject(null);
+            void startProject(projectId);
+          }}
         />
         <Toast message={toast} />
       </>

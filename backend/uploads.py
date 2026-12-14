@@ -138,7 +138,53 @@ def _read_table(path: Path) -> pl.DataFrame:
     raise UploadError(f"无法解析该文件（{'；'.join(errors[:3])}）")
 
 
-def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
+def _identifier_column(name: str) -> bool:
+    value = str(name).lower()
+    return bool(re.search(r"(^id$|_id$|(^|_)code$|编号|编码)", value))
+
+
+def _read_table_preserving_id_text(path: Path) -> pl.DataFrame:
+    """Project CSV reader: ID/code columns are read as text, preserving 00123.
+
+    Reading them as text also means numeric-looking IDs on the two sides of a
+    relationship never silently become different types. The ordinary single-file
+    upload reader is intentionally left unchanged.
+    """
+    errors: list[str] = []
+    primary = _detect_encoding(path)
+    encodings = [primary, "gbk" if primary == "utf8" else "utf8", "utf8-lossy"]
+    for separator in (",", ";", "\t", "|"):
+        for encoding in encodings:
+            try:
+                header = pl.read_csv(
+                    path,
+                    separator=separator,
+                    encoding=encoding,
+                    n_rows=0,
+                )
+                overrides = {
+                    str(name): pl.Utf8 for name in header.columns if _identifier_column(str(name))
+                }
+                frame = pl.read_csv(
+                    path,
+                    separator=separator,
+                    encoding=encoding,
+                    infer_schema_length=2000,
+                    try_parse_dates=True,
+                    null_values=["", "NA", "N/A", "null", "NULL"],
+                    schema_overrides=overrides,
+                )
+                if frame.width >= 2:
+                    return frame
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{separator!r}/{encoding}: {type(exc).__name__}")
+    try:
+        return _read_table(path)
+    except UploadError as exc:
+        raise UploadError(f"无法解析该文件（{'；'.join(errors[:3])}）") from exc
+
+
+def _coerce_frame(frame: pl.DataFrame, *, preserve_integers: bool = False) -> pl.DataFrame:
     clean = _dedupe([_slug(column) for column in frame.columns])
     frame = frame.rename(dict(zip(frame.columns, clean)))
     casts = []
@@ -147,6 +193,8 @@ def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
             continue
         if _is_time_name(name):
             casts.append(pl.col(name).cast(pl.Utf8, strict=False).alias(name))
+        elif preserve_integers and dtype.is_integer():
+            casts.append(pl.col(name).cast(pl.Int64, strict=False).alias(name))
         elif dtype.is_numeric():
             casts.append(pl.col(name).cast(pl.Float64, strict=False).alias(name))
         else:
@@ -175,16 +223,54 @@ def _coerce_frame(frame: pl.DataFrame) -> pl.DataFrame:
     return frame
 
 
+def _raw_upload_frame(raw_path: Path, suffix: str, *, preserve_id_text: bool = False) -> pl.DataFrame:
+    if suffix in {".xlsx", ".xls"}:
+        frame = pl.read_excel(raw_path, engine="calamine")
+        if isinstance(frame, dict):
+            frame = next(iter(frame.values()))
+    elif preserve_id_text:
+        frame = _read_table_preserving_id_text(raw_path)
+    else:
+        frame = _read_table(raw_path)
+    if frame.height > SETTINGS.max_upload_rows:
+        frame = frame.head(SETTINGS.max_upload_rows)
+    return frame
+
+
+def parse_upload_frame(raw_path: Path, suffix: str) -> pl.DataFrame:
+    """Read one source file with the same validation/coercion as single uploads."""
+    return _coerce_frame(_raw_upload_frame(raw_path, suffix))
+
+
+def parse_upload_frame_with_labels(
+    raw_path: Path, suffix: str
+) -> tuple[pl.DataFrame, dict[str, str]]:
+    """Return normalized frame and normalized-name -> original friendly label."""
+    raw = _raw_upload_frame(raw_path, suffix, preserve_id_text=True)
+    raw_columns = [str(column) for column in raw.columns]
+    frame = _coerce_frame(raw, preserve_integers=True)
+    labels = (
+        {normalized: original for normalized, original in zip(frame.columns, raw_columns)}
+        if len(frame.columns) == len(raw_columns)
+        else {}
+    )
+    return frame, labels
+
+
 def _generic_meta(
     upload_id: str,
     filename: str,
     table: str,
     conn: duckdb.DuckDBPyConnection,
     row_count: int,
+    *,
+    time_field: str | None = None,
+    labels: dict[str, str] | None = None,
 ) -> tuple[DatasetMeta, dict[str, MetricRef]]:
     profile = _column_profile(conn, table)
+    profile_names = {column["name"] for column in profile}
     for column in profile:
-        column["label"] = column["name"]
+        column["label"] = (labels or {}).get(column["name"], column["name"])
         column["synonyms"] = []
     numeric = [
         column
@@ -193,9 +279,11 @@ def _generic_meta(
     ]
     temporal = [column for column in profile if "date" in str(column["type"]).lower() or "time" in str(column["type"]).lower()]
     anchor = date.today()
-    time_field = ""
-    if temporal:
-        time_field = temporal[0]["name"]
+    if time_field is None:
+        time_field = temporal[0]["name"] if temporal else ""
+    elif time_field not in profile_names:
+        time_field = ""
+    if time_field:
         try:
             value = conn.execute(f'SELECT max("{time_field}") FROM {table}').fetchone()[0]
             if isinstance(value, (date, datetime)):
@@ -216,26 +304,27 @@ def _generic_meta(
     }
     for column in numeric[:6]:
         name = column["name"]
+        label = column.get("label") or name
         column_format = "integer" if str(column["type"]).lower() in {"bigint", "integer", "int"} else "number"
         metrics[f"sum_{name}"] = MetricRef(
             id=f"sum_{name}",
-            name=f"{name}合计",
+            name=f"{label}合计",
             source=table,
             kind="simple",
             expr=f'SUM("{name}")',
             format=column_format,
             default_chart="bar",
-            synonyms=[name, f"{name}合计"],
+            synonyms=[name, f"{label}合计"],
         )
         metrics[f"avg_{name}"] = MetricRef(
             id=f"avg_{name}",
-            name=f"{name}均值",
+            name=f"{label}均值",
             source=table,
             kind="simple",
             expr=f'AVG("{name}")',
             format=column_format,
             default_chart="bar",
-            synonyms=[f"{name}均值", f"{name}平均"],
+            synonyms=[f"{label}均值", f"{label}平均"],
         )
 
     dimensions = [column for column in profile if 1 < column["distinct"] <= 200 and column["name"] != time_field]
@@ -244,7 +333,7 @@ def _generic_meta(
         dim, metric = dimensions[0], numeric[0]
         questions.append(
             {
-                "text": f"各{dim['name']}的{metric['name']}对比",
+                "text": f"各{dim.get('label') or dim['name']}的{metric['name']}对比",
                 "spec": {
                     "intent": "breakdown",
                     "source": table,
