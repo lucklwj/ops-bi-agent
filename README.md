@@ -24,7 +24,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 146 · Vitest + RTL 62 · Playwright 8（系统 Chrome） |
+| 测试 | pytest 153 · Vitest + RTL 64 · Playwright 8（系统 Chrome） |
 
 ## 快速开始
 
@@ -149,11 +149,14 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | POST | `/api/uploads/presign` | 生产环境 TOS 预签名直传 |
 | POST | `/api/uploads/{id}/complete` | 完成 TOS 上传，返回 202 并异步解析 |
 | GET | `/api/uploads/{id}` | 上传任务状态与数据集 |
+| GET | `/api/upload-projects?scope=unconfirmed` | 当前 owner 的待确认/失败多表项目 |
 | POST | `/api/upload-projects` | 创建多文件项目与各文件上传目标 |
-| POST | `/api/upload-projects/{id}/files/{file_id}` | 本地模式项目文件直传 |
+| POST | `/api/upload-projects/{id}/files/{file_id}` | 本地模式项目文件直传（流式大小限制） |
 | POST | `/api/upload-projects/{id}/complete` | 项目文件齐全后异步解析（202） |
 | GET | `/api/upload-projects/{id}` | 项目与文件状态 |
-| GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键与右侧键诊断 |
+| DELETE | `/api/upload-projects/{id}` | 清理未确认项目及其 TOS 源文件/归档 |
+| GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键、列元数据与右侧键诊断 |
+| POST | `/api/upload-projects/{id}/relations/preview` | 对任意左右列做只读关联预览校验 |
 | POST | `/api/upload-projects/{id}/relations` | 确认主表/关联/join 并构建 VIEW |
 | POST | `/api/boards/reports/images/presign` | 报告图表图片 TOS 直传 |
 | POST | `/api/sessions` | 按 dataset_id 开会话 |
@@ -185,13 +188,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 146 项
+.venv\Scripts\python -m pytest tests -q      # 153 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，62 项
+npm test            # Vitest + RTL，64 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 

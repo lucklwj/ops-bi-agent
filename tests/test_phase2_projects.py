@@ -5,7 +5,10 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import threading
 import time
+import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ from backend import api as api_module
 from backend import project_uploads
 from backend import uploads as uploads_module
 from backend.app import app
+from backend.locks import dataset_lock
 from backend.store import STORE, Store
 from backend.uploads import UPLOAD_ROOT, load_upload
 
@@ -217,7 +221,11 @@ def test_duplicate_right_key_is_rejected_with_diagnostic():
         },
     )
     assert confirm.status_code == 409
-    assert "重复" in confirm.json()["error"]["message"]
+    error = confirm.json()["error"]
+    assert error["code"] == "RELATION_KEY_INVALID"
+    assert error["details"]["right_table"] == "customers"
+    assert error["details"]["duplicate_count"] == 1
+    assert "重复" in error["message"]
 
 
 def test_primary_time_field_and_unmatched_left_join_trap():
@@ -225,7 +233,7 @@ def test_primary_time_field_and_unmatched_left_join_trap():
     files = [
         (
             "orders.csv",
-            "order_id,customer_id,order_date,amount\n1,10,2026-01-01,100\n2,99,2026-01-02,200\n".encode(),
+            "order_id,customer_id,order_date,amount\n1,10,2026-01-01,100\n2,99,2026-01-02,200\n3,,2026-01-03,300\n".encode(),
         ),
         (
             "customers.csv",
@@ -252,7 +260,7 @@ def test_primary_time_field_and_unmatched_left_join_trap():
     session = client.post("/api/sessions", json={"dataset_id": project_id}).json()
     dataset = session["dataset"]
     assert dataset["time_field"] == "order_date"
-    assert any("LEFT JOIN" in trap for trap in dataset["traps"])
+    assert any("LEFT JOIN" in trap and "2/3" in trap for trap in dataset["traps"])
 
 
 def test_relation_change_evicts_idle_session_and_locks_on_dependencies():
@@ -307,6 +315,7 @@ def test_type_mismatch_and_session_gate_are_rejected():
     # Before confirmation, creating a session must not expose the base tables.
     gate = client.post("/api/sessions", json={"dataset_id": project_id})
     assert gate.status_code == 409
+    assert gate.json()["error"]["code"] == "PROJECT_RELATIONS_UNCONFIRMED"
     confirm = client.post(
         f"/api/upload-projects/{project_id}/relations",
         json={
@@ -322,6 +331,8 @@ def test_type_mismatch_and_session_gate_are_rejected():
         },
     )
     assert confirm.status_code == 400
+    assert confirm.json()["error"]["code"] == "RELATION_TYPE_MISMATCH"
+    assert confirm.json()["error"]["details"]["right_family"] == "string"
 
     # Empty-string right keys must be caught before a view is built.
     project2 = _upload_project(
@@ -350,6 +361,7 @@ def test_type_mismatch_and_session_gate_are_rejected():
         },
     )
     assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "RELATION_KEY_INVALID"
 
 
 def test_relation_change_locks_on_boards_examples_and_active_turns():
@@ -384,6 +396,8 @@ def test_relation_change_locks_on_boards_examples_and_active_turns():
     try:
         locked = client.post(f"/api/upload-projects/{project_id}/relations", json=relation)
         assert locked.status_code == 409
+        assert locked.json()["error"]["code"] == "PROJECT_RELATIONS_LOCKED"
+        assert "boards" in locked.json()["error"]["details"]["blockers"]
         assert "看板" in locked.json()["error"]["message"]
     finally:
         STORE.delete_card(card_id, owner_id="local")
@@ -394,6 +408,8 @@ def test_relation_change_locks_on_boards_examples_and_active_turns():
     try:
         locked = client.post(f"/api/upload-projects/{project_id}/relations", json=relation)
         assert locked.status_code == 409
+        assert locked.json()["error"]["code"] == "PROJECT_RELATIONS_LOCKED"
+        assert "fewshot_examples" in locked.json()["error"]["details"]["blockers"]
         assert "示例" in locked.json()["error"]["message"]
     finally:
         STORE.execute("DELETE FROM fewshot_examples WHERE example_id = ?", (example["example_id"],))
@@ -411,6 +427,8 @@ def test_relation_change_locks_on_boards_examples_and_active_turns():
     try:
         locked = client.post(f"/api/upload-projects/{project_id}/relations", json=relation)
         assert locked.status_code == 409
+        assert locked.json()["error"]["code"] == "PROJECT_BUSY"
+        assert locked.json()["error"]["details"]["blocker"] == "turn"
         assert "正在执行" in locked.json()["error"]["message"]
     finally:
         STORE.execute("DELETE FROM turns WHERE turn_id = ?", (turn_id,))
@@ -548,6 +566,12 @@ def test_project_tos_archive_restore_and_relation_roundtrip(monkeypatch):
             ],
         )
         assert load_upload(project_id, owner) is not None
+        archive_key = f"uploads/{owner}/{project_id}.zip"
+        with zipfile.ZipFile(io.BytesIO(storage.objects[archive_key])) as bundle:
+            names = [name.replace("\\", "/") for name in bundle.namelist()]
+        assert "meta.json" in names
+        assert "session.duckdb" in names
+        assert not any("source." in name for name in names)
         # Simulate a fresh container: the local folder disappears, TOS archive remains.
         shutil.rmtree(UPLOAD_ROOT / project_id, ignore_errors=True)
         restored = load_upload(project_id, owner)
@@ -603,6 +627,8 @@ def test_project_file_count_and_total_size_limits():
         },
     )
     assert too_many.status_code == 400
+    assert too_many.json()["error"]["code"] == "TOO_MANY_FILES"
+    assert too_many.json()["error"]["details"]["max_files"] == 5
     too_large = client.post(
         "/api/upload-projects",
         json={
@@ -614,6 +640,217 @@ def test_project_file_count_and_total_size_limits():
         },
     )
     assert too_large.status_code == 413
+    assert too_large.json()["error"]["code"] == "PROJECT_TOO_LARGE"
+    assert too_large.json()["error"]["details"]["max_mb"] == 100
+
+
+def test_project_failure_keeps_ready_files_and_reports_reason(monkeypatch):
+    client = TestClient(app)
+    files = _default_files()
+    created = client.post(
+        "/api/upload-projects",
+        json={
+            "name": "失败任务",
+            "files": [{"filename": name, "size": len(payload)} for name, payload in files],
+        },
+    )
+    project = created.json()
+    project_id = project["project_id"]
+    for target, (filename, payload) in zip(project["files"], files):
+        response = client.post(
+            target["upload_url"],
+            files={"file": (filename, io.BytesIO(payload), "text/csv")},
+        )
+        assert response.status_code == 200, response.text
+    STORE.update_upload(project_id, status="processing")
+    for file in STORE.list_upload_files(project_id, "local"):
+        STORE.update_upload_file(file["file_id"], status="processing")
+
+    real_parse = project_uploads.parse_upload_frame_with_labels
+    calls = 0
+
+    def fail_second(path, suffix):
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("模拟解析失败")
+        return real_parse(path, suffix)
+
+    monkeypatch.setattr(project_uploads, "parse_upload_frame_with_labels", fail_second)
+    project_uploads.process_project_job(project_id, "local")
+    current = STORE.list_upload_files(project_id, "local")
+    assert current[0]["status"] == "ready"
+    assert current[1]["status"] == "error"
+    assert "模拟解析失败" in (current[1]["error"] or "")
+    record = STORE.get_upload(project_id, "local")
+    assert record["status"] == "error"
+    assert "模拟解析失败" in (record["error"] or "")
+
+
+def test_project_direct_upload_stream_limit(monkeypatch):
+    client = TestClient(app)
+    created = client.post(
+        "/api/upload-projects",
+        json={
+            "name": "大文件",
+            "files": [{"filename": "orders.csv", "size": 10}],
+        },
+    ).json()
+    target = created["files"][0]
+    monkeypatch.setattr(
+        api_module,
+        "SETTINGS",
+        replace(api_module.SETTINGS, max_upload_mb=1),
+    )
+    oversized = b"x" * (1024 * 1024 + 1)
+    response = client.post(
+        target["upload_url"],
+        files={"file": ("orders.csv", io.BytesIO(oversized), "text/csv")},
+    )
+    assert response.status_code == 413
+    error = response.json()["error"]
+    assert error["code"] == "FILE_TOO_LARGE"
+    assert error["details"]["max_mb"] == 1
+
+
+def test_single_column_csv_id_text_is_preserved():
+    client = TestClient(app)
+    files = [
+        ("orders.csv", "order_id,customer_id,amount\n1,00123,10\n".encode()),
+        ("customers.csv", "customer_id\n00123\n".encode()),
+    ]
+    project = _upload_project(client, files)
+    suggestions = client.get(f"/api/upload-projects/{project['project_id']}/relations").json()
+    candidate = next(item for item in suggestions["suggestions"] if item["right_table"] == "customers")
+    assert candidate["left_type"] == "VARCHAR"
+    assert candidate["right_type"] == "VARCHAR"
+    confirm = client.post(
+        f"/api/upload-projects/{project['project_id']}/relations",
+        json={
+            "primary_table": "orders",
+            "relations": [
+                {
+                    "right_table": "customers",
+                    "left_column": "customer_id",
+                    "right_column": "customer_id",
+                    "join_type": "left",
+                }
+            ],
+        },
+    )
+    assert confirm.status_code == 200, confirm.text
+
+
+def test_excel_numeric_id_joins_csv_text_id():
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["customer_id", "name"])
+    sheet.append([123, "Alice"])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    client = TestClient(app)
+    files = [
+        ("orders.csv", "order_id,customer_id,amount\n1,123,10\n".encode()),
+        ("customers.xlsx", buffer.getvalue()),
+    ]
+    project = _upload_project(client, files)
+    suggestions = client.get(f"/api/upload-projects/{project['project_id']}/relations").json()
+    candidate = next(item for item in suggestions["suggestions"] if item["right_table"] == "customers")
+    assert candidate["left_type"] == "VARCHAR"
+    assert candidate["right_type"] == "VARCHAR"
+    assert candidate["eligible"] is True
+
+
+def test_relation_preview_supports_different_column_names():
+    client = TestClient(app)
+    files = [
+        ("orders.csv", "order_id,buyer_id,amount\n1,C10,10\n2,C20,20\n".encode()),
+        ("customers.csv", "customer_id,name\nC10,Alice\nC20,Bob\n".encode()),
+    ]
+    project = _upload_project(client, files)
+    project_id = project["project_id"]
+    metadata = client.get(f"/api/upload-projects/{project_id}/relations").json()
+    assert "buyer_id" in {column["name"] for column in metadata["columns"]["orders"]}
+    preview = client.post(
+        f"/api/upload-projects/{project_id}/relations/preview",
+        json={
+            "primary_table": "orders",
+            "left_column": "buyer_id",
+            "right_table": "customers",
+            "right_column": "customer_id",
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["eligible"] is True
+    assert preview.json()["unique"] == 2
+    confirm = client.post(
+        f"/api/upload-projects/{project_id}/relations",
+        json={
+            "primary_table": "orders",
+            "relations": [
+                {
+                    "right_table": "customers",
+                    "left_column": "buyer_id",
+                    "right_column": "customer_id",
+                    "join_type": "left",
+                }
+            ],
+        },
+    )
+    assert confirm.status_code == 200, confirm.text
+
+
+def test_unconfirmed_project_list_and_discard():
+    client = TestClient(app)
+    project = _upload_project(client, _default_files(), name="待清理项目")
+    project_id = project["project_id"]
+    listed = client.get("/api/upload-projects?scope=unconfirmed").json()["projects"]
+    assert any(item["project_id"] == project_id for item in listed)
+    deleted = client.delete(f"/api/upload-projects/{project_id}")
+    assert deleted.status_code == 200, deleted.text
+    listed = client.get("/api/upload-projects?scope=unconfirmed").json()["projects"]
+    assert all(item["project_id"] != project_id for item in listed)
+    assert client.get(f"/api/upload-projects/{project_id}").status_code == 404
+
+    confirmed = _upload_project(client, _default_files(), name="已确认项目")
+    confirm = client.post(
+        f"/api/upload-projects/{confirmed['project_id']}/relations",
+        json={"primary_table": "orders", "relations": []},
+    )
+    assert confirm.status_code == 200
+    blocked = client.delete(f"/api/upload-projects/{confirmed['project_id']}")
+    assert blocked.status_code == 409
+    assert blocked.json()["error"]["code"] == "PROJECT_ALREADY_CONFIRMED"
+
+
+def test_dataset_lock_blocks_session_load_during_rebuild_window():
+    client = TestClient(app)
+    project = _upload_project(client, _default_files())
+    project_id = project["project_id"]
+    assert client.post(
+        f"/api/upload-projects/{project_id}/relations",
+        json={"primary_table": "orders", "relations": []},
+    ).status_code == 200
+    session = client.post("/api/sessions", json={"dataset_id": project_id}).json()
+    _wait_inspection_clear(client, project_id)
+    result: dict[str, str] = {}
+    lock = dataset_lock(project_id)
+    with lock:
+        worker = threading.Thread(
+            target=lambda: result.setdefault(
+                "session",
+                str(api_module._load_session(session["session_id"], "local") is not None),
+            ),
+            daemon=True,
+        )
+        worker.start()
+        time.sleep(0.1)
+        assert worker.is_alive()
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert result["session"] == "True"
 
 
 def test_project_files_and_uploads_are_owner_isolated(tmp_path):

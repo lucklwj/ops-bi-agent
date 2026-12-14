@@ -13,6 +13,8 @@ import type {
   PresignPayload,
   ProjectFile,
   RefreshPayload,
+  RelationPreviewPayload,
+  RelationSuggestion,
   RelationSuggestionList,
   ReportImagePresignPayload,
   ReportJob,
@@ -25,6 +27,7 @@ import type {
   UploadJobPayload,
   UploadPayload,
   UploadProject,
+  UploadProjectList,
 } from "@/lib/api/types";
 
 export const API_BASE = "/api";
@@ -333,6 +336,26 @@ export function confirmProjectRelations(
   return request<UploadProject>(`/upload-projects/${encodeURIComponent(projectId)}/relations`, {
     method: "POST",
     body: payload,
+  });
+}
+
+export function previewProjectRelation(
+  projectId: string,
+  payload: RelationPreviewPayload,
+): Promise<RelationSuggestion> {
+  return request<RelationSuggestion>(
+    `/upload-projects/${encodeURIComponent(projectId)}/relations/preview`,
+    { method: "POST", body: payload },
+  );
+}
+
+export function listUnconfirmedProjects(): Promise<UploadProjectList> {
+  return request<UploadProjectList>("/upload-projects?scope=unconfirmed");
+}
+
+export function deleteUploadProject(projectId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(`/upload-projects/${encodeURIComponent(projectId)}`, {
+    method: "DELETE",
   });
 }
 

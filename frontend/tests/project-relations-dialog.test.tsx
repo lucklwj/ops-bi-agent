@@ -4,18 +4,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectRelationsDialog } from "@/features/workbench/components/project-relations-dialog";
 import type { UploadProject } from "@/lib/api/types";
 
-const { getProjectRelations, confirmProjectRelations } = vi.hoisted(() => ({
+const { getProjectRelations, confirmProjectRelations, previewProjectRelation } = vi.hoisted(() => ({
   getProjectRelations: vi.fn(async () => ({
     primary_table: "orders",
     tables: ["orders", "customers"],
+    columns: {
+      orders: [
+        { name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" },
+        { name: "buyer_id", label: "buyer_id", type: "VARCHAR", family: "string" },
+      ],
+      customers: [
+        { name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" },
+      ],
+    },
     suggestions: [
       {
         left_table: "orders",
         left_column: "customer_id",
         right_table: "customers",
         right_column: "customer_id",
-        left_type: "BIGINT",
-        right_type: "BIGINT",
+        left_type: "VARCHAR",
+        right_type: "VARCHAR",
         eligible: true,
         reason: "",
         total_rows: 2,
@@ -27,11 +36,27 @@ const { getProjectRelations, confirmProjectRelations } = vi.hoisted(() => ({
     ],
   })),
   confirmProjectRelations: vi.fn(async () => ({})),
+  previewProjectRelation: vi.fn(async () => ({
+    left_table: "orders",
+    left_column: "buyer_id",
+    right_table: "customers",
+    right_column: "customer_id",
+    left_type: "VARCHAR",
+    right_type: "VARCHAR",
+    eligible: true,
+    reason: "",
+    total_rows: 2,
+    non_null: 2,
+    unique: 2,
+    null_count: 0,
+    duplicate_count: 0,
+  })),
 }));
 
 vi.mock("@/lib/api/client", () => ({
   getProjectRelations,
   confirmProjectRelations,
+  previewProjectRelation,
 }));
 
 const project: UploadProject = {
@@ -55,8 +80,39 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
     this.open = false;
   });
-  getProjectRelations.mockClear();
+  getProjectRelations.mockReset();
   confirmProjectRelations.mockClear();
+  previewProjectRelation.mockClear();
+  getProjectRelations.mockResolvedValue({
+    primary_table: "orders",
+    tables: ["orders", "customers"],
+    columns: {
+      orders: [
+        { name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" },
+        { name: "buyer_id", label: "buyer_id", type: "VARCHAR", family: "string" },
+      ],
+      customers: [
+        { name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" },
+      ],
+    },
+    suggestions: [
+      {
+        left_table: "orders",
+        left_column: "customer_id",
+        right_table: "customers",
+        right_column: "customer_id",
+        left_type: "VARCHAR",
+        right_type: "VARCHAR",
+        eligible: true,
+        reason: "",
+        total_rows: 2,
+        non_null: 2,
+        unique: 2,
+        null_count: 0,
+        duplicate_count: 0,
+      },
+    ],
+  });
 });
 
 describe("ProjectRelationsDialog", () => {
@@ -64,6 +120,7 @@ describe("ProjectRelationsDialog", () => {
     const confirmed = vi.fn();
     render(
       <ProjectRelationsDialog
+        open
         project={project}
         onClose={() => {}}
         onConfirmed={confirmed}
@@ -87,35 +144,88 @@ describe("ProjectRelationsDialog", () => {
     expect(confirmed).toHaveBeenCalledWith("up_12345678");
   });
 
-  it("shows key diagnostics for an ineligible candidate", async () => {
+  it("blocks selecting a third relation once two are active", async () => {
     getProjectRelations.mockResolvedValueOnce({
       primary_table: "orders",
-      tables: ["orders", "customers"],
-      suggestions: [
-        {
-          left_table: "orders",
-          left_column: "customer_id",
-          right_table: "customers",
-          right_column: "customer_id",
-          left_type: "BIGINT",
-          right_type: "BIGINT",
-          eligible: false,
-          reason: "右侧键有 1 条重复值",
-          total_rows: 3,
-          non_null: 3,
-          unique: 2,
-          null_count: 0,
-          duplicate_count: 1,
-        },
-      ],
+      tables: ["orders", "customers", "products", "dim"],
+      columns: {
+        orders: [{ name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" }],
+        customers: [{ name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" }],
+      },
+      suggestions: ["customers", "products", "dim"].map((right) => ({
+        left_table: "orders",
+        left_column: "customer_id",
+        right_table: right,
+        right_column: "customer_id",
+        left_type: "VARCHAR",
+        right_type: "VARCHAR",
+        eligible: true,
+        reason: "",
+        total_rows: 2,
+        non_null: 2,
+        unique: 2,
+        null_count: 0,
+        duplicate_count: 0,
+      })),
     });
     render(
       <ProjectRelationsDialog
+        open
         project={project}
         onClose={() => {}}
         onConfirmed={() => {}}
       />,
     );
-    expect(await screen.findByText(/右侧键有 1 条重复值/)).toBeInTheDocument();
+    await waitFor(() => expect(getProjectRelations).toHaveBeenCalled());
+    const checkboxes = await screen.findAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(3);
+    expect(checkboxes[0]).toBeChecked();
+    expect(checkboxes[1]).toBeChecked();
+    expect(checkboxes[2]).toBeDisabled();
+  });
+
+  it("allows different left/right column names and validates via preview", async () => {
+    getProjectRelations.mockResolvedValueOnce({
+      primary_table: "orders",
+      tables: ["orders", "customers"],
+      columns: {
+        orders: [
+          { name: "buyer_id", label: "buyer_id", type: "VARCHAR", family: "string" },
+        ],
+        customers: [
+          { name: "customer_id", label: "customer_id", type: "VARCHAR", family: "string" },
+        ],
+      },
+      suggestions: [],
+    });
+    const confirmed = vi.fn();
+    render(
+      <ProjectRelationsDialog
+        open
+        project={project}
+        onClose={() => {}}
+        onConfirmed={confirmed}
+      />,
+    );
+    await waitFor(() => expect(getProjectRelations).toHaveBeenCalled());
+    await userEvent.click(screen.getByRole("checkbox"));
+    await userEvent.selectOptions(screen.getByLabelText("主表左键"), "buyer_id");
+    await userEvent.selectOptions(screen.getByLabelText("关联表右键"), "customer_id");
+    await waitFor(() => expect(previewProjectRelation).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/右侧 2 行/)).toBeInTheDocument());
+    await userEvent.click(screen.getByRole("button", { name: "确认并开始分析" }));
+    await waitFor(() => expect(confirmProjectRelations).toHaveBeenCalledOnce());
+    expect(confirmProjectRelations).toHaveBeenCalledWith("up_12345678", {
+      primary_table: "orders",
+      relations: [
+        {
+          right_table: "customers",
+          left_column: "buyer_id",
+          right_column: "customer_id",
+          join_type: "left",
+        },
+      ],
+    });
+    expect(confirmed).toHaveBeenCalledWith("up_12345678");
   });
 });

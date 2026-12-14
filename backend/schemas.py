@@ -202,6 +202,19 @@ class UploadProjectOut(BaseModel):
     error: str | None = None
 
 
+class UploadProjectSummaryOut(BaseModel):
+    project_id: str
+    name: str | None = None
+    status: str
+    needs_relations: bool = False
+    error: str | None = None
+    created_at: str | None = None
+
+
+class UploadProjectListOut(BaseModel):
+    projects: list[UploadProjectSummaryOut] = Field(default_factory=list)
+
+
 class RelationSuggestionOut(BaseModel):
     left_table: str
     left_column: str
@@ -218,10 +231,25 @@ class RelationSuggestionOut(BaseModel):
     duplicate_count: int = 0
 
 
+class RelationColumnOut(BaseModel):
+    name: str
+    label: str
+    type: str
+    family: str | None = None
+
+
 class RelationSuggestionListOut(BaseModel):
     primary_table: str
     tables: list[str] = Field(default_factory=list)
+    columns: dict[str, list[RelationColumnOut]] = Field(default_factory=dict)
     suggestions: list[RelationSuggestionOut] = Field(default_factory=list)
+
+
+class RelationPreviewRequest(BaseModel):
+    primary_table: str | None = Field(default=None, max_length=64)
+    left_column: str = Field(min_length=1, max_length=128)
+    right_table: str = Field(min_length=1, max_length=64)
+    right_column: str = Field(min_length=1, max_length=128)
 
 
 class RelationConfirmItem(BaseModel):

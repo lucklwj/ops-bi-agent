@@ -884,6 +884,34 @@ class Store:
         )
         return [dict(row) for row in rows]
 
+    def list_unconfirmed_projects(self, owner_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM uploads WHERE owner_id = ? AND kind = 'project' "
+            "AND relations_confirmed = 0 AND status IN ('ok','error') "
+            "ORDER BY created_at DESC",
+            (owner_id,),
+        )
+        return [dict(row) for row in rows]
+
+    def delete_upload_project(self, upload_id: str, owner_id: str) -> bool:
+        project = self.get_upload(upload_id, owner_id)
+        if project is None or project.get("kind") != "project":
+            return False
+        self.execute(
+            "DELETE FROM upload_relations WHERE upload_id = ? AND owner_id = ?",
+            (upload_id, owner_id),
+        )
+        self.execute(
+            "DELETE FROM upload_files WHERE upload_id = ? AND owner_id = ?",
+            (upload_id, owner_id),
+        )
+        return bool(
+            self.execute_rowcount(
+                "DELETE FROM uploads WHERE upload_id = ? AND owner_id = ? AND kind = 'project'",
+                (upload_id, owner_id),
+            )
+        )
+
     def clear_upload_relations(self, upload_id: str, owner_id: str | None = None) -> None:
         if owner_id is None:
             self.execute("DELETE FROM upload_relations WHERE upload_id = ?", (upload_id,))

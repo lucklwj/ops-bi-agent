@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .api import ROUTER, get_state
 from .auth import current_owner
 from .config import SETTINGS
+from .errors import ApiError
 from .inspection_service import INSPECTION_EXECUTOR
 from .observability import TRACE_ID
 from .persistence import start_backup, stop_backup
@@ -111,6 +112,14 @@ async def auth_middleware(request: Request, call_next):
     else:
         request.state.user_id = "local"
     return await call_next(request)
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status,
+        content=error_payload(exc.code, exc.message, exc.details),
+    )
 
 
 @app.exception_handler(StarletteHTTPException)

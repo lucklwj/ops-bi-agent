@@ -16,23 +16,34 @@ import { DatasetPicker } from "@/features/workbench/components/dataset-picker";
 import { DatasetSummary, ProfilePanel } from "@/features/workbench/components/dataset-summary";
 import { ExamplesDialog } from "@/features/workbench/components/examples-dialog";
 import { InspectionPanel } from "@/features/workbench/components/inspection-panel";
+import { PendingProjects } from "@/features/workbench/components/pending-projects";
 import { ProjectRelationsDialog } from "@/features/workbench/components/project-relations-dialog";
 import { QuestionChips } from "@/features/workbench/components/question-chips";
 import { SemanticsDialog } from "@/features/workbench/components/semantics-dialog";
 import { SqlDrawer } from "@/features/workbench/components/sql-drawer";
 import {
   createSession,
+  deleteUploadProject,
   getDatasets,
   getSession,
   getSessionTurns,
   getTurn,
+  getUploadProject,
+  listUnconfirmedProjects,
   pinTurn,
   sendFeedback,
   uploadCsv,
   uploadProjectFiles,
 } from "@/lib/api/client";
 import { isAppError, normalizeError } from "@/lib/api/errors";
-import type { ChartPayload, Dataset, LlmMode, SessionPayload, UploadProject } from "@/lib/api/types";
+import type {
+  ChartPayload,
+  Dataset,
+  LlmMode,
+  SessionPayload,
+  UploadProject,
+  UploadProjectSummary,
+} from "@/lib/api/types";
 import { streamChat } from "@/lib/stream/chat";
 import {
   applyChart,
@@ -80,6 +91,10 @@ export default function WorkbenchPage() {
   const [toast, setToast] = useState("");
   const [uploading, setUploading] = useState(false);
   const [project, setProject] = useState<UploadProject | null>(null);
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  const [pendingProjects, setPendingProjects] = useState<UploadProjectSummary[]>([]);
+  const [pendingBusyId, setPendingBusyId] = useState<string | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<UploadProjectSummary | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -98,9 +113,19 @@ export default function WorkbenchPage() {
     }
   }, []);
 
+  const loadPendingProjects = useCallback(async () => {
+    try {
+      const payload = await listUnconfirmedProjects();
+      setPendingProjects(payload.projects);
+    } catch {
+      // Pending-project recovery is an affordance; dataset loading must not fail with it.
+    }
+  }, []);
+
   useEffect(() => {
     void loadDatasets();
-  }, [loadDatasets]);
+    void loadPendingProjects();
+  }, [loadDatasets, loadPendingProjects]);
 
   // Reload the conversation from the URL so a refresh never loses it.
   useEffect(() => {
@@ -204,7 +229,9 @@ export default function WorkbenchPage() {
       }
       const uploadedProject = await uploadProjectFiles(files[0].name, files);
       setProject(uploadedProject);
+      setProjectDialogOpen(true);
       setToast("文件已解析，请确认表关联后开始分析");
+      void loadPendingProjects();
     } catch (error) {
       setToast(`上传失败：${normalizeError(error).userMessage}`);
     } finally {
@@ -215,10 +242,51 @@ export default function WorkbenchPage() {
   async function startProject(projectId: string) {
     try {
       const payload = await createSession(projectId);
+      setProject(null);
+      setProjectDialogOpen(false);
       router.replace(`/workbench?session=${payload.session_id}`);
       setToast("关联视图已就绪，开始分析");
+      void loadPendingProjects();
     } catch (error) {
       setToast(`创建会话失败：${normalizeError(error).userMessage}`);
+    }
+  }
+
+  async function resumeProject(projectId: string) {
+    setPendingBusyId(projectId);
+    try {
+      const loaded = await getUploadProject(projectId);
+      if (loaded.status !== "ok") {
+        setToast("项目尚未解析完成，请稍后再试");
+        return;
+      }
+      setProject(loaded);
+      setProjectDialogOpen(true);
+    } catch (error) {
+      setToast(`恢复项目失败：${normalizeError(error).userMessage}`);
+      void loadPendingProjects();
+    } finally {
+      setPendingBusyId(null);
+    }
+  }
+
+  async function confirmDiscardProject() {
+    if (!discardTarget) return;
+    const projectId = discardTarget.project_id;
+    setPendingBusyId(projectId);
+    try {
+      await deleteUploadProject(projectId);
+      if (project?.project_id === projectId) {
+        setProject(null);
+        setProjectDialogOpen(false);
+      }
+      setDiscardTarget(null);
+      setToast("已清理待确认项目");
+      void loadPendingProjects();
+    } catch (error) {
+      setToast(`清理失败：${normalizeError(error).userMessage}`);
+    } finally {
+      setPendingBusyId(null);
     }
   }
 
@@ -359,15 +427,42 @@ export default function WorkbenchPage() {
           onRetry={() => void loadDatasets()}
           onSelect={(dataset) => void startDataset(dataset)}
           onUpload={(files) => void handleUploadFiles(files)}
+          pending={
+            <PendingProjects
+              projects={pendingProjects}
+              busyId={pendingBusyId}
+              onResume={(projectId) => void resumeProject(projectId)}
+              onDiscard={(target) => setDiscardTarget(target)}
+            />
+          }
         />
         <ProjectRelationsDialog
+          open={projectDialogOpen}
           project={project}
-          onClose={() => setProject(null)}
-          onConfirmed={(projectId) => {
-            setProject(null);
-            void startProject(projectId);
-          }}
+          onClose={() => setProjectDialogOpen(false)}
+          onConfirmed={(projectId) => void startProject(projectId)}
         />
+        <Dialog
+          open={Boolean(discardTarget)}
+          onClose={() => setDiscardTarget(null)}
+          title="清理待确认项目"
+          footer={
+            <>
+              <Button onClick={() => setDiscardTarget(null)}>取消</Button>
+              <Button
+                variant="danger"
+                onClick={() => void confirmDiscardProject()}
+                disabled={Boolean(pendingBusyId)}
+              >
+                确认清理
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] text-muted">
+            将删除项目「{discardTarget?.name || discardTarget?.project_id}」及其源文件和项目归档，删除后不可恢复。
+          </p>
+        </Dialog>
         <Toast message={toast} />
       </>
     );

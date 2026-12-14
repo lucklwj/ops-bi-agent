@@ -26,6 +26,10 @@
 `DUCK_MEMORY_LIMIT` 和 `PROJECT_VIEW_TIMEOUT_SECONDS`（默认 30 秒）约束，失败会
 清理临时数据库，不留下半成品 VIEW。
 
+多文件项目归档只包含 `session.duckdb`、`data.parquet`、`labels.json`、`meta.json`；
+各文件的 `source.*` 保留为独立 TOS 对象，不重复打进 ZIP。解析任务失败时只把仍在
+`processing` 的文件标为 error，已经 `ready` 的文件不回退。
+
 保留名：`upload` 是最终 VIEW 名称，源文件 `upload.csv` 会映射为 `tbl_upload`（重复则 `_2`、`_3`）。
 
 ## 类型与校验
@@ -36,6 +40,9 @@
 - 禁止整数 ↔ 字符串、浮点/`DOUBLE`/`FLOAT`/`DECIMAL`、布尔作为关联键；不做隐式 CAST。
 - 右侧键用单条 SQL 检查：`COUNT(*)`、`COUNT(key)`、`COUNT(DISTINCT key)`，一次得到空值数、重复数和总行数。
 - 右侧键为空、重复、空表时返回 409；错误信息带诊断数字。
+- 项目接口使用 `ApiError` 保留业务 `code` 与 `details`，例如
+  `RELATION_KEY_INVALID`、`RELATION_TYPE_MISMATCH`、`PROJECT_RELATIONS_LOCKED`；
+  不按 HTTP 状态码统一改写成 `NOT_READY`。
 - 关联修改前检查：
   - 项目已有 `dataset_terms`、`custom_metrics`、`fewshot_examples`、`boards` 时拒绝（409）；
   - 有活跃分析轮次或运行中的巡检时拒绝；
@@ -43,7 +50,19 @@
 
 ## 防文件锁
 
-关系重建先写入临时 DuckDB 文件，验证通过后再关闭空闲 session 句柄并原子替换 `session.duckdb`。如果进程内仍有活跃会话/巡检持有只读句柄，返回 409，不尝试在旧库上直接重写 VIEW。
+关系重建先写入临时 DuckDB 文件，验证通过后再关闭空闲 session 句柄并原子替换
+`session.duckdb`。进程内按 dataset 使用可重入锁：会话加载、聊天启动、项目重建、
+inspection 和项目清理共用同一把锁；已经开始流式响应的会话由 `active_turn` 阻止
+重建并返回 `PROJECT_BUSY`，不尝试在旧库上直接重写 VIEW。
+
+## 待确认项目与交互
+
+- 关闭关联确认弹窗不会丢弃项目；页面顶部“待确认的多表项目”区域可从服务端恢复
+  并重新打开，或二次确认后清理。
+- 弹窗支持左右列独立选择；超过 2 条关联时禁用新增关联；任意列组合可先调用
+  preview 校验右侧键。
+- 文件选择器接受 CSV / TSV / TXT / XLSX / XLS；项目 CSV 与 Excel 中的 ID/code
+  类列按文本读取（Excel 数值型单元格本身无法恢复已丢失的前导零）。
 
 ## 时间字段与未命中提示
 
@@ -59,7 +78,10 @@
 | POST | `/api/upload-projects/{id}/files/{file_id}` | 本地模式直传文件 |
 | POST | `/api/upload-projects/{id}/complete` | 文件齐全后异步解析（202） |
 | GET | `/api/upload-projects/{id}` | 项目/文件状态 |
-| GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键和诊断 |
+| GET | `/api/upload-projects?scope=unconfirmed` | 列出待确认/失败的项目 |
+| DELETE | `/api/upload-projects/{id}` | 清理未确认项目（含 TOS 对象） |
+| GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键、列元数据和诊断 |
+| POST | `/api/upload-projects/{id}/relations/preview` | 任意左右列的只读校验 |
 | POST | `/api/upload-projects/{id}/relations` | 确认主表和关联，构建 VIEW |
 
 项目 ID 沿用 `up_[0-9a-f]{8}`；文件 ID 为 `fl_[0-9a-f]{8}`。S3/TOS 模式下每个文件使用独立预签名地址；项目归档仍为 `uploads/{owner}/{project_id}.zip`。

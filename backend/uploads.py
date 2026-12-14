@@ -153,6 +153,7 @@ def _read_table_preserving_id_text(path: Path) -> pl.DataFrame:
     errors: list[str] = []
     primary = _detect_encoding(path)
     encodings = [primary, "gbk" if primary == "utf8" else "utf8", "utf8-lossy"]
+    best_single: pl.DataFrame | None = None
     for separator in (",", ";", "\t", "|"):
         for encoding in encodings:
             try:
@@ -176,8 +177,12 @@ def _read_table_preserving_id_text(path: Path) -> pl.DataFrame:
                 )
                 if frame.width >= 2:
                     return frame
+                if frame.width == 1 and best_single is None:
+                    best_single = frame
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{separator!r}/{encoding}: {type(exc).__name__}")
+    if best_single is not None:
+        return best_single
     try:
         return _read_table(path)
     except UploadError as exc:
@@ -223,9 +228,33 @@ def _coerce_frame(frame: pl.DataFrame, *, preserve_integers: bool = False) -> pl
     return frame
 
 
+def _read_excel_preserving_id_text(path: Path) -> pl.DataFrame:
+    header = pl.read_excel(path, engine="calamine", read_options={"n_rows": 0})
+    sheet_name: str | None = None
+    if isinstance(header, dict):
+        sheet_name = next(iter(header))
+        header = header[sheet_name]
+    overrides = {
+        str(name): pl.Utf8 for name in header.columns if _identifier_column(str(name))
+    }
+    options: dict[str, Any] = {"schema_overrides": overrides}
+    if sheet_name is not None:
+        options["sheet_name"] = sheet_name
+    frame = pl.read_excel(path, engine="calamine", **options)
+    if isinstance(frame, dict):
+        frame = next(iter(frame.values()))
+    return frame
+
+
 def _raw_upload_frame(raw_path: Path, suffix: str, *, preserve_id_text: bool = False) -> pl.DataFrame:
     if suffix in {".xlsx", ".xls"}:
-        frame = pl.read_excel(raw_path, engine="calamine")
+        if preserve_id_text:
+            try:
+                frame = _read_excel_preserving_id_text(raw_path)
+            except Exception:  # noqa: BLE001 - fall back to standard read on unusual workbooks
+                frame = pl.read_excel(raw_path, engine="calamine")
+        else:
+            frame = pl.read_excel(raw_path, engine="calamine")
         if isinstance(frame, dict):
             frame = next(iter(frame.values()))
     elif preserve_id_text:
@@ -530,7 +559,9 @@ def save_upload_file(
         raise
 
 
-def _archive_upload(upload_id: str, folder: Path, owner_id: str) -> None:
+def _archive_upload(
+    upload_id: str, folder: Path, owner_id: str, *, exclude_sources: bool = False
+) -> None:
     if not storage_enabled(SETTINGS):
         return
     key = f"uploads/{owner_id}/{upload_id}.zip"
@@ -538,8 +569,13 @@ def _archive_upload(upload_id: str, folder: Path, owner_id: str) -> None:
         archive = Path(tmp) / f"{upload_id}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             for path in folder.rglob("*"):
-                if path.is_file():
-                    bundle.write(path, path.relative_to(folder))
+                if not path.is_file():
+                    continue
+                # Multi-file projects keep raw sources as independent TOS
+                # objects; avoid duplicating them in the project archive.
+                if exclude_sources and path.name.startswith("source."):
+                    continue
+                bundle.write(path, path.relative_to(folder))
         get_storage().upload_file(archive, key, content_type="application/zip")
 
 

@@ -175,6 +175,13 @@ export interface UploadProject {
   error: string | null;
 }
 
+export interface RelationColumn {
+  name: string;
+  label: string;
+  type: string;
+  family: string | null;
+}
+
 export interface RelationSuggestion {
   left_table: string;
   left_column: string;
@@ -194,7 +201,28 @@ export interface RelationSuggestion {
 export interface RelationSuggestionList {
   primary_table: string;
   tables: string[];
+  columns: Record<string, RelationColumn[]>;
   suggestions: RelationSuggestion[];
+}
+
+export interface RelationPreviewPayload {
+  primary_table: string;
+  left_column: string;
+  right_table: string;
+  right_column: string;
+}
+
+export interface UploadProjectSummary {
+  project_id: string;
+  name: string | null;
+  status: string;
+  needs_relations: boolean;
+  error: string | null;
+  created_at: string | null;
+}
+
+export interface UploadProjectList {
+  projects: UploadProjectSummary[];
 }
 
 export interface ConfirmProjectRelationsPayload {

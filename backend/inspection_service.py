@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from .config import SETTINGS
 from .inspection import inspect_dataset
+from .locks import dataset_lock
 from .models import DatasetMeta, MetricRef
 from .store import STORE
 
@@ -43,11 +44,12 @@ def schedule_inspection(
 
     def run() -> None:
         try:
-            meta, metrics, duck_path, _ = loader()
-            fp = fingerprint(meta)
-            STORE.upsert_inspection(owner_id, dataset_id, fp, "running")
-            findings = inspect_dataset(meta, metrics, duck_path)
-            STORE.upsert_inspection(owner_id, dataset_id, fp, "ok", findings=findings)
+            with dataset_lock(dataset_id):
+                meta, metrics, duck_path, _ = loader()
+                fp = fingerprint(meta)
+                STORE.upsert_inspection(owner_id, dataset_id, fp, "running")
+                findings = inspect_dataset(meta, metrics, duck_path)
+                STORE.upsert_inspection(owner_id, dataset_id, fp, "ok", findings=findings)
         except Exception as exc:  # noqa: BLE001 - inspection must never break chat
             LOG.exception("inspection failed for %s/%s", owner_id, dataset_id)
             STORE.upsert_inspection(

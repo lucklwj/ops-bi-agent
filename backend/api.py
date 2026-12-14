@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,8 +36,10 @@ from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
 from .duck import DuckSession
+from .errors import ApiError
 from .inspection_service import schedule_inspection
 from .llm import MockLLM, build_llm, llm_mode_banner
+from .locks import dataset_lock
 from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
 from .project_uploads import (
@@ -45,7 +48,9 @@ from .project_uploads import (
     confirm_project_relations,
     create_project,
     direct_upload,
+    discard_project,
     ensure_project_folder,
+    preview_relation,
     suggest_relations,
 )
 from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
@@ -369,6 +374,16 @@ def _resolve_dataset(
     return meta, metrics, registry.template_path(dataset_id), "builtin"
 
 
+def _session_dataset_id(session_id: str, owner_id: str) -> str | None:
+    state = get_state()
+    with state.lock:
+        session = state.sessions.get(session_id)
+    if session is not None:
+        return session.meta.id if session.owner_id == owner_id else None
+    row = STORE.get_session(session_id, owner_id)
+    return str(row["dataset_id"]) if row else None
+
+
 def _load_session(session_id: str, owner_id: str = "local") -> SessionState | None:
     """Memory first, then rebuild from SQLite so a restart does not lose the conversation."""
     state = get_state()
@@ -377,37 +392,49 @@ def _load_session(session_id: str, owner_id: str = "local") -> SessionState | No
     if session is not None:
         if session.owner_id != owner_id:
             return None
-        state.touch(session)
-        return session
-    row = STORE.get_session(session_id, owner_id)
-    if row is None:
-        return None
-    try:
-        meta, metrics, duck_path, kind = _resolve_dataset(row["dataset_id"], owner_id)
-    except HTTPException:
-        return None
-    last_spec = None
-    if row.get("last_spec"):
+        dataset_id = session.meta.id
+    else:
+        row = STORE.get_session(session_id, owner_id)
+        if row is None:
+            return None
+        dataset_id = str(row["dataset_id"])
+    with dataset_lock(dataset_id):
+        with state.lock:
+            session = state.sessions.get(session_id)
+        if session is not None:
+            if session.owner_id != owner_id:
+                return None
+            state.touch(session)
+            return session
+        row = STORE.get_session(session_id, owner_id)
+        if row is None:
+            return None
         try:
-            last_spec = QuerySpec(**json.loads(row["last_spec"]))
-        except Exception:  # noqa: BLE001 - a corrupt spec must not block the session
-            last_spec = None
-    session = SessionState(
-        session_id=session_id,
-        owner_id=owner_id,
-        meta=meta,
-        metrics=metrics,
-        duck=DuckSession(duck_path, read_only=True),
-        kind=kind,
-        last_spec=last_spec,
-        analysis_context=load_context(row.get("analysis_context")),
-    )
-    with state.lock:
-        state.sessions.setdefault(session_id, session)
-        cached = state.sessions[session_id]
-    state.touch(cached)
-    state.evict()
-    return cached
+            meta, metrics, duck_path, kind = _resolve_dataset(row["dataset_id"], owner_id)
+        except HTTPException:
+            return None
+        last_spec = None
+        if row.get("last_spec"):
+            try:
+                last_spec = QuerySpec(**json.loads(row["last_spec"]))
+            except Exception:  # noqa: BLE001 - a corrupt spec must not block the session
+                last_spec = None
+        session = SessionState(
+            session_id=session_id,
+            owner_id=owner_id,
+            meta=meta,
+            metrics=metrics,
+            duck=DuckSession(duck_path, read_only=True),
+            kind=kind,
+            last_spec=last_spec,
+            analysis_context=load_context(row.get("analysis_context")),
+        )
+        with state.lock:
+            state.sessions.setdefault(session_id, session)
+            cached = state.sessions[session_id]
+        state.touch(cached)
+        state.evict()
+        return cached
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +700,7 @@ def upload_presign(request: schemas.PresignRequest, http_request: Request) -> di
     except UploadError as exc:
         raise HTTPException(409, str(exc)) from exc
     except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
 
 
 @ROUTER.post(
@@ -690,7 +717,7 @@ def upload_complete(upload_id: str, http_request: Request) -> dict[str, Any]:
     try:
         ready = submit_upload(upload_id, owner)
     except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
     if not ready:
         raise HTTPException(409, "上传文件尚未到达 TOS 或任务状态不可提交")
     return _upload_out(STORE.get_upload(upload_id, owner) or upload, owner)
@@ -741,8 +768,41 @@ def _project_payload(owner: str, project_id: str, *, include_targets: bool = Fal
     }
 
 
-def _project_error(exc: ProjectError) -> HTTPException:
-    return HTTPException(status_code=exc.status, detail=str(exc))
+def _project_error(exc: ProjectError) -> ApiError:
+    return ApiError(exc.status, exc.code, str(exc), exc.details or None)
+
+
+def _project_summary(project: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "project_id": project.get("upload_id"),
+        "name": project.get("filename"),
+        "status": project.get("status"),
+        "needs_relations": project.get("kind") == "project"
+        and project.get("status") == "ok"
+        and not bool(project.get("relations_confirmed")),
+        "error": project.get("error"),
+        "created_at": project.get("created_at"),
+    }
+
+
+@ROUTER.get(
+    "/upload-projects",
+    response_model=schemas.UploadProjectListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_upload_projects(
+    http_request: Request,
+    scope: str = Query(default="unconfirmed", max_length=32),
+) -> dict[str, Any]:
+    if scope != "unconfirmed":
+        raise ApiError(400, "BAD_SCOPE", "目前只支持 scope=unconfirmed")
+    owner = _owner(http_request)
+    return {
+        "projects": [
+            _project_summary(project)
+            for project in STORE.list_unconfirmed_projects(owner)
+        ]
+    }
 
 
 @ROUTER.post(
@@ -762,7 +822,7 @@ def create_upload_project(
     except ProjectError as exc:
         raise _project_error(exc) from exc
     except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
     files = result.pop("files", [])
     payload = _project_payload(_owner(http_request), result["project_id"])
     payload["files"] = files
@@ -785,13 +845,25 @@ async def upload_project_file(
     incoming = SETTINGS.data_dir / "uploads" / ".incoming"
     incoming.mkdir(parents=True, exist_ok=True)
     temp_path = incoming / f"{uuid4().hex}{suffix}"
+    limit = SETTINGS.max_upload_mb * 1024 * 1024
+    received = 0
     try:
         with temp_path.open("wb") as sink:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
                     break
+                received += len(chunk)
+                if received > limit:
+                    raise ApiError(
+                        413,
+                        "FILE_TOO_LARGE",
+                        f"文件超过 {SETTINGS.max_upload_mb}MB 上限",
+                        {"max_mb": SETTINGS.max_upload_mb, "received": received},
+                    )
                 sink.write(chunk)
+        if received == 0:
+            raise ApiError(400, "EMPTY_FILE", "文件为空")
         try:
             direct_upload(owner, project_id, file_id, temp_path, file.filename or "upload.csv")
         except ProjectError as exc:
@@ -824,7 +896,7 @@ def complete_upload_project(project_id: str, http_request: Request) -> dict[str,
     except ProjectError as exc:
         raise _project_error(exc) from exc
     except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
     return _project_payload(owner, project_id)
 
 
@@ -843,6 +915,28 @@ def get_upload_project(project_id: str, http_request: Request) -> dict[str, Any]
     except StorageError:
         LOG.warning("project restore unavailable: %s", project_id)
     return _project_payload(owner, project_id)
+
+
+@ROUTER.delete(
+    "/upload-projects/{project_id}",
+    response_model=schemas.OkOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def delete_upload_project(project_id: str, http_request: Request) -> dict[str, str]:
+    owner = _owner(http_request)
+    with dataset_lock(project_id):
+        if STORE.has_running_turn_for_dataset(owner, project_id):
+            raise ApiError(409, "PROJECT_BUSY", "项目有正在执行的分析，暂不能清理", {"blocker": "turn"})
+        inspection = STORE.get_inspection(owner, project_id)
+        if inspection and inspection.get("status") in {"pending", "running"}:
+            raise ApiError(409, "PROJECT_BUSY", "项目正在执行数据巡检，暂不能清理", {"blocker": "inspection"})
+        try:
+            discard_project(owner, project_id)
+        except ProjectError as exc:
+            raise _project_error(exc) from exc
+        except StorageError as exc:
+            raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
+    return {"status": "deleted"}
 
 
 @ROUTER.get(
@@ -865,26 +959,50 @@ def get_project_relations(
     except ProjectError as exc:
         raise _project_error(exc) from exc
     except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
 
 
 def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
     project = STORE.get_upload(project_id, owner)
     if project is None or project.get("kind") != "project":
-        raise HTTPException(404, "上传项目不存在")
+        raise ApiError(404, "NOT_FOUND", "上传项目不存在")
+    blockers: list[str] = []
     if STORE.list_terms(owner, project_id):
-        raise HTTPException(409, "项目已有业务术语，不能修改关联关系")
+        blockers.append("terms")
     if STORE.list_custom_metrics(owner, project_id):
-        raise HTTPException(409, "项目已有自定义口径，不能修改关联关系")
+        blockers.append("custom_metrics")
     if STORE.list_examples(owner, project_id):
-        raise HTTPException(409, "项目已有 Planner 示例，不能修改关联关系")
+        blockers.append("fewshot_examples")
     if any(card.get("dataset_id") == project_id for card in STORE.list_cards(owner)):
-        raise HTTPException(409, "项目已有看板卡片，不能修改关联关系")
+        blockers.append("boards")
+    if blockers:
+        labels = {
+            "terms": "业务术语",
+            "custom_metrics": "自定义口径",
+            "fewshot_examples": "Planner 示例",
+            "boards": "看板卡片",
+        }
+        raise ApiError(
+            409,
+            "PROJECT_RELATIONS_LOCKED",
+            "项目已有" + "、".join(labels[item] for item in blockers) + "，不能修改关联关系",
+            {"blockers": blockers},
+        )
     if STORE.has_running_turn_for_dataset(owner, project_id):
-        raise HTTPException(409, "项目有正在执行的分析，请等待结束后再修改关联")
+        raise ApiError(
+            409,
+            "PROJECT_BUSY",
+            "项目有正在执行的分析，请等待结束后再修改关联",
+            {"blocker": "turn"},
+        )
     inspection = STORE.get_inspection(owner, project_id)
     if inspection and inspection.get("status") in {"pending", "running"}:
-        raise HTTPException(409, "项目正在执行数据巡检，请稍后再修改关联")
+        raise ApiError(
+            409,
+            "PROJECT_BUSY",
+            "项目正在执行数据巡检，请稍后再修改关联",
+            {"blocker": "inspection"},
+        )
     state = get_state()
     with state.lock:
         active = [
@@ -895,7 +1013,12 @@ def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
             and session.active_turn
         ]
         if active:
-            raise HTTPException(409, "项目有正在执行的分析，请等待结束后再修改关联")
+            raise ApiError(
+                409,
+                "PROJECT_BUSY",
+                "项目有正在执行的分析，请等待结束后再修改关联",
+                {"blocker": "turn"},
+            )
         idle = [
             session
             for session in state.sessions.values()
@@ -905,6 +1028,36 @@ def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
             state.sessions.pop(session.session_id, None)
     for session in idle:
         session.duck.close()
+
+
+@ROUTER.post(
+    "/upload-projects/{project_id}/relations/preview",
+    response_model=schemas.RelationSuggestionOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def preview_project_relation(
+    project_id: str,
+    request: schemas.RelationPreviewRequest,
+    http_request: Request,
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    project = STORE.get_upload(project_id, owner)
+    if project is None or project.get("kind") != "project":
+        raise ApiError(404, "NOT_FOUND", "上传项目不存在")
+    try:
+        ensure_project_folder(project_id, owner)
+        return preview_relation(
+            owner,
+            project_id,
+            request.primary_table,
+            request.left_column,
+            request.right_table,
+            request.right_column,
+        )
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
 
 
 @ROUTER.post(
@@ -918,19 +1071,20 @@ def confirm_project_relations_endpoint(
     http_request: Request,
 ) -> dict[str, Any]:
     owner = _owner(http_request)
-    _ensure_relation_change_allowed(owner, project_id)
-    try:
-        ensure_project_folder(project_id, owner)
-        confirm_project_relations(
-            owner,
-            project_id,
-            request.primary_table,
-            [item.model_dump() for item in request.relations],
-        )
-    except ProjectError as exc:
-        raise _project_error(exc) from exc
-    except StorageError as exc:
-        raise HTTPException(503, "对象存储不可用") from exc
+    with dataset_lock(project_id):
+        _ensure_relation_change_allowed(owner, project_id)
+        try:
+            ensure_project_folder(project_id, owner)
+            confirm_project_relations(
+                owner,
+                project_id,
+                request.primary_table,
+                [item.model_dump() for item in request.relations],
+            )
+        except ProjectError as exc:
+            raise _project_error(exc) from exc
+        except StorageError as exc:
+            raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
     return _project_payload(owner, project_id)
 
 
@@ -978,18 +1132,24 @@ def refresh_dataset_inspection(dataset_id: str, http_request: Request) -> dict[s
 def create_session(request: schemas.CreateSessionRequest, http_request: Request) -> dict[str, Any]:
     owner = _owner(http_request)
     state = get_state()
-    upload = STORE.get_upload(request.dataset_id, owner)
-    if upload is not None and upload.get("kind") == "project" and not upload.get("relations_confirmed"):
-        raise HTTPException(409, "请先确认项目的表关联关系")
-    meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id, owner)
-    session_id = STORE.add_session(meta.id, meta.name, kind, owner)
-    duck = DuckSession(duck_path, read_only=True)
-    session = SessionState(
-        session_id=session_id, owner_id=owner, meta=meta, metrics=metrics, duck=duck, kind=kind
-    )
-    state.touch(session)
-    state.evict()
-    STORE.audit(session_id, "create_session", f"{kind}:{meta.id}", owner)
+    with dataset_lock(request.dataset_id):
+        upload = STORE.get_upload(request.dataset_id, owner)
+        if upload is not None and upload.get("kind") == "project" and not upload.get("relations_confirmed"):
+            raise ApiError(
+                409,
+                "PROJECT_RELATIONS_UNCONFIRMED",
+                "请先确认项目的表关联关系",
+                {"project_id": request.dataset_id},
+            )
+        meta, metrics, duck_path, kind = _resolve_dataset(request.dataset_id, owner)
+        session_id = STORE.add_session(meta.id, meta.name, kind, owner)
+        duck = DuckSession(duck_path, read_only=True)
+        session = SessionState(
+            session_id=session_id, owner_id=owner, meta=meta, metrics=metrics, duck=duck, kind=kind
+        )
+        state.touch(session)
+        state.evict()
+        STORE.audit(session_id, "create_session", f"{kind}:{meta.id}", owner)
     if SETTINGS.inspection_enabled:
         try:
             from .inspection_service import schedule_inspection
@@ -1047,23 +1207,26 @@ def list_session_turns(
 def chat_stream(request: schemas.ChatRequest, http_request: Request) -> StreamingResponse:
     owner = _owner(http_request)
     state = get_state()
-    session = _load_session(request.session_id, owner)
-    if session is None:
-        raise HTTPException(404, "会话不存在或已过期")
-    # Terms/custom metrics can change while a session is warm; refresh before
-    # planning so the next turn sees the owner's latest semantics.
-    try:
-        fresh_meta, fresh_metrics, _, _ = _resolve_dataset(session.meta.id, owner)
-        with session.turn_lock:
-            session.meta = fresh_meta
-            session.metrics = fresh_metrics
-    except HTTPException:
-        pass
-    if not session.begin_turn():
-        raise HTTPException(409, "该会话已有分析正在进行中，请等待完成或刷新页面")
+    dataset_id = _session_dataset_id(request.session_id, owner)
+    lock = dataset_lock(dataset_id) if dataset_id else nullcontext()
+    with lock:
+        session = _load_session(request.session_id, owner)
+        if session is None:
+            raise HTTPException(404, "会话不存在或已过期")
+        # Terms/custom metrics can change while a session is warm; refresh before
+        # planning so the next turn sees the owner's latest semantics.
+        try:
+            fresh_meta, fresh_metrics, _, _ = _resolve_dataset(session.meta.id, owner)
+            with session.turn_lock:
+                session.meta = fresh_meta
+                session.metrics = fresh_metrics
+        except HTTPException:
+            pass
+        if not session.begin_turn():
+            raise HTTPException(409, "该会话已有分析正在进行中，请等待完成或刷新页面")
 
-    with session.turn_lock:
-        previous_spec = session.last_spec
+        with session.turn_lock:
+            previous_spec = session.last_spec
 
     def generate():
         context = TurnContext(
@@ -1575,7 +1738,7 @@ def report_images_presign(
         try:
             url = get_storage().presign_put(key, content_type="image/png")
         except StorageError as exc:
-            raise HTTPException(503, "对象存储不可用") from exc
+            raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
         images.append(
             {"card_id": card_id, "key": key, "url": url, "headers": {"Content-Type": "image/png"}}
         )

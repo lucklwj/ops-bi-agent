@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Database, FileUp, RefreshCw, Sparkles, UploadCloud } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -28,6 +28,7 @@ export function DatasetPicker({
   onRetry,
   onSelect,
   onUpload,
+  pending,
 }: {
   datasets: Dataset[];
   mode: LlmMode | null;
@@ -37,6 +38,7 @@ export function DatasetPicker({
   onRetry: () => void;
   onSelect: (dataset: Dataset) => void;
   onUpload: (files: File[]) => void;
+  pending?: ReactNode;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -56,6 +58,8 @@ export function DatasetPicker({
           与明细都可以展开核对。
         </p>
       </header>
+
+      {pending}
 
       {loading ? (
         <div className="grid gap-4 md:grid-cols-3" aria-busy="true" aria-live="polite">
@@ -140,7 +144,7 @@ export function DatasetPicker({
               id="csv-upload"
               type="file"
               multiple
-              accept=".csv,.tsv,.txt,.xlsx"
+              accept=".csv,.tsv,.txt,.xlsx,.xls"
               className="sr-only"
               disabled={busy}
               onChange={(event) => handleFiles(event.target.files)}

@@ -48,6 +48,13 @@ class ProjectError(ValueError):
         self.details = details or {}
 
 
+def _error_text(exc: Exception) -> str:
+    message = str(exc).strip() or type(exc).__name__
+    if isinstance(exc, ProjectError):
+        message = f"[{exc.code}] {message}"
+    return message[:400]
+
+
 def _table_name(filename: str, used: set[str]) -> str:
     stem = Path(filename or "table.csv").stem
     base = _slug(stem) or "table"
@@ -88,18 +95,32 @@ def create_project(owner_id: str, name: str, files: list[dict[str, Any]]) -> dic
     if not files:
         raise ProjectError("至少需要一个文件", "NO_FILES")
     if len(files) > SETTINGS.max_upload_files:
-        raise ProjectError(f"最多上传 {SETTINGS.max_upload_files} 个文件", "TOO_MANY_FILES")
+        raise ProjectError(
+            f"最多上传 {SETTINGS.max_upload_files} 个文件",
+            "TOO_MANY_FILES",
+            details={"max_files": SETTINGS.max_upload_files, "actual_files": len(files)},
+        )
     total = 0
     for item in files:
         size = int(item.get("size") or 0)
         if size <= 0:
             raise ProjectError("文件不能为空", "EMPTY_FILE")
         if size > SETTINGS.max_upload_mb * 1024 * 1024:
-            raise ProjectError(f"文件超过 {SETTINGS.max_upload_mb}MB 上限", "FILE_TOO_LARGE", 413)
+            raise ProjectError(
+                f"文件超过 {SETTINGS.max_upload_mb}MB 上限",
+                "FILE_TOO_LARGE",
+                413,
+                {"filename": item.get("filename"), "max_mb": SETTINGS.max_upload_mb, "size": size},
+            )
         total += size
         _suffix_for(str(item.get("filename") or ""))
     if total > SETTINGS.max_upload_project_mb * 1024 * 1024:
-        raise ProjectError(f"项目总大小超过 {SETTINGS.max_upload_project_mb}MB 上限", "PROJECT_TOO_LARGE", 413)
+        raise ProjectError(
+            f"项目总大小超过 {SETTINGS.max_upload_project_mb}MB 上限",
+            "PROJECT_TOO_LARGE",
+            413,
+            {"max_mb": SETTINGS.max_upload_project_mb, "size": total},
+        )
 
     project_id = "up_" + uuid4().hex[:8]
     project_name = (name or Path(str(files[0].get("filename") or "项目")).stem).strip()[:100] or "上传项目"
@@ -215,12 +236,37 @@ def complete_project(owner_id: str, project_id: str) -> dict[str, Any]:
     return {"project_id": project_id, "status": "processing"}
 
 
+def discard_project(owner_id: str, project_id: str) -> None:
+    project = STORE.get_upload(project_id, owner_id)
+    if project is None or project.get("kind") != "project":
+        raise ProjectError("上传项目不存在", "NOT_FOUND", 404)
+    if project.get("relations_confirmed"):
+        raise ProjectError("项目已确认关联，不能作为未确认项目清理", "PROJECT_ALREADY_CONFIRMED", 409)
+    if project.get("status") not in {"ok", "error"}:
+        raise ProjectError("项目正在处理中，暂不能清理", "PROJECT_BUSY", 409)
+    files = STORE.list_upload_files(project_id, owner_id)
+    if storage_enabled(SETTINGS):
+        try:
+            storage = get_storage()
+            for file in files:
+                key = str(file.get("object_key") or "")
+                if key:
+                    storage.delete(key)
+            storage.delete(f"uploads/{owner_id}/{project_id}.zip")
+        except Exception as exc:  # noqa: BLE001
+            raise ProjectError("对象存储清理失败，请稍后重试", "STORAGE_UNAVAILABLE", 503) from exc
+    shutil.rmtree(_project_folder(project_id), ignore_errors=True)
+    if not STORE.delete_upload_project(project_id, owner_id):
+        raise ProjectError("上传项目不存在", "NOT_FOUND", 404)
+
+
 def process_project_job(project_id: str, owner_id: str) -> None:
     project = STORE.get_upload(project_id, owner_id)
     if project is None or project.get("kind") != "project" or project.get("status") != "processing":
         return
     files = STORE.list_upload_files(project_id, owner_id)
-    folder = ensure_project_folder(project_id, owner_id)
+    folder = _project_folder(project_id)
+    folder.mkdir(parents=True, exist_ok=True)
     tables: dict[str, Path] = {}
     total_size = 0
     try:
@@ -268,19 +314,23 @@ def process_project_job(project_id: str, owner_id: str) -> None:
             relations_confirmed=0,
             error=None,
         )
-        _archive_upload(project_id, folder, owner_id)
+        _archive_upload(project_id, folder, owner_id, exclude_sources=True)
         STORE.audit("", "project_ok", f"{project_id} tables={len(tables)}", owner_id)
     except Exception as exc:  # noqa: BLE001
         LOG.exception("project upload failed: %s", project_id)
-        for file in files:
+        reason = _error_text(exc)
+        # Re-read statuses: files parsed before the failure are already ready
+        # and must not be overwritten from the stale start-of-job snapshot.
+        current_files = STORE.list_upload_files(project_id, owner_id)
+        for file in current_files:
             if file.get("status") == "processing":
                 STORE.update_upload_file(
                     file["file_id"],
                     status="error",
-                    error=f"项目解析失败：{type(exc).__name__}",
+                    error=f"项目解析失败：{reason}",
                 )
-        STORE.update_upload(project_id, status="error", error=f"项目解析失败：{type(exc).__name__}")
-        STORE.audit("", "project_error", f"{project_id} {type(exc).__name__}", owner_id)
+        STORE.update_upload(project_id, status="error", error=f"项目解析失败：{reason}")
+        STORE.audit("", "project_error", f"{project_id} {reason}", owner_id)
 
 
 def _type_family(type_name: str) -> str | None:
@@ -344,6 +394,19 @@ def suggest_relations(owner_id: str, project_id: str, primary_table: str | None 
         raise ProjectError("项目数据库暂不可用", "DB_MISSING", 409)
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
+        file_by_table = {item["table_name"]: item for item in files}
+        columns_payload: dict[str, list[dict[str, Any]]] = {}
+        for table in tables:
+            labels = _file_labels(project_id, file_by_table[table])
+            columns_payload[table] = [
+                {
+                    "name": name,
+                    "label": labels.get(name, name),
+                    "type": type_name,
+                    "family": _type_family(type_name),
+                }
+                for name, type_name in _columns(conn, table)
+            ]
         primary_cols = dict(_columns(conn, primary))
         suggestions = []
         for table in tables:
@@ -377,7 +440,79 @@ def suggest_relations(owner_id: str, project_id: str, primary_table: str | None 
                 )
         priority = lambda item: (0 if re.search(r"(_id|^id$|code|编号|编码)", item["right_column"], re.I) else 1, item["right_table"], item["right_column"])
         suggestions.sort(key=priority)
-        return {"primary_table": primary, "tables": tables, "suggestions": suggestions}
+        return {
+            "primary_table": primary,
+            "tables": tables,
+            "columns": columns_payload,
+            "suggestions": suggestions,
+        }
+    finally:
+        conn.close()
+
+
+def preview_relation(
+    owner_id: str,
+    project_id: str,
+    primary_table: str | None,
+    left_column: str,
+    right_table: str,
+    right_column: str,
+) -> dict[str, Any]:
+    project = STORE.get_upload(project_id, owner_id)
+    if project is None or project.get("kind") != "project":
+        raise ProjectError("上传项目不存在", "NOT_FOUND", 404)
+    if project.get("status") != "ok":
+        raise ProjectError("文件尚未解析完成", "NOT_READY", 409)
+    files = STORE.list_upload_files(project_id, owner_id)
+    by_table = {item["table_name"]: item for item in files}
+    primary = primary_table or str(project.get("primary_table") or next(iter(by_table), ""))
+    if primary not in by_table:
+        raise ProjectError("主表不在项目中", "PRIMARY_UNKNOWN", 400)
+    if right_table not in by_table or right_table == primary:
+        raise ProjectError("关联右侧表不合法", "RELATION_TABLE_INVALID", 400)
+    if not left_column or not right_column:
+        raise ProjectError("关联键不能为空", "RELATION_KEY_EMPTY", 400)
+    db_path = _project_folder(project_id) / "session.duckdb"
+    if not db_path.exists():
+        raise ProjectError("项目数据库暂不可用", "DB_MISSING", 409)
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        left_cols = dict(_columns(conn, primary))
+        right_cols = dict(_columns(conn, right_table))
+        if left_column not in left_cols:
+            raise ProjectError(f"左侧字段不存在：{left_column}", "RELATION_COLUMN_MISSING", 400)
+        if right_column not in right_cols:
+            raise ProjectError(f"右侧字段不存在：{right_column}", "RELATION_COLUMN_MISSING", 400)
+        left_family = _type_family(left_cols[left_column])
+        right_family = _type_family(right_cols[right_column])
+        if left_family is None or right_family is None or left_family != right_family:
+            raise ProjectError(
+                "关联键类型不兼容",
+                "RELATION_TYPE_MISMATCH",
+                details={
+                    "left_table": primary,
+                    "left_column": left_column,
+                    "left_type": left_cols[left_column],
+                    "left_family": left_family,
+                    "right_table": right_table,
+                    "right_column": right_column,
+                    "right_type": right_cols[right_column],
+                    "right_family": right_family,
+                },
+            )
+        diagnostic = _diagnose_key(conn, right_table, right_column)
+        eligible, reason = _relation_eligible(diagnostic)
+        return {
+            "left_table": primary,
+            "left_column": left_column,
+            "right_table": right_table,
+            "right_column": right_column,
+            "left_type": left_cols[left_column],
+            "right_type": right_cols[right_column],
+            "eligible": eligible,
+            "reason": reason,
+            **diagnostic,
+        }
     finally:
         conn.close()
 
@@ -401,7 +536,7 @@ def _unmatched_count(
         conn.execute(
             f'SELECT COUNT(*) FROM "{primary}" p LEFT JOIN "{relation["right_table"]}" j '
             f'ON p."{relation["left_column"]}" = j."{relation["right_column"]}" '
-            f'WHERE p."{relation["left_column"]}" IS NOT NULL AND j."{relation["right_column"]}" IS NULL'
+            f'WHERE j."{relation["right_column"]}" IS NULL'
         ).fetchone()[0]
         or 0
     )
@@ -423,7 +558,11 @@ def confirm_project_relations(
     if primary_table not in by_table:
         raise ProjectError("主表不在项目中", "PRIMARY_UNKNOWN", 400)
     if len(relations) > SETTINGS.max_project_joins:
-        raise ProjectError(f"最多支持 {SETTINGS.max_project_joins} 个关联", "TOO_MANY_RELATIONS")
+        raise ProjectError(
+            f"最多支持 {SETTINGS.max_project_joins} 个关联",
+            "TOO_MANY_RELATIONS",
+            details={"max_relations": SETTINGS.max_project_joins, "actual_relations": len(relations)},
+        )
     seen: set[str] = set()
     normalized = []
     for relation in relations:
@@ -480,7 +619,20 @@ def confirm_project_relations(
                 left_family = _type_family(left_cols[left_col])
                 right_family = _type_family(right_cols[relation["right_column"]])
                 if left_family is None or right_family is None or left_family != right_family:
-                    raise ProjectError("关联键类型不兼容", "RELATION_TYPE_MISMATCH")
+                    raise ProjectError(
+                        "关联键类型不兼容",
+                        "RELATION_TYPE_MISMATCH",
+                        details={
+                            "left_table": primary_table,
+                            "left_column": left_col,
+                            "left_type": left_cols[left_col],
+                            "left_family": left_family,
+                            "right_table": relation["right_table"],
+                            "right_column": relation["right_column"],
+                            "right_type": right_cols[relation["right_column"]],
+                            "right_family": right_family,
+                        },
+                    )
                 diagnostic = _diagnose_key(conn, relation["right_table"], relation["right_column"])
                 eligible, reason = _relation_eligible(diagnostic)
                 if not eligible:
@@ -488,7 +640,13 @@ def confirm_project_relations(
                         f"{relation['right_table']}.{relation['right_column']} 不能作为关联键：{reason}",
                         "RELATION_KEY_INVALID",
                         409,
-                        diagnostic,
+                        {
+                            "left_table": primary_table,
+                            "left_column": left_col,
+                            "right_table": relation["right_table"],
+                            "right_column": relation["right_column"],
+                            **diagnostic,
+                        },
                     )
             select_parts = [f'p."{name}" AS "{name}"' for name, _ in base[primary_table]]
             used = {name for name, _ in base[primary_table]}
@@ -598,7 +756,7 @@ def confirm_project_relations(
             error=None,
         )
         STORE.clear_project_session_contexts(owner_id, project_id)
-        _archive_upload(project_id, folder, owner_id)
+        _archive_upload(project_id, folder, owner_id, exclude_sources=True)
         STORE.audit("", "project_relations", f"{project_id}:{primary_table}:{len(normalized)}", owner_id)
         return {
             "project_id": project_id,
