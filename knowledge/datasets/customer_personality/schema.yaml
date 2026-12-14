@@ -63,6 +63,7 @@ columns:
   - {name: z_revenue, label: 常量列Z_Revenue, type: integer, synonyms: []}
 traps:
   - 收入有缺失：任何涉及 income 的指标都必须过滤 income IS NOT NULL（指标定义已内置）。
+  - “高收入客户”默认指 income >= 80000；提问明确给出其他阈值时以用户阈值为准。
   - birth_year 存在 1893/1899/1900 等异常值，age 已置空，按年龄分组会自动排除。
   - marital_status 含 Absurd/YOLO 等极少数类，分析时用 marital_group。
   - z_cost_contact / z_revenue 是常量，没有任何分析价值。

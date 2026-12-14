@@ -14,7 +14,10 @@ import { ChatTurn } from "@/features/workbench/components/chat-turn";
 import { Composer } from "@/features/workbench/components/composer";
 import { DatasetPicker } from "@/features/workbench/components/dataset-picker";
 import { DatasetSummary, ProfilePanel } from "@/features/workbench/components/dataset-summary";
+import { ExamplesDialog } from "@/features/workbench/components/examples-dialog";
+import { InspectionPanel } from "@/features/workbench/components/inspection-panel";
 import { QuestionChips } from "@/features/workbench/components/question-chips";
+import { SemanticsDialog } from "@/features/workbench/components/semantics-dialog";
 import { SqlDrawer } from "@/features/workbench/components/sql-drawer";
 import {
   createSession,
@@ -31,6 +34,7 @@ import type { ChartPayload, Dataset, LlmMode, SessionPayload } from "@/lib/api/t
 import { streamChat } from "@/lib/stream/chat";
 import {
   applyChart,
+  applyClarify,
   applyDone,
   applyError,
   applyInsight,
@@ -68,6 +72,9 @@ export default function WorkbenchPage() {
   const [input, setInput] = useState("");
   const [drawer, setDrawer] = useState<{ payload: ChartPayload; stepId?: string } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [semanticsOpen, setSemanticsOpen] = useState(false);
+  const [examplesOpen, setExamplesOpen] = useState(false);
+  const [highlightField, setHighlightField] = useState("");
   const [toast, setToast] = useState("");
   const [uploading, setUploading] = useState(false);
 
@@ -121,12 +128,16 @@ export default function WorkbenchPage() {
         setTurns(list.turns.map(fromSummary));
         setSessionState("ready");
         const lastChart = [...list.turns].reverse().find((item) => item.has_chart);
-        if (lastChart) {
+        const lastClarify = [...list.turns]
+          .reverse()
+          .find((item) => item.status === "needs_clarification");
+        for (const target of [lastChart, lastClarify]) {
+          if (!target) continue;
           try {
-            const detail = await getTurn(lastChart.turn_id);
+            const detail = await getTurn(target.turn_id);
             if (!cancelled) {
               setTurns((current) =>
-                current.map((turn) => (turn.id === lastChart.turn_id ? fromDetail(detail) : turn)),
+                current.map((turn) => (turn.id === target.turn_id ? fromDetail(detail) : turn)),
               );
             }
           } catch {
@@ -210,6 +221,7 @@ export default function WorkbenchPage() {
           onStage: (stage) => updateTurn(id, (turn) => applyStage(turn, stage)),
           onChart: (chart) => updateTurn(id, (turn) => applyChart(turn, chart)),
           onInsight: (insight) => updateTurn(id, (turn) => applyInsight(turn, insight)),
+          onClarify: (clarification) => updateTurn(id, (turn) => applyClarify(turn, clarification)),
           onNotice: (notice) => updateTurn(id, (turn) => applyNotice(turn, notice)),
           onError: (error) => updateTurn(id, (turn) => applyError(turn, error)),
           onDone: (done) => updateTurn(id, (turn) => applyDone(turn, done)),
@@ -264,8 +276,14 @@ export default function WorkbenchPage() {
   async function feedback(turn: UiTurn, value: "up" | "down") {
     if (!turn.chart) return;
     try {
-      await sendFeedback(turn.chart.turn_id, value);
-      setToast(value === "up" ? "已记录：结论准确" : "已记录：将用于口径复盘");
+      const result = await sendFeedback(turn.chart.turn_id, value);
+      setToast(
+        value === "up"
+          ? result.example_status
+            ? "已记录：结论准确；已在示例库生成待审核示例"
+            : "已记录：结论准确"
+          : "已记录：将用于口径复盘",
+      );
     } catch {
       setToast("反馈未保存");
     }
@@ -278,6 +296,15 @@ export default function WorkbenchPage() {
       updateTurn(turn.id, () => fromDetail(detail));
     } catch (error) {
       setToast(normalizeError(error).userMessage);
+    }
+  }
+
+  async function reloadSession() {
+    if (!sessionId) return;
+    try {
+      setSession(await getSession(sessionId));
+    } catch {
+      setToast("口径已保存，刷新页面后生效");
     }
   }
 
@@ -372,6 +399,22 @@ export default function WorkbenchPage() {
           <div className="px-4 pb-4">
             <DatasetSummary dataset={dataset} />
           </div>
+          <div className="flex flex-wrap gap-1.5 border-t border-line px-4 py-3">
+            <Button onClick={() => setSemanticsOpen(true)}>业务术语与口径</Button>
+            <Button onClick={() => setExamplesOpen(true)}>示例库</Button>
+          </div>
+        </Card>
+
+        <Card>
+          <InspectionPanel
+            datasetId={dataset.id}
+            onAsk={(question, spec) => void ask(question, spec)}
+            onShowProfile={(field) => {
+              setHighlightField(field);
+              setInfoOpen(true);
+              setToast(`字段 ${field} 已在字段概览中高亮`);
+            }}
+          />
         </Card>
 
         <Card>
@@ -381,7 +424,7 @@ export default function WorkbenchPage() {
 
         <Card>
           <PanelHeading aside={<Badge>{dataset.columns.length} 列</Badge>}>字段概览</PanelHeading>
-          <ProfilePanel dataset={dataset} />
+          <ProfilePanel dataset={dataset} highlightField={highlightField} />
         </Card>
       </aside>
 
@@ -424,6 +467,9 @@ export default function WorkbenchPage() {
             }
             onPin={(item, stepId) => void pin(item, stepId)}
             onFeedback={(item, value) => void feedback(item, value)}
+            onClarify={(item, option) =>
+              void ask(`${item.question}（口径：${option.label}）`, option.spec)
+            }
             onLoad={(item) => void loadHistory(item)}
           />
         ))}
@@ -473,10 +519,40 @@ export default function WorkbenchPage() {
           </section>
           <section>
             <h3 className="mb-1.5 text-[12px] font-semibold text-muted">字段概览</h3>
-            <ProfilePanel dataset={dataset} />
+            <ProfilePanel dataset={dataset} highlightField={highlightField} />
           </section>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              onClick={() => {
+                setInfoOpen(false);
+                setSemanticsOpen(true);
+              }}
+            >
+              业务术语与口径
+            </Button>
+            <Button
+              onClick={() => {
+                setInfoOpen(false);
+                setExamplesOpen(true);
+              }}
+            >
+              示例库
+            </Button>
+          </div>
         </div>
       </Dialog>
+
+      <SemanticsDialog
+        open={semanticsOpen}
+        dataset={dataset}
+        onClose={() => setSemanticsOpen(false)}
+        onChanged={() => void reloadSession()}
+      />
+      <ExamplesDialog
+        open={examplesOpen}
+        datasetId={dataset.id}
+        onClose={() => setExamplesOpen(false)}
+      />
 
       <Toast message={toast} />
     </div>

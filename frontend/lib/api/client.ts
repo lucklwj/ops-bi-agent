@@ -5,12 +5,17 @@ import type {
   BoardListPayload,
   BoardReportRequest,
   DatasetListPayload,
+  ExampleListPayload,
   HealthPayload,
+  InspectionPayload,
   MonitorSummary,
   PresignPayload,
   RefreshPayload,
   ReportImagePresignPayload,
   ReportJob,
+  SemanticsPayload,
+  SemanticsCustomMetric,
+  SemanticsTerm,
   SessionPayload,
   SessionTurnsPayload,
   TurnDetail,
@@ -303,11 +308,99 @@ export function downloadReportArtifact(
   return requestBlob(path, { method: "GET", timeoutMs: 30_000 }, "bi-analysis-report.html");
 }
 
-export function sendFeedback(turnId: string, value: "up" | "down"): Promise<{ status: string }> {
-  return request<{ status: string }>(`/turns/${encodeURIComponent(turnId)}/feedback`, {
+export function sendFeedback(
+  turnId: string,
+  value: "up" | "down",
+): Promise<{ status: string; example_status?: string | null }> {
+  return request<{ status: string; example_status?: string | null }>(
+    `/turns/${encodeURIComponent(turnId)}/feedback`,
+    {
+      method: "POST",
+      body: { value },
+    },
+  );
+}
+
+export function getSemantics(datasetId: string): Promise<SemanticsPayload> {
+  return request<SemanticsPayload>(`/datasets/${encodeURIComponent(datasetId)}/semantics`);
+}
+
+export function createTerm(
+  datasetId: string,
+  payload: { term: string; definition: string; metric_id?: string | null },
+): Promise<SemanticsTerm> {
+  return request<SemanticsTerm>(`/datasets/${encodeURIComponent(datasetId)}/terms`, {
     method: "POST",
-    body: { value },
+    body: payload,
   });
+}
+
+export function deleteTerm(datasetId: string, termId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/terms/${encodeURIComponent(termId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function createCustomMetric(
+  datasetId: string,
+  payload: {
+    name: string;
+    formula: Record<string, unknown>;
+    format?: string;
+    default_chart?: string;
+    caveats?: string[];
+    synonyms?: string[];
+  },
+): Promise<SemanticsCustomMetric> {
+  return request<SemanticsCustomMetric>(
+    `/datasets/${encodeURIComponent(datasetId)}/custom-metrics`,
+    { method: "POST", body: payload },
+  );
+}
+
+export function deleteCustomMetric(
+  datasetId: string,
+  metricId: string,
+): Promise<{ status: string }> {
+  return request<{ status: string }>(
+    `/datasets/${encodeURIComponent(datasetId)}/custom-metrics/${encodeURIComponent(metricId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function listExamples(params: {
+  datasetId?: string;
+  status?: string;
+} = {}): Promise<ExampleListPayload> {
+  const query = new URLSearchParams();
+  if (params.datasetId) query.set("dataset_id", params.datasetId);
+  if (params.status) query.set("status", params.status);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return request<ExampleListPayload>(`/examples${suffix}`);
+}
+
+export function approveExample(exampleId: string): Promise<unknown> {
+  return request<unknown>(`/examples/${encodeURIComponent(exampleId)}/approve`, {
+    method: "POST",
+  });
+}
+
+export function rejectExample(exampleId: string): Promise<unknown> {
+  return request<unknown>(`/examples/${encodeURIComponent(exampleId)}/reject`, {
+    method: "POST",
+  });
+}
+
+export function getInspection(datasetId: string): Promise<InspectionPayload> {
+  return request<InspectionPayload>(`/datasets/${encodeURIComponent(datasetId)}/inspection`);
+}
+
+export function refreshInspection(datasetId: string): Promise<InspectionPayload> {
+  return request<InspectionPayload>(
+    `/datasets/${encodeURIComponent(datasetId)}/inspection/refresh`,
+    { method: "POST" },
+  );
 }
 
 export function getMonitor(days = 7): Promise<MonitorSummary> {

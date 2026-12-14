@@ -12,6 +12,9 @@
 - 首购/新客/留存问题走 cohort 视图：按首购月给出首购规模与第 1–12 个月回访人数
 - 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
 - 内置可观测性面板：耗时 / Token / **自愈率**
+- 36 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
+- 业务术语 / 上传数据自定义口径（受限公式 AST，不存 SQL）；点赞生成待审核 Planner 示例，按 owner + dataset 检索 Top 2
+- 歧义问题返回 2–3 个可点击口径选项；打开数据集自动执行确定性数据体检（不调用模型）
 
 ## 技术栈
 
@@ -20,7 +23,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 122 · Vitest + RTL 55 · Playwright 7（系统 Chrome） |
+| 测试 | pytest 133 · Vitest + RTL 60 · Playwright 7（系统 Chrome） |
 
 ## 快速开始
 
@@ -79,8 +82,28 @@ npm run start          # 3000（standalone）
 | [`docs/cohort-retention.md`](docs/cohort-retention.md) | 首购 cohort 留存：口径、视图、指标与验证 |
 | [`docs/report-export.md`](docs/report-export.md) | 导出简报（图片）与看板综合报告：实现与手册审计 |
 | [`docs/deployment-volcengine.md`](docs/deployment-volcengine.md) | 火山引擎 veFaaS 上线：TOS、登录隔离、备份与部署命令 |
+| [`benchmarks/README.md`](benchmarks/README.md) | 离线评测题库、指标定义、运行方式与诚实性边界 |
+| [`docs/phase1-semantics-benchmark.md`](docs/phase1-semantics-benchmark.md) | P1：Benchmark、业务口径、示例飞轮、澄清协议与数据体检 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
+
+## 离线评测摘要
+
+`deepseek-flash` · planner v7 · 2026-12-14（UTC）· 36 题（30 可回答 + 2 能力缺口 + 4 模糊澄清）
+
+| 指标 | 结果 |
+|---|---:|
+| 首次通过率 | **100.0%**（30/30） |
+| 最终准确率 | **100.0%**（30/30） |
+| 自愈率 | 0.0%（本轮无需修复） |
+| 能力缺口处理 | **100.0%**（2/2，拒答或明确说明后的替代口径） |
+| 澄清准确率 | **100.0%**（4/4） |
+| 延迟 p50 / p95 | **4,242 / 5,763 ms** |
+| 估算成本 | **$0.0694**（约 $0.00193/题） |
+
+判分是**执行结果集等价**，不是 SQL 文本相似度；模型输出的是 `QuerySpec`，SQL 由代码编译。
+这是 36 道工程回归题的单次运行结果，不是统计意义上的准确率；完整方法、题库、限制和原始结果见
+[`benchmarks/README.md`](benchmarks/README.md)。复跑会受模型采样影响。
 
 ## 内置数据集
 
@@ -130,7 +153,10 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | GET | `/api/sessions/{id}/turns` | 轮次摘要列表（刷新恢复用） |
 | POST | `/api/chat/stream` | SSE：stage / chart / insight / notice / error / done |
 | GET | `/api/turns/{id}` | 单轮详情（SQL、结果、洞察） |
-| POST | `/api/turns/{id}/feedback` | 👍/👎 反馈 |
+| POST | `/api/turns/{id}/feedback` | 👍/👎 反馈；点赞会生成待审核示例候选 |
+| GET/POST/DELETE | `/api/datasets/{id}/semantics`、`/terms`、`/custom-metrics` | owner 业务术语和受限自定义口径 |
+| GET/POST | `/api/examples`、`/api/examples/{id}/approve|reject` | 审核 Planner 示例（owner + dataset 隔离） |
+| GET/POST | `/api/datasets/{id}/inspection`、`/refresh` | 确定性数据体检（无模型调用） |
 | POST/GET/DELETE | `/api/boards` | 看板卡片（固定、列表、删除） |
 | POST | `/api/boards/{id}/refresh` | 按最新口径重算 |
 | POST | `/api/boards/{id}/export` | 导出单卡片 HTML 简报（可选 PNG 截图） |
@@ -151,13 +177,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 122 项
+.venv\Scripts\python -m pytest tests -q      # 133 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，53 项
+npm test            # Vitest + RTL，60 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
@@ -179,7 +205,7 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ## 运行契约
 
 - **统一错误结构**：所有非 2xx 响应为 `{"error":{"code","message","details"}}`（含 422）；堆栈只进服务端日志。
-- **SSE 事件**：`stage* → chart → insight →（notice 可选）→ done | error`，二者必居其一；`error` 使用同一结构。
+- **SSE 事件**：常规 `stage* → chart → insight →（notice 可选）→ done | error`；歧义时 `stage* → clarify → done`，`done.status=needs_clarification`，没有 `chart/insight`，用户点击选项后携带该 option 的 `spec` 重新请求，不再次调用 planner。`error` 使用同一结构。
 - **会话可恢复**：会话与上一版 `QuerySpec` 落 SQLite；前端用 `?session=` + `/turns` 重建设对话。
 - **状态受控**：`turns.status ∈ {running, ok, error, empty, interrupted}`；客户端断开时标记 `interrupted`。
 - **时间锚点**：相对时间一律以数据集最大日期为准，禁止 `CURRENT_DATE/NOW`。
@@ -207,13 +233,18 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 
 - **真实时延**：DeepSeek 模式单轮 p50 ≈ 4.2s、p95 ≈ 9.2s（含首轮冷启动）；离线规则模式 0.1~0.2s。要压到 3s 内需洞察流式或缓存，列入 v1.5。
 - **接地会移除部分断言**：模型偶尔写结果集之外的派生数字，系统会删掉该条并加提示（刻意取舍）。
-- **未做登录鉴权**：本地单用户 MVP；上线前需补。
+- **生产鉴权**：生产使用邀请码换 HttpOnly Cookie，数据按 owner 隔离；本地 dev 默认无登录。多个团队成员共用一个邀请码时共享同一工作区。
+- **示例只做人工审核后生效**：点赞只代表洞察准确，不能直接证明 QuerySpec 正确；示例库中的 `pending` 示例不会进入 Prompt。`DATA_EGRESS=strict` 时禁用示例注入。
+- **自定义口径仅限上传数据集**：内置数据集只能加术语别名；上传数据集支持 sum/avg/count 的受限加减乘除公式，不支持任意 SQL 或跨表字段。
+- **数据体检不调用模型**：只识别月度明显突变、高缺失字段、低基数维度头部集中度；不构成因果判断。
+- **Benchmark 是小型工程回归集**：36 题、内置数据集、结果集等价，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
+- **多表上传仍未支持**：当前上传仍是一文件一数据集；关联建模单独立项，详见 `docs/phase1-semantics-benchmark.md` 的 P2 边界。
 - **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。
 - 客户画像是快照数据，不能做「近 N 天复购」这类窗口口径，只能用累计购买次数近似（会显式标注）。
 - 交易数据没有品类字段，商品维度只能用 `description` / `stock_code`。
-- 上传数据集只提供通用指标（行数、数值列求和/均值），业务口径需自行确认。
+- 上传数据集默认提供通用指标（行数、数值列求和/均值）；可在“业务术语与口径”中为单表上传数据定义受限自定义口径，业务含义仍由 owner 确认。
 
 ## Git
 

@@ -1,0 +1,221 @@
+dataset: online_retail_ii
+cases:
+  - id: retail_trend_gmv_12m
+    category: trend
+    question: 近 12 个月 GMV 月度趋势
+    expected: answer
+    ordered: true
+    reference_sql: |
+      SELECT date_trunc('month', invoice_ts) AS period, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      GROUP BY 1 ORDER BY 1 LIMIT 24
+
+  - id: retail_trend_orders_12m
+    category: trend
+    question: 近 12 个月订单数月度趋势
+    expected: answer
+    ordered: true
+    reference_sql: |
+      SELECT date_trunc('month', invoice_ts) AS period, COUNT(DISTINCT invoice_no) AS orders
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      GROUP BY 1 ORDER BY 1 LIMIT 24
+
+  - id: retail_gmv_by_country
+    category: breakdown
+    question: 各国销售占比
+    expected: answer
+    reference_sql: |
+      SELECT country, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+      GROUP BY country ORDER BY gmv DESC LIMIT 20
+
+  - id: retail_top_products
+    category: breakdown
+    question: 销售额 Top 10 的商品
+    expected: answer
+    reference_sql: |
+      SELECT description, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product AND description IS NOT NULL
+      GROUP BY description ORDER BY gmv DESC LIMIT 10
+
+  - id: retail_uk_trend_gmv
+    category: trend
+    question: 英国近 12 个月 GMV 月度趋势
+    expected: answer
+    ordered: true
+    reference_sql: |
+      SELECT date_trunc('month', invoice_ts) AS period, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product AND country = 'United Kingdom'
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      GROUP BY 1 ORDER BY 1 LIMIT 24
+
+  - id: retail_compare_gmv
+    category: compare
+    question: 近 1 个月 GMV 与上期对比
+    expected: answer
+    reference_sql: |
+      WITH current_period AS (
+        SELECT 'current' AS period, SUM(line_revenue) AS gmv
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+          AND invoice_ts >= TIMESTAMP '2011-12-01 00:00:00'
+          AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      ), previous_period AS (
+        SELECT 'previous' AS period, SUM(line_revenue) AS gmv
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+          AND invoice_ts >= TIMESTAMP '2011-11-22 00:00:00'
+          AND invoice_ts < TIMESTAMP '2011-12-01 00:00:00'
+      )
+      SELECT * FROM current_period UNION ALL SELECT * FROM previous_period
+      ORDER BY period LIMIT 4
+
+  - id: retail_uk_orders_12m
+    category: filter
+    question: 2011 年英国的订单总数
+    expected: answer
+    reference_sql: |
+      SELECT COUNT(DISTINCT invoice_no) AS orders
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product AND country = 'United Kingdom'
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      LIMIT 1
+
+  - id: retail_return_rate
+    category: trap
+    question: 整体退货率是多少
+    expected: answer
+    reference_sql: |
+      SELECT SUM(CASE WHEN quantity < 0 THEN -line_revenue ELSE 0 END)
+             / NULLIF(SUM(CASE WHEN quantity > 0 THEN line_revenue ELSE 0 END), 0) AS return_rate
+      FROM order_items LIMIT 1
+
+  - id: retail_rfm_segments
+    category: rfm
+    question: RFM 分层客群规模
+    expected: answer
+    reference_sql: |
+      SELECT segment, COUNT(*) AS rfm_customers
+      FROM customer_segments
+      GROUP BY segment ORDER BY rfm_customers DESC LIMIT 20
+
+  - id: retail_repurchase
+    category: rfm
+    question: 复购客户占比与销售贡献
+    expected: answer
+    reference_sql: |
+      SELECT AVG(CASE WHEN f_orders >= 2 THEN 1.0 ELSE 0.0 END) AS repurchase_rate,
+             SUM(CASE WHEN f_orders >= 2 THEN m_spend ELSE 0 END)
+             / NULLIF(SUM(m_spend), 0) AS repeat_revenue_share
+      FROM customer_rfm LIMIT 1
+
+  - id: retail_cohort_m1
+    category: cohort
+    question: 各首购月第 1 个月的回访客户数
+    expected: answer
+    reference_sql: |
+      SELECT cohort_month, SUM(retained_m1) AS retained_m1
+      FROM cohort_retention GROUP BY cohort_month ORDER BY cohort_month LIMIT 30
+
+  - id: retail_cohort_size
+    category: cohort
+    question: 各首购月的首购客户数
+    expected: answer
+    reference_sql: |
+      SELECT cohort_month, SUM(cohort_size) AS cohort_size
+      FROM cohort_retention GROUP BY cohort_month ORDER BY cohort_month LIMIT 30
+
+  - id: retail_top_country_orders
+    category: filter
+    question: 订单数 Top 5 的国家
+    expected: answer
+    reference_sql: |
+      SELECT country, COUNT(DISTINCT invoice_no) AS orders
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+      GROUP BY country ORDER BY orders DESC LIMIT 5
+
+  - id: retail_aov_12m
+    category: kpi
+    question: 2011 年整体客单价
+    expected: answer
+    reference_sql: |
+      SELECT SUM(line_revenue) / NULLIF(COUNT(DISTINCT invoice_no), 0) AS aov
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      LIMIT 1
+
+  - id: retail_2011_11_gmv
+    category: filter
+    question: 2011 年 11 月的 GMV
+    expected: answer
+    reference_sql: |
+      SELECT SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-11-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-01 00:00:00'
+      LIMIT 1
+
+  - id: retail_uk_top_products
+    category: filter
+    question: 英国销售额 Top 5 的商品
+    expected: answer
+    reference_sql: |
+      SELECT description, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND country = 'United Kingdom' AND description IS NOT NULL
+      GROUP BY description ORDER BY gmv DESC LIMIT 5
+
+  - id: retail_active_customers_12m
+    category: filter
+    question: 2011 年的活跃客户总数
+    expected: answer
+    reference_sql: |
+      SELECT COUNT(DISTINCT customer_id) AS active_customers
+      FROM order_items
+      WHERE customer_id IS NOT NULL AND quantity > 0 AND NOT is_cancelled
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      LIMIT 1
+
+  - id: retail_items_per_order_12m
+    category: kpi
+    question: 2011 年整体单均件数
+    expected: answer
+    reference_sql: |
+      SELECT SUM(quantity) / NULLIF(COUNT(DISTINCT invoice_no), 0) AS items_per_order
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      LIMIT 1
+
+  - id: retail_ambiguous_business
+    category: ambiguous
+    question: 最近业务怎么样？
+    expected: clarify
+
+  - id: retail_ambiguous_repurchase
+    category: ambiguous
+    question: 复购情况怎么样？
+    expected: clarify
+
+  - id: retail_unsupported_category
+    category: unsupported
+    question: 各品类的销售额是多少？
+    expected: capability

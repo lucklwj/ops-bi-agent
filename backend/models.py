@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .formula import compile_formula
+
 Intent = Literal["trend", "compare", "breakdown", "kpi", "detail", "segment"]
 Grain = Literal["day", "week", "month", "quarter", "year"]
 ChartType = Literal["line", "bar", "pie", "kpi", "table"]
@@ -241,10 +243,11 @@ class MetricRef(BaseModel):
     id: str
     name: str
     source: str
-    kind: Literal["simple", "ratio"] = "simple"
+    kind: Literal["simple", "ratio", "derived"] = "simple"
     expr: str | None = None
     numerator: str | None = None
     denominator: str | None = None
+    formula: dict[str, Any] | None = None
     required_where: list[str] = Field(default_factory=list)
     default_chart: ChartType = "bar"
     format: Literal["number", "currency", "percent", "integer"] = "number"
@@ -254,6 +257,10 @@ class MetricRef(BaseModel):
     def expression(self) -> str:
         if self.kind == "ratio":
             return f"({self.numerator}) / ({self.denominator})"
+        if self.kind == "derived":
+            if not self.formula:
+                raise ValueError(f"derived metric {self.id} has no formula")
+            return compile_formula(self.formula)
         if not self.expr:
             raise ValueError(f"metric {self.id} has neither expr nor numerator/denominator")
         return self.expr
@@ -288,6 +295,18 @@ class InsightFact(BaseModel):
 class InsightHypothesis(BaseModel):
     text: str
     basis: str | None = None
+
+
+class ClarificationOption(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    description: str = ""
+    spec: dict[str, Any]
+    assumptions: list[str] = Field(default_factory=list)
+
+
+class Clarification(BaseModel):
+    question: str = Field(min_length=1, max_length=200)
+    options: list[ClarificationOption] = Field(min_length=2, max_length=3)
 
 
 class Insight(BaseModel):
@@ -418,6 +437,7 @@ class DatasetMeta(BaseModel):
     missing_reason: str | None = None
     metrics: list[dict[str, Any]] = Field(default_factory=list)
     questions: list[dict[str, Any]] = Field(default_factory=list)
+    glossary: list[dict[str, Any]] = Field(default_factory=list)
 
     def column_names(self) -> set[str]:
         return {column["name"] for column in self.columns}

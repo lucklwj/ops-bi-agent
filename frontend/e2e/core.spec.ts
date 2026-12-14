@@ -103,7 +103,7 @@ test("两步诊断展示分析路径", async ({ page }) => {
   await expect(page.getByText(/自动下钻/)).toBeVisible({ timeout: 180_000 });
   await expect(page.getByText("步骤 1").first()).toBeVisible();
   await expect(page.getByText("步骤 2").first()).toBeVisible();
-  await expect(page.getByText("整体趋势")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "整体趋势" })).toBeVisible();
 
   await page.getByRole("button", { name: "步骤 2" }).first().click();
   await expect(page.getByRole("tab", { name: /步骤 2/ })).toHaveAttribute("aria-selected", "true");

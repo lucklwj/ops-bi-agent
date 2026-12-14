@@ -1,0 +1,382 @@
+"""Offline golden benchmark for the query-planning pipeline.
+
+Accuracy here means *executed result-set equivalence* against an independently
+written reference SQL, not textual SQL similarity. The planner emits QuerySpec,
+so comparing strings would be the wrong contract.
+
+Examples:
+    python scripts/benchmark.py --validate
+    python scripts/benchmark.py --live
+    python scripts/benchmark.py --live --limit 5 --category trend
+
+Live mode needs the normal DEEPSEEK_API_KEY configuration. It uses a temporary
+SQLite store, never the development/production database, and never passes a
+golden reference spec or expected result into the model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import tempfile
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from backend.agent import TurnContext, run_turn  # noqa: E402
+from backend.config import SETTINGS  # noqa: E402
+from backend.duck import DuckSession  # noqa: E402
+from backend.llm import build_llm  # noqa: E402
+from backend.metadata import DatasetRegistry  # noqa: E402
+from backend.sqlguard import allowed_tables_for, guard_sql  # noqa: E402
+from backend.store import Store  # noqa: E402
+
+GOLDEN_DIR = ROOT / "benchmarks" / "golden"
+CONFIG_PATH = ROOT / "benchmarks" / "config.yaml"
+
+
+def _load_cases(paths: list[Path] | None = None) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    for path in paths or sorted(GOLDEN_DIR.glob("*.yaml")):
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        dataset = document.get("dataset")
+        for raw in document.get("cases") or []:
+            case = dict(raw)
+            case["dataset"] = dataset
+            cases.append(case)
+    return cases
+
+
+def _config() -> dict[str, Any]:
+    return yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+
+
+def _normalize_value(value: Any) -> Any:
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        return round(float(value), 6)
+    return str(value)
+
+
+def _rows(columns: list[str], rows: list[list[Any]]) -> list[dict[str, Any]]:
+    normalized = []
+    for row in rows:
+        normalized.append({column: _normalize_value(row[index] if index < len(row) else None) for index, column in enumerate(columns)})
+    return normalized
+
+
+def _canonical_table(columns: list[str], rows: list[list[Any]]) -> tuple[set[str], Counter[str]]:
+    records = _rows(columns, rows)
+    keys = []
+    for record in records:
+        keys.append(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str))
+    return set(columns), Counter(keys)
+
+
+def _same_result(
+    columns: list[str],
+    rows: list[list[Any]],
+    reference: Any,
+    *,
+    ordered: bool = False,
+    exact_rows: bool = True,
+) -> bool:
+    ref_columns = list(reference.columns)
+    # Extra columns are tolerated (for example the cohort planner intentionally
+    # returns all retained_mN columns), but every reference column must be present.
+    if not set(ref_columns).issubset(set(columns)):
+        return False
+
+    def project(model_columns: list[str], model_rows: list[list[Any]]) -> list[dict[str, Any]]:
+        indexes = {column: model_columns.index(column) for column in ref_columns}
+        return [
+            {
+                column: _normalize_value(row[index] if index < len(row) else None)
+                for column, index in indexes.items()
+            }
+            for row in model_rows
+        ]
+
+    model_table = project(columns, rows)
+    ref_table = _rows(ref_columns, [list(row) for row in reference.rows])
+    if exact_rows and len(model_table) != len(ref_table):
+        return False
+    if not exact_rows:
+        # For an open-ended breakdown ("各国销售占比") a model may return more
+        # rows than the reference top-N. Every reference row must still be present.
+        model_counter = Counter(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in model_table)
+        ref_counter = Counter(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in ref_table)
+        return all(model_counter[key] >= count for key, count in ref_counter.items())
+    if ordered:
+        model_keys = [json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in model_table]
+        ref_keys = [json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in ref_table]
+        return model_keys == ref_keys
+    model_counter = Counter(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in model_table)
+    ref_counter = Counter(json.dumps(record, ensure_ascii=False, sort_keys=True, default=str) for record in ref_table)
+    return model_counter == ref_counter
+
+
+def _query_reference(dataset: str, sql: str, meta: Any) -> Any:
+    allowed = allowed_tables_for(meta)
+    guarded = guard_sql(sql, allowed)
+    if not guarded.ok:
+        raise RuntimeError(f"reference SQL rejected by guard: {guarded.reason}")
+    duck = DuckSession(SETTINGS.prepared_dir / f"{dataset}.duckdb", read_only=True)
+    try:
+        return duck.query(sql, 5000)
+    finally:
+        duck.close()
+
+
+def validate(cases: list[dict[str, Any]], registry: DatasetRegistry) -> dict[str, Any]:
+    results = []
+    for case in cases:
+        item = {
+            "id": case["id"],
+            "dataset": case["dataset"],
+            "category": case.get("category"),
+            "expected": case.get("expected"),
+            "ok": True,
+        }
+        if case.get("expected") == "answer":
+            try:
+                meta = registry.get(case["dataset"])
+                if not meta.ready:
+                    raise RuntimeError(meta.missing_reason or "dataset not ready")
+                result = _query_reference(case["dataset"], case["reference_sql"], meta)
+                item["reference_rows"] = result.row_count
+            except Exception as exc:  # noqa: BLE001
+                item["ok"] = False
+                item["error"] = f"{type(exc).__name__}: {exc}"
+        results.append(item)
+    failures = [item for item in results if not item["ok"]]
+    return {
+        "mode": "validate",
+        "cases": len(cases),
+        "categories": dict(Counter(case.get("category", "unknown") for case in cases)),
+        "failures": failures,
+        "ok": not failures,
+    }
+
+
+def live(
+    cases: list[dict[str, Any]],
+    registry: DatasetRegistry,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    llm = build_llm()
+    if getattr(llm, "name", "mock") != "deepseek":
+        raise RuntimeError("live benchmark requires a configured DeepSeek key; use --validate for offline checks")
+    pricing = config.get("pricing") or {}
+    input_price = float(pricing.get("input_per_million_usd", 0))
+    output_price = float(pricing.get("output_per_million_usd", 0))
+    results = []
+    started = time.perf_counter()
+    for case in cases:
+        meta = registry.get(case["dataset"])
+        if not meta.ready:
+            results.append({"id": case["id"], "error": "dataset not ready", "status": "error"})
+            continue
+        case_started = time.perf_counter()
+        events: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="bi-bench-") as tmp:
+            store = Store(Path(tmp) / "bench.sqlite3")
+            try:
+                session_id = store.add_session(meta.id, meta.name, "builtin")
+                duck = DuckSession(registry.template_path(meta.id), read_only=True)
+                ctx = TurnContext(
+                    session_id=session_id,
+                    meta=meta,
+                    metrics=registry.metrics(meta.id),
+                    duck=duck,
+                    store=store,
+                    llm=llm,
+                    mode="deepseek",
+                )
+                try:
+                    events = list(run_turn(ctx, case["question"]))
+                finally:
+                    duck.close()
+            finally:
+                store.close()
+        elapsed_ms = int((time.perf_counter() - case_started) * 1000)
+        done = next((event["data"] for event in events if event["event"] == "done"), {}) or {}
+        error = next((event["data"] for event in events if event["event"] == "error"), None)
+        clarify = next((event["data"] for event in events if event["event"] == "clarify"), None)
+        chart = next((event["data"] for event in events if event["event"] == "chart"), None)
+        insight = next((event["data"] for event in events if event["event"] == "insight"), None)
+        expected = case.get("expected")
+        result: dict[str, Any] = {
+            "id": case["id"],
+            "category": case.get("category"),
+            "dataset": case["dataset"],
+            "expected": expected,
+            "status": done.get("status") or "error",
+            "repairs": int(done.get("repairs") or 0),
+            "latency_ms": elapsed_ms,
+            "tokens_in": int((done.get("tokens") or {}).get("in") or 0),
+            "tokens_out": int((done.get("tokens") or {}).get("out") or 0),
+            "sql": (chart or {}).get("sql"),
+            "assumptions": ((chart or {}).get("spec") or {}).get("assumptions") or [],
+            "caveats": (insight or {}).get("caveats") or [],
+            "error_code": ((error or {}).get("error") or {}).get("code"),
+        }
+        result["cost_usd"] = round(
+            result["tokens_in"] / 1e6 * input_price + result["tokens_out"] / 1e6 * output_price,
+            6,
+        )
+        passed = False
+        if expected == "answer":
+            if chart and done.get("status") == "ok":
+                try:
+                    reference = _query_reference(case["dataset"], case["reference_sql"], meta)
+                    passed = _same_result(
+                        chart.get("columns") or [],
+                        chart.get("rows") or [],
+                        reference,
+                        ordered=bool(case.get("ordered")),
+                        exact_rows=bool(case.get("exact_rows", case.get("category") != "breakdown")),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = f"reference failed: {exc}"
+        elif expected == "clarify":
+            passed = bool(clarify) and done.get("status") == "needs_clarification"
+        elif expected == "capability":
+            notes = [*(result.get("assumptions") or []), *(result.get("caveats") or [])]
+            states_gap = any(
+                any(token in str(note) for token in ("无法", "没有", "不能", "缺失", "替代", "快照"))
+                for note in notes
+            )
+            passed = bool(
+                (not chart and bool(error or done.get("status") in {"error", "empty"}))
+                or (chart and states_gap)
+            )
+        result["correct"] = passed
+        result["first_pass"] = bool(passed and expected == "answer" and result["repairs"] == 0)
+        results.append(result)
+
+    answer = [item for item in results if item.get("expected") == "answer"]
+    repaired = [item for item in answer if item.get("repairs", 0) > 0]
+    healed = [item for item in repaired if item.get("correct")]
+    capability = [item for item in results if item.get("expected") == "capability"]
+    ambiguous = [item for item in results if item.get("expected") == "clarify"]
+    latencies = sorted(item.get("latency_ms", 0) for item in results)
+
+    def percentile(values: list[int], fraction: float) -> int:
+        if not values:
+            return 0
+        index = min(len(values) - 1, max(0, int(round(fraction * (len(values) - 1)))))
+        return values[index]
+
+    summary = {
+        "mode": "live",
+        "model": getattr(getattr(llm, "settings", None), "llm_model", None)
+        or getattr(llm, "name", "deepseek"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "cases": len(results),
+        "answerable": len(answer),
+        "first_pass_accuracy": round(sum(1 for item in answer if item.get("first_pass")) / len(answer), 4) if answer else 0.0,
+        "final_accuracy": round(sum(1 for item in answer if item.get("correct")) / len(answer), 4) if answer else 0.0,
+        "self_heal_rate": round(len(healed) / len(repaired), 4) if repaired else 0.0,
+        "capability_accuracy": round(sum(1 for item in capability if item.get("correct")) / len(capability), 4) if capability else 0.0,
+        "clarification_accuracy": round(sum(1 for item in ambiguous if item.get("correct")) / len(ambiguous), 4) if ambiguous else 0.0,
+        "latency_ms": {
+            "p50": percentile(latencies, 0.5),
+            "p95": percentile(latencies, 0.95),
+            "max": latencies[-1] if latencies else 0,
+        },
+        "tokens": {
+            "in": sum(item.get("tokens_in", 0) for item in results),
+            "out": sum(item.get("tokens_out", 0) for item in results),
+        },
+        "estimated_cost_usd": round(sum(item.get("cost_usd", 0) for item in results), 6),
+        "per_case_cost_usd": round(
+            (sum(item.get("cost_usd", 0) for item in results) / len(results)) if results else 0,
+            6,
+        ),
+        "categories": dict(Counter(item.get("category") or "unknown" for item in results)),
+    }
+    return {
+        "summary": summary,
+        "cases": results,
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+    }
+
+
+def markdown(report: dict[str, Any]) -> str:
+    summary = report["summary"]
+    lines = [
+        "# Query Benchmark",
+        "",
+        f"- Model: `{summary['model']}`",
+        f"- Generated: {summary['generated_at']}",
+        f"- Cases: {summary['cases']} (answerable {summary['answerable']})",
+        f"- First-pass accuracy: {summary['first_pass_accuracy']:.1%}",
+        f"- Final accuracy: {summary['final_accuracy']:.1%}",
+        f"- Self-heal rate: {summary['self_heal_rate']:.1%}",
+        f"- Capability-gap handling: {summary['capability_accuracy']:.1%}",
+        f"- Clarification accuracy: {summary['clarification_accuracy']:.1%}",
+        f"- Latency p50/p95: {summary['latency_ms']['p50']} / {summary['latency_ms']['p95']} ms",
+        f"- Estimated cost: ${summary['estimated_cost_usd']:.6f} (${summary['per_case_cost_usd']:.6f}/case)",
+        "",
+        "Accuracy means executed result-set equivalence against reference SQL, not SQL text similarity.",
+        "The corpus is a small engineering regression set; do not treat it as a statistically authoritative benchmark.",
+        "",
+        "| Case | Category | Expected | Correct | Repairs | Latency | Tokens (in/out) |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ]
+    for item in report["cases"]:
+        lines.append(
+            f"| {item['id']} | {item.get('category', '')} | {item.get('expected', '')} | "
+            f"{'yes' if item.get('correct') else 'no'} | {item.get('repairs', 0)} | "
+            f"{item.get('latency_ms', 0)} ms | {item.get('tokens_in', 0)}/{item.get('tokens_out', 0)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--validate", action="store_true", help="validate corpus and execute reference SQL")
+    parser.add_argument("--live", action="store_true", help="run the configured DeepSeek model")
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--category", default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args()
+    if not args.validate and not args.live:
+        args.validate = True
+    cases = _load_cases()
+    if args.category:
+        cases = [case for case in cases if case.get("category") == args.category]
+    if args.limit:
+        cases = cases[: args.limit]
+    registry = DatasetRegistry()
+    if args.validate:
+        report = validate(cases, registry)
+    else:
+        report = live(cases, registry, _config())
+    output = args.output
+    if output is None:
+        output = ROOT / "data" / "benchmarks" / f"{'validate' if args.validate else 'live'}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    print(json.dumps(report.get("summary") or {key: report[key] for key in ("mode", "cases", "ok", "categories")}, ensure_ascii=False, indent=2))
+    print(f"report: {output}")
+    if not args.validate and report.get("summary"):
+        output.with_suffix(".md").write_text(markdown(report), encoding="utf-8")
+        print(f"markdown: {output.with_suffix('.md')}")
+    return 0 if (args.validate and report.get("ok")) or (args.live) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

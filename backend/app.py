@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .api import ROUTER, get_state
 from .auth import current_owner
 from .config import SETTINGS
+from .inspection_service import INSPECTION_EXECUTOR
 from .observability import TRACE_ID
 from .persistence import start_backup, stop_backup
 from .report_service import REPORT_EXECUTOR
@@ -58,6 +59,7 @@ async def lifespan(_: FastAPI):
         # LLM_TIMEOUT_SECONDS.
         REPORT_EXECUTOR.shutdown(wait=True, cancel_futures=True)
         UPLOAD_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+        INSPECTION_EXECUTOR.shutdown(wait=True, cancel_futures=True)
         stop_backup()
         state.close()
         _ = backup

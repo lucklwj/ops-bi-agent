@@ -1,0 +1,110 @@
+dataset: customer_personality
+cases:
+  - id: customer_avg_spend_by_education
+    category: breakdown
+    question: 各教育程度客户的人均消费对比
+    expected: answer
+    reference_sql: |
+      SELECT education_level, AVG(total_spend) AS avg_spend
+      FROM customers GROUP BY education_level ORDER BY avg_spend DESC LIMIT 10
+
+  - id: customer_high_income_response
+    category: filter
+    question: 高收入客户对最近一轮营销活动的响应率
+    expected: answer
+    reference_sql: |
+      SELECT AVG(response) AS response_rate
+      FROM customers WHERE income >= 80000 LIMIT 1
+
+  - id: customer_web_conversion
+    category: kpi
+    question: 网站访问到下单的转化率是多少
+    expected: answer
+    reference_sql: |
+      SELECT SUM(num_web_purchases) / NULLIF(SUM(num_web_visits_month), 0) AS web_conversion
+      FROM customers LIMIT 1
+
+  - id: customer_category_amount
+    category: breakdown
+    question: 六个品类的消费金额构成
+    expected: answer
+    reference_sql: |
+      SELECT category, SUM(amount) AS category_amount
+      FROM category_spend GROUP BY category ORDER BY category_amount DESC LIMIT 10
+
+  - id: customer_campaign_response
+    category: breakdown
+    question: 五轮营销活动的响应率对比
+    expected: answer
+    reference_sql: |
+      SELECT campaign_no, AVG(accepted) AS campaign_response_rate
+      FROM campaign_responses GROUP BY campaign_no ORDER BY campaign_no LIMIT 10
+
+  - id: customer_repurchase
+    category: kpi
+    question: 复购客户占比与高流失风险客户占比
+    expected: answer
+    reference_sql: |
+      SELECT AVG(CASE WHEN total_purchases >= 2 THEN 1.0 ELSE 0.0 END) AS repurchase_rate,
+             AVG(CASE WHEN recency_days > 90 THEN 1.0 ELSE 0.0 END) AS churn_risk_rate
+      FROM customers LIMIT 1
+
+  - id: customer_avg_income
+    category: kpi
+    question: 客户平均收入是多少
+    expected: answer
+    reference_sql: |
+      SELECT AVG(income) AS avg_income FROM customers WHERE income IS NOT NULL LIMIT 1
+
+  - id: customer_spend_by_marital
+    category: breakdown
+    question: 各婚姻状态客户的总消费额
+    expected: answer
+    reference_sql: |
+      SELECT marital_group, SUM(total_spend) AS total_spend
+      FROM customers GROUP BY marital_group ORDER BY total_spend DESC LIMIT 10
+
+  - id: customer_count
+    category: kpi
+    question: 一共有多少客户
+    expected: answer
+    reference_sql: |
+      SELECT COUNT(*) AS customers FROM customers LIMIT 1
+
+  - id: customer_avg_age
+    category: kpi
+    question: 客户平均年龄
+    expected: answer
+    reference_sql: |
+      SELECT AVG(age) AS avg_age FROM customers WHERE age IS NOT NULL LIMIT 1
+
+  - id: customer_response_by_education
+    category: breakdown
+    question: 各教育程度客户的活动响应率
+    expected: answer
+    reference_sql: |
+      SELECT education_level, AVG(response) AS response_rate
+      FROM customers GROUP BY education_level ORDER BY response_rate DESC LIMIT 10
+
+  - id: customer_response_by_marital
+    category: breakdown
+    question: 各婚姻状态客户的活动响应率
+    expected: answer
+    reference_sql: |
+      SELECT marital_group, AVG(response) AS response_rate
+      FROM customers GROUP BY marital_group ORDER BY response_rate DESC LIMIT 10
+
+  - id: customer_ambiguous_value
+    category: ambiguous
+    question: 看看客户价值如何？
+    expected: clarify
+
+  - id: customer_ambiguous_segment
+    category: ambiguous
+    question: 哪些客户最重要？
+    expected: clarify
+
+  - id: customer_unsupported_window
+    category: unsupported
+    question: 近 90 天的复购客户有多少？
+    expected: capability

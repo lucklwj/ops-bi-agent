@@ -235,6 +235,38 @@ describe("ChatTurn", () => {
     expect(screen.getByText(/口径说明/)).toHaveTextContent("已保留与主指标同口径");
   });
 
+  it("renders clarification options and delegates the chosen spec", async () => {
+    const onClarify = vi.fn();
+    const turn: UiTurn = {
+      id: "clarify-1",
+      question: "最近业务怎么样",
+      status: "clarifying",
+      stages: [],
+      clarification: {
+        question: "请选择口径",
+        options: [
+          {
+            label: "GMV 趋势",
+            description: "按 GMV",
+            spec: { intent: "trend" },
+            assumptions: [],
+          },
+          {
+            label: "订单趋势",
+            description: "按订单数",
+            spec: { intent: "kpi" },
+            assumptions: [],
+          },
+        ],
+      },
+    };
+    render(<ChatTurn turn={turn} {...handlers} onClarify={onClarify} />);
+    expect(screen.getByText("请选择口径")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /GMV 趋势/ }));
+    expect(onClarify).toHaveBeenCalledOnce();
+    expect(onClarify.mock.calls[0][1].spec).toEqual({ intent: "trend" });
+  });
+
   it("explains a running turn and offers a refresh action", async () => {
     const turn: UiTurn = {
       id: "running-1",

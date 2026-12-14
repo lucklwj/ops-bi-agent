@@ -35,14 +35,22 @@ export function DatasetSummary({ dataset }: { dataset: Dataset }) {
   );
 }
 
-export function ProfilePanel({ dataset }: { dataset: Dataset }) {
+export function ProfilePanel({
+  dataset,
+  highlightField,
+}: {
+  dataset: Dataset;
+  highlightField?: string;
+}) {
   return (
     <div className="px-4 pb-4">
       <div className="max-h-[240px] overflow-auto">
         {dataset.columns.map((column) => (
           <div
             key={column.name}
-            className="flex items-center gap-2 border-b border-dashed border-line/70 py-1 text-[12.5px] last:border-0"
+            className={`flex items-center gap-2 border-b border-dashed border-line/70 py-1 text-[12.5px] last:border-0 ${
+              column.name === highlightField ? "bg-primary-soft" : ""
+            }`}
           >
             <code className="font-mono text-[11.5px] text-ink-soft">{column.name}</code>
             <span className="ml-auto text-muted">{column.label}</span>

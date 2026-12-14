@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 import uuid
@@ -14,11 +15,13 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
-TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted")
+TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
 UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
+EXAMPLE_STATUSES = ("pending", "approved", "rejected")
+INSPECTION_STATUSES = ("pending", "running", "ok", "error")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -46,7 +49,8 @@ CREATE TABLE IF NOT EXISTS turns (
     insight TEXT,
     result TEXT,
     steps TEXT,
-    status TEXT CHECK (status IN ('running','ok','error','empty','interrupted')),
+    status TEXT CHECK (status IN ('running','ok','error','empty','interrupted','needs_clarification')),
+    clarification TEXT,
     error TEXT,
     repairs INTEGER DEFAULT 0,
     tokens_in INTEGER DEFAULT 0,
@@ -122,6 +126,56 @@ CREATE TABLE IF NOT EXISTS uploads (
     created_at TEXT,
     updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS dataset_terms (
+    term_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    metric_id TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(owner_id, dataset_id, term)
+);
+CREATE TABLE IF NOT EXISTS custom_metrics (
+    metric_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    formula_json TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'number',
+    default_chart TEXT NOT NULL DEFAULT 'bar',
+    caveats_json TEXT,
+    synonyms_json TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(owner_id, dataset_id, name)
+);
+CREATE TABLE IF NOT EXISTS fewshot_examples (
+    example_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected')),
+    note TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(owner_id, turn_id)
+);
+CREATE TABLE IF NOT EXISTS dataset_inspections (
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    fingerprint TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','running','ok','error')),
+    findings_json TEXT,
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    PRIMARY KEY(owner_id, dataset_id)
+);
 """
 
 
@@ -133,6 +187,7 @@ class Store:
     def __init__(self, path: Path = SETTINGS.db_path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pre_migration_backup()
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -140,6 +195,25 @@ class Store:
             self._conn.executescript(SCHEMA)
             self._migrate()
             self._conn.commit()
+
+    def _pre_migration_backup(self) -> None:
+        """Keep one pre-v8 copy before a v7 turns table is rebuilt."""
+        if not self.path.exists():
+            return
+        backup = self.path.with_name(self.path.name + ".pre-v8.bak")
+        if backup.exists():
+            return
+        try:
+            probe = sqlite3.connect(str(self.path))
+            try:
+                rows = probe.execute("SELECT MAX(version) FROM schema_version").fetchall()
+            finally:
+                probe.close()
+            version = int(rows[0][0]) if rows and rows[0][0] is not None else 0
+        except Exception:  # noqa: BLE001 - legacy/partial DBs are handled by normal migration
+            return
+        if version < SCHEMA_VERSION:
+            shutil.copy2(self.path, backup)
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
@@ -165,6 +239,49 @@ class Store:
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
+        if "clarification" not in turn_columns:
+            self._conn.execute("ALTER TABLE turns ADD COLUMN clarification TEXT")
+        # SQLite cannot widen a CHECK constraint in place. Rebuild only when the
+        # old table still rejects the new clarification state.
+        table_sql = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turns'"
+        ).fetchone()
+        if table_sql and "needs_clarification" not in (table_sql[0] or ""):
+            self._conn.executescript(
+                """
+                CREATE TABLE turns_v8 (
+                    turn_id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    question TEXT,
+                    spec TEXT,
+                    sql TEXT,
+                    chart TEXT,
+                    insight TEXT,
+                    result TEXT,
+                    steps TEXT,
+                    clarification TEXT,
+                    status TEXT CHECK (status IN ('running','ok','error','empty','interrupted','needs_clarification')),
+                    error TEXT,
+                    repairs INTEGER DEFAULT 0,
+                    tokens_in INTEGER DEFAULT 0,
+                    tokens_out INTEGER DEFAULT 0,
+                    latency_ms INTEGER DEFAULT 0,
+                    mode TEXT,
+                    feedback TEXT,
+                    created_at TEXT
+                );
+                INSERT INTO turns_v8 (
+                    turn_id, session_id, question, spec, sql, chart, insight, result,
+                    steps, clarification, status, error, repairs, tokens_in, tokens_out,
+                    latency_ms, mode, feedback, created_at
+                )
+                SELECT turn_id, session_id, question, spec, sql, chart, insight, result,
+                    steps, clarification, status, error, repairs, tokens_in, tokens_out,
+                    latency_ms, mode, feedback, created_at FROM turns;
+                DROP TABLE turns;
+                ALTER TABLE turns_v8 RENAME TO turns;
+                """
+            )
         self._conn.execute("DROP INDEX IF EXISTS idx_reports_request_id")
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_reports_owner_request "
@@ -174,6 +291,15 @@ class Store:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_owner ON reports(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_terms_owner_dataset ON dataset_terms(owner_id, dataset_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_custom_metrics_owner_dataset ON custom_metrics(owner_id, dataset_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_examples_owner_dataset_status ON fewshot_examples(owner_id, dataset_id, status)"
+        )
         self._conn.execute(
             "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
             (SCHEMA_VERSION, _now()),
@@ -258,7 +384,7 @@ class Store:
         status = payload.get("status")
         if status is not None and status not in TURN_STATUSES:
             raise ValueError(f"invalid turn status: {status!r}")
-        for key in ("spec", "chart", "insight", "result", "steps"):
+        for key in ("spec", "chart", "insight", "result", "steps", "clarification"):
             if payload.get(key) is not None and not isinstance(payload[key], str):
                 payload[key] = json.dumps(payload[key], ensure_ascii=False, default=str)
         payload.setdefault("turn_id", uuid.uuid4().hex[:12])
@@ -273,6 +399,7 @@ class Store:
             "insight",
             "result",
             "steps",
+            "clarification",
             "status",
             "error",
             "repairs",
@@ -309,7 +436,7 @@ class Store:
         if not rows:
             return None
         record = dict(rows[0])
-        for key in ("spec", "chart", "insight", "result", "steps"):
+        for key in ("spec", "chart", "insight", "result", "steps", "clarification"):
             if record.get(key):
                 try:
                     record[key] = json.loads(record[key])
@@ -643,6 +770,261 @@ class Store:
                 (upload_id, owner_id),
             )
         return dict(rows[0]) if rows else None
+
+    # -- owner-defined semantics ----------------------------------------
+    def add_term(
+        self, owner_id: str, dataset_id: str, term: str, definition: str, metric_id: str | None
+    ) -> dict[str, Any]:
+        now = _now()
+        existing = self.execute(
+            "SELECT term_id FROM dataset_terms WHERE owner_id = ? AND dataset_id = ? AND term = ?",
+            (owner_id, dataset_id, term),
+        )
+        if existing:
+            term_id = existing[0]["term_id"]
+            self.execute(
+                "UPDATE dataset_terms SET definition = ?, metric_id = ?, updated_at = ? "
+                "WHERE term_id = ? AND owner_id = ?",
+                (definition, metric_id, now, term_id, owner_id),
+            )
+        else:
+            term_id = "term_" + uuid.uuid4().hex[:10]
+            self.execute(
+                "INSERT INTO dataset_terms "
+                "(term_id, owner_id, dataset_id, term, definition, metric_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (term_id, owner_id, dataset_id, term, definition, metric_id, now, now),
+            )
+        return {
+            "term_id": term_id,
+            "owner_id": owner_id,
+            "dataset_id": dataset_id,
+            "term": term,
+            "definition": definition,
+            "metric_id": metric_id,
+            "updated_at": now,
+        }
+
+    def list_terms(self, owner_id: str, dataset_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM dataset_terms WHERE owner_id = ? AND dataset_id = ? ORDER BY term COLLATE NOCASE",
+            (owner_id, dataset_id),
+        )
+        return [dict(row) for row in rows]
+
+    def delete_term(self, term_id: str, owner_id: str, dataset_id: str) -> bool:
+        return bool(
+            self.execute_rowcount(
+                "DELETE FROM dataset_terms WHERE term_id = ? AND owner_id = ? AND dataset_id = ?",
+                (term_id, owner_id, dataset_id),
+            )
+        )
+
+    def add_custom_metric(self, record: dict[str, Any]) -> dict[str, Any]:
+        now = _now()
+        self.execute(
+            "INSERT INTO custom_metrics "
+            "(metric_id, owner_id, dataset_id, name, source, formula_json, format, default_chart, "
+            "caveats_json, synonyms_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record["metric_id"],
+                record["owner_id"],
+                record["dataset_id"],
+                record["name"],
+                record["source"],
+                json.dumps(record.get("formula") or {}, ensure_ascii=False),
+                record.get("format") or "number",
+                record.get("default_chart") or "bar",
+                json.dumps(record.get("caveats") or [], ensure_ascii=False),
+                json.dumps(record.get("synonyms") or [], ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        return {**record, "created_at": now, "updated_at": now}
+
+    @staticmethod
+    def _decode_custom_metric(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        record = dict(row)
+        for key, target in (
+            ("formula_json", "formula"),
+            ("caveats_json", "caveats"),
+            ("synonyms_json", "synonyms"),
+        ):
+            raw = record.pop(key, None)
+            try:
+                record[target] = json.loads(raw) if raw else ([] if target != "formula" else {})
+            except json.JSONDecodeError:
+                record[target] = [] if target != "formula" else {}
+        return record
+
+    def list_custom_metrics(self, owner_id: str, dataset_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM custom_metrics WHERE owner_id = ? AND dataset_id = ? ORDER BY name COLLATE NOCASE",
+            (owner_id, dataset_id),
+        )
+        return [self._decode_custom_metric(row) for row in rows]
+
+    def get_custom_metric(
+        self, metric_id: str, owner_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if owner_id is None:
+            rows = self.execute("SELECT * FROM custom_metrics WHERE metric_id = ?", (metric_id,))
+        else:
+            rows = self.execute(
+                "SELECT * FROM custom_metrics WHERE metric_id = ? AND owner_id = ?",
+                (metric_id, owner_id),
+            )
+        return self._decode_custom_metric(rows[0]) if rows else None
+
+    def delete_custom_metric(self, metric_id: str, owner_id: str, dataset_id: str) -> bool:
+        return bool(
+            self.execute_rowcount(
+                "DELETE FROM custom_metrics WHERE metric_id = ? AND owner_id = ? AND dataset_id = ?",
+                (metric_id, owner_id, dataset_id),
+            )
+        )
+
+    # -- feedback examples ----------------------------------------------
+    def add_example_candidate(
+        self, owner_id: str, dataset_id: str, turn_id: str, question: str, spec: dict[str, Any]
+    ) -> dict[str, Any]:
+        now = _now()
+        self.execute(
+            "INSERT INTO fewshot_examples "
+            "(example_id, owner_id, dataset_id, turn_id, question, spec_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?) "
+            "ON CONFLICT(owner_id, turn_id) DO UPDATE SET "
+            "question = excluded.question, spec_json = excluded.spec_json, "
+            "status = CASE WHEN fewshot_examples.status = 'approved' THEN 'approved' ELSE 'pending' END, "
+            "updated_at = excluded.updated_at",
+            (
+                "ex_" + uuid.uuid4().hex[:10],
+                owner_id,
+                dataset_id,
+                turn_id,
+                question,
+                json.dumps(spec, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        rows = self.execute(
+            "SELECT * FROM fewshot_examples WHERE owner_id = ? AND turn_id = ?",
+            (owner_id, turn_id),
+        )
+        return self._decode_example(rows[0]) if rows else {}
+
+    @staticmethod
+    def _decode_example(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        record = dict(row)
+        try:
+            record["spec"] = json.loads(record.pop("spec_json")) if record.get("spec_json") else None
+        except json.JSONDecodeError:
+            record["spec"] = None
+            record.pop("spec_json", None)
+        return record
+
+    def list_examples(
+        self, owner_id: str, dataset_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM fewshot_examples WHERE owner_id = ?"
+        params: list[Any] = [owner_id]
+        if dataset_id:
+            sql += " AND dataset_id = ?"
+            params.append(dataset_id)
+        if status:
+            if status not in EXAMPLE_STATUSES:
+                raise ValueError(f"invalid example status: {status!r}")
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at DESC"
+        return [self._decode_example(row) for row in self.execute(sql, tuple(params))]
+
+    def get_example(self, example_id: str, owner_id: str) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM fewshot_examples WHERE example_id = ? AND owner_id = ?",
+            (example_id, owner_id),
+        )
+        return self._decode_example(rows[0]) if rows else None
+
+    def set_example_status(
+        self, example_id: str, owner_id: str, status: str
+    ) -> bool:
+        if status not in EXAMPLE_STATUSES:
+            raise ValueError(f"invalid example status: {status!r}")
+        return bool(
+            self.execute_rowcount(
+                "UPDATE fewshot_examples SET status = ?, updated_at = ? "
+                "WHERE example_id = ? AND owner_id = ?",
+                (status, _now(), example_id, owner_id),
+            )
+        )
+
+    def reject_examples_for_turn(self, turn_id: str, owner_id: str) -> int:
+        return self.execute_rowcount(
+            "UPDATE fewshot_examples SET status = 'rejected', updated_at = ? "
+            "WHERE turn_id = ? AND owner_id = ? AND status != 'rejected'",
+            (_now(), turn_id, owner_id),
+        )
+
+    # -- dataset inspections --------------------------------------------
+    def get_inspection(self, owner_id: str, dataset_id: str) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM dataset_inspections WHERE owner_id = ? AND dataset_id = ?",
+            (owner_id, dataset_id),
+        )
+        if not rows:
+            return None
+        record = dict(rows[0])
+        try:
+            record["findings"] = json.loads(record.get("findings_json") or "[]")
+        except json.JSONDecodeError:
+            record["findings"] = []
+        record.pop("findings_json", None)
+        return record
+
+    def upsert_inspection(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        fingerprint: str,
+        status: str,
+        *,
+        findings: list[dict[str, Any]] | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        if status not in INSPECTION_STATUSES:
+            raise ValueError(f"invalid inspection status: {status!r}")
+        now = _now()
+        self.execute(
+            "INSERT INTO dataset_inspections "
+            "(owner_id, dataset_id, fingerprint, status, findings_json, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(owner_id, dataset_id) DO UPDATE SET "
+            "fingerprint = excluded.fingerprint, status = excluded.status, "
+            "findings_json = excluded.findings_json, error = excluded.error, "
+            "updated_at = excluded.updated_at",
+            (
+                owner_id,
+                dataset_id,
+                fingerprint,
+                status,
+                json.dumps(findings or [], ensure_ascii=False),
+                error,
+                now,
+                now,
+            ),
+        )
+        return self.get_inspection(owner_id, dataset_id) or {}
+
+    def mark_stale_inspections(self) -> int:
+        return self.execute_rowcount(
+            "UPDATE dataset_inspections SET status = 'error', error = '服务重启导致巡检中断', "
+            "updated_at = ? WHERE status IN ('pending','running')",
+            (_now(),),
+        )
 
     @staticmethod
     def _decode_card(record: dict[str, Any]) -> dict[str, Any]:

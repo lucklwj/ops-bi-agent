@@ -132,6 +132,10 @@ class Settings:
     session_ttl_seconds: int = field(default_factory=lambda: _int("SESSION_TTL_SECONDS", 1800))
     session_max: int = field(default_factory=lambda: _int("SESSION_MAX", 32))
     multi_step_enabled: bool = field(default_factory=lambda: _bool("MULTI_STEP_ENABLED", True))
+    fewshot_enabled: bool = field(default_factory=lambda: _bool("FEWSHOT_ENABLED", True))
+    fewshot_max: int = field(default_factory=lambda: _int("FEWSHOT_MAX_EXAMPLES", 2))
+    clarify_enabled: bool = field(default_factory=lambda: _bool("CLARIFY_ENABLED", True))
+    inspection_enabled: bool = field(default_factory=lambda: _bool("INSPECTION_ENABLED", True))
 
     auth_secret: str = field(default_factory=lambda: _env("AUTH_SECRET"))
     invite_codes: str = field(default_factory=lambda: _env("INVITE_CODES"))

@@ -17,6 +17,7 @@ data/*.sqlite3
 data/_smoke/
 data/smoke-*.json
 data/smoke-output.txt
+data/benchmarks/
 data/_recovery_state.json
 logs/
 screens/

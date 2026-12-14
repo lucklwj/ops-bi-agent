@@ -18,13 +18,18 @@ test("workbench brief HTML and board multi-select comprehensive report downloads
     // Pick dataset first when landing on the dataset selector screen
     await page.getByRole("button", { name: /电商交易流水/ }).click();
 
-    const chips = page.locator('aside[aria-label="数据集与推荐问题"] button').filter({
-      hasNotText: "切换",
+    const firstQuestion = page.getByRole("button", {
+      name: "近 12 个月 GMV 月度趋势",
+      exact: true,
     });
-    await expect(chips.first()).toBeVisible();
+    const secondQuestion = page.getByRole("button", {
+      name: "销售额 Top 10 的商品",
+      exact: true,
+    });
+    await expect(firstQuestion).toBeVisible();
 
     // Ask question 1 (trend line chart) and wait for insight + chart actions
-    await chips.nth(0).click();
+    await firstQuestion.click();
     const pinButtons = page.getByRole("button", { name: "固定到看板" });
     await expect(pinButtons.first()).toBeEnabled({ timeout: 30_000 });
     await expect(page.locator("canvas").first()).toBeVisible({ timeout: 20_000 });
@@ -47,8 +52,8 @@ test("workbench brief HTML and board multi-select comprehensive report downloads
     await expect(page.getByRole("status").filter({ hasText: /已固定|已存在/ })).toBeVisible();
 
     // Ask question 2 and pin turn 2 (turn 1 button now reads "已固定", so turn 2 is the remaining "固定到看板" button)
-    await expect(chips.nth(1)).toBeEnabled({ timeout: 20_000 });
-    await chips.nth(1).click();
+    await expect(secondQuestion).toBeEnabled({ timeout: 20_000 });
+    await secondQuestion.click();
     await expect(pinButtons.first()).toBeEnabled({ timeout: 30_000 });
     await pinButtons.first().click();
     await expect(page.getByRole("status").filter({ hasText: /已固定|已存在/ })).toBeVisible();

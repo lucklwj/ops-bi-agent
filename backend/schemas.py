@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from .models import ChartSpec, Insight
+from .models import ChartSpec, Clarification, Insight
 
 # ---------------------------------------------------------------------------
 # Error envelope
@@ -187,6 +187,87 @@ class FeedbackRequest(BaseModel):
     value: Literal["up", "down"]
 
 
+class FeedbackOut(BaseModel):
+    status: str
+    example_status: str | None = None
+
+
+class TermOut(BaseModel):
+    term_id: str
+    dataset_id: str
+    term: str
+    definition: str
+    metric_id: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class TermCreateRequest(BaseModel):
+    term: str = Field(min_length=1, max_length=60)
+    definition: str = Field(min_length=1, max_length=300)
+    metric_id: str | None = Field(default=None, max_length=120)
+
+
+class CustomMetricOut(BaseModel):
+    metric_id: str
+    dataset_id: str
+    name: str
+    source: str
+    formula: dict[str, Any]
+    format: str = "number"
+    default_chart: str = "bar"
+    caveats: list[str] = Field(default_factory=list)
+    synonyms: list[str] = Field(default_factory=list)
+
+
+class CustomMetricCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    formula: dict[str, Any]
+    format: Literal["number", "currency", "percent", "integer"] = "number"
+    default_chart: Literal["bar", "line", "pie", "kpi", "table"] = "bar"
+    caveats: list[str] = Field(default_factory=list, max_length=5)
+    synonyms: list[str] = Field(default_factory=list, max_length=8)
+
+
+class SemanticsOut(BaseModel):
+    terms: list[TermOut] = Field(default_factory=list)
+    custom_metrics: list[CustomMetricOut] = Field(default_factory=list)
+
+
+class ExampleOut(BaseModel):
+    example_id: str
+    dataset_id: str
+    turn_id: str
+    question: str
+    spec: dict[str, Any] | None = None
+    status: str
+    note: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ExampleListOut(BaseModel):
+    examples: list[ExampleOut] = Field(default_factory=list)
+    count: int = 0
+
+
+class InspectionFindingOut(BaseModel):
+    id: str
+    kind: str
+    severity: str = "info"
+    title: str
+    detail: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    action: dict[str, Any] = Field(default_factory=dict)
+
+
+class InspectionOut(BaseModel):
+    status: str
+    findings: list[InspectionFindingOut] = Field(default_factory=list)
+    error: str | None = None
+    updated_at: str | None = None
+
+
 class PinRequest(BaseModel):
     turn_id: str = Field(min_length=1, max_length=64)
     title: str | None = Field(default=None, max_length=80)
@@ -349,6 +430,7 @@ class TurnOut(BaseModel):
     chart: TurnChartOut | None = None
     steps: list[TurnStepOut] | None = None
     insight: Insight | None = None
+    clarification: Clarification | None = None
     result: ResultPayloadOut | None = None
     status: str
     error: str | None = None

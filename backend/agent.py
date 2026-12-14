@@ -33,9 +33,11 @@ from .diagnose import (
     source_has_time,
 )
 from .duck import DuckSession
+from .examples import retrieve_examples
 from .llm import MockLLM, ModelError, format_value
 from .metadata import DatasetRegistry
 from .models import (
+    Clarification,
     DatasetMeta,
     Insight,
     MetricRef,
@@ -60,6 +62,7 @@ class TurnContext:
     store: Store
     llm: Any
     mode: str = "mock"
+    owner_id: str = "local"
     analysis_context: dict[str, Any] = field(default_factory=dict)
 
 def _narrow_incompatible_metrics(
@@ -197,6 +200,22 @@ def run_turn(
     cohort = should_cohort(question, ctx.meta)
     diagnostic = should_diagnose(question, ctx.meta) and not cohort
     diagnostic_active = False
+    # Prompt examples contain historical user questions. Respect strict egress:
+    # business terms are schema data, but approved question/spec pairs are only
+    # injected when data egress is relaxed.
+    examples = (
+        retrieve_examples(
+            ctx.store,
+            ctx.owner_id,
+            ctx.meta.id,
+            question,
+            metrics=ctx.metrics,
+            terms=ctx.meta.glossary,
+            limit=SETTINGS.fewshot_max,
+        )
+        if SETTINGS.data_egress != "strict" and SETTINGS.fewshot_enabled
+        else []
+    )
 
     while True:
         try:
@@ -214,14 +233,78 @@ def run_turn(
                         f"{question}\n\n上一次查询计划失败，原因：{last_error}\n"
                         "请修正后重新输出完整的 spec（不要解释）。"
                     )
-                reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, history, memory=memory)
+                try:
+                    reply = ctx.llm.plan_spec(
+                        ctx.meta,
+                        ctx.metrics,
+                        prompt,
+                        history,
+                        memory=memory,
+                        examples=examples,
+                    )
+                except TypeError as exc:
+                    # Older/custom LLM adapters in tests and embeddings may not
+                    # know about the new optional examples argument.
+                    if "examples" not in str(exc) or "unexpected keyword" not in str(exc):
+                        raise
+                    reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, history, memory=memory)
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
-                data = reply.data.get("spec", reply.data) if isinstance(reply.data, dict) else {}
+                raw_payload = reply.data if isinstance(reply.data, dict) else {}
+                if attempts == 0 and SETTINGS.clarify_enabled and raw_payload.get("clarification"):
+                    clarification = Clarification(**raw_payload["clarification"])
+                    valid_options = []
+                    for option in clarification.options:
+                        try:
+                            candidate = QuerySpec(**{"dataset_id": ctx.meta.id, **option.spec})
+                            candidate.assumptions = list(option.assumptions) or list(candidate.assumptions)
+                            resolved_option = resolve_spec(candidate, ctx.meta, ctx.metrics)
+                            compiled_option = compile_spec(resolved_option, ctx.meta, ctx.metrics)
+                            guard_option = guard_sql(compiled_option.sql, allowed_tables_for(ctx.meta))
+                            if not guard_option.ok:
+                                continue
+                            valid_options.append(option)
+                        except (SpecError, ValidationError, ValueError):
+                            # One malformed option must not throw away the other
+                            # valid choices the user can actually click.
+                            continue
+                    if len(valid_options) < 2:
+                        raise SpecError("规划器没有提供足够的可执行澄清选项", "CLARIFY_INVALID")
+                    clarification = clarification.model_copy(update={"options": valid_options})
+                    persist("needs_clarification", clarification=clarification.model_dump(mode="json"))
+                    yield record(
+                        "plan",
+                        "拆解指标口径",
+                        "done",
+                        latency_ms=int((time.perf_counter() - plan_started) * 1000),
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        detail="需要确认口径后才能查询",
+                    )
+                    yield {
+                        "event": "clarify",
+                        "data": {
+                            **clarification.model_dump(mode="json"),
+                            "turn_id": turn_id,
+                        },
+                    }
+                    yield {
+                        "event": "done",
+                        "data": {
+                            "turn_id": turn_id,
+                            "status": "needs_clarification",
+                            "repairs": 0,
+                            "latency_ms": int((time.perf_counter() - started) * 1000),
+                            "tokens": {"in": tokens_in, "out": tokens_out},
+                            "result_url": f"/api/turns/{turn_id}",
+                        },
+                    }
+                    return
+                data = raw_payload.get("spec", raw_payload)
                 if not isinstance(data, dict) or not data:
                     raise SpecError("模型没有返回可执行的查询计划", "MODEL_NO_SPEC")
                 spec = QuerySpec(**{"dataset_id": ctx.meta.id, **data})
-                assumptions = list(reply.data.get("assumptions", []) or []) or list(spec.assumptions)
+                assumptions = list(raw_payload.get("assumptions", []) or []) or list(spec.assumptions)
 
             spec.assumptions = assumptions
             if not spec.title:
@@ -644,6 +727,7 @@ def build_context(
         llm=llm,
         mode=getattr(llm, "name", "mock"),
     )
+
 
 
 def now_iso() -> str:

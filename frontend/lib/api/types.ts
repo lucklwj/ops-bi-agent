@@ -68,6 +68,90 @@ export interface AuthUser {
   expires_at: number | null;
 }
 
+export interface ClarificationOption {
+  label: string;
+  description: string;
+  spec: Record<string, unknown>;
+  assumptions: string[];
+}
+
+export interface Clarification {
+  question: string;
+  options: ClarificationOption[];
+  turn_id?: string;
+}
+
+export interface SemanticsTerm {
+  term_id: string;
+  dataset_id: string;
+  term: string;
+  definition: string;
+  metric_id: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SemanticsCustomMetric {
+  metric_id: string;
+  dataset_id: string;
+  name: string;
+  source: string;
+  formula: Record<string, unknown>;
+  format: string;
+  default_chart: string;
+  caveats: string[];
+  synonyms: string[];
+}
+
+export interface SemanticsPayload {
+  terms: SemanticsTerm[];
+  custom_metrics: SemanticsCustomMetric[];
+}
+
+export type ExampleStatus = "pending" | "approved" | "rejected";
+
+export interface ExampleItem {
+  example_id: string;
+  dataset_id: string;
+  turn_id: string;
+  question: string;
+  spec: Record<string, unknown> | null;
+  status: ExampleStatus;
+  note: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ExampleListPayload {
+  examples: ExampleItem[];
+  count: number;
+}
+
+export interface InspectionAction {
+  type: "run_spec" | "show_profile";
+  title?: string;
+  question?: string;
+  spec?: Record<string, unknown>;
+  field?: string;
+}
+
+export interface InspectionFinding {
+  id: string;
+  kind: string;
+  severity: string;
+  title: string;
+  detail: string;
+  evidence: Record<string, unknown>;
+  action: InspectionAction;
+}
+
+export interface InspectionPayload {
+  status: "disabled" | "pending" | "running" | "ok" | "error";
+  findings: InspectionFinding[];
+  error: string | null;
+  updated_at?: string | null;
+}
+
 export interface PresignPayload {
   upload_id: string;
   key: string;
@@ -232,6 +316,7 @@ export interface TurnDetail {
   chart: ChartPayload | null;
   steps?: TurnStep[] | null;
   insight: Insight | null;
+  clarification?: Clarification | null;
   result: { columns: string[]; rows: Array<Array<string | number | null>> } | null;
   status: string;
   error: string | null;

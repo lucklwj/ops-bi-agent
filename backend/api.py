@@ -35,11 +35,19 @@ from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
 from .duck import DuckSession
+from .inspection_service import schedule_inspection
 from .llm import MockLLM, build_llm, llm_mode_banner
 from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
 from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
 from .report_service import REPORT_EXECUTOR, cleanup_old_reports, process_report_job
+from .semantics import (
+    SemanticsError,
+    list_semantics,
+    make_custom_metric,
+    merge_semantics,
+    validate_term,
+)
 from .sqlguard import allowed_tables_for, guard_sql
 from .storage import StorageError, get_storage, storage_enabled
 from .store import STORE
@@ -243,6 +251,9 @@ def get_state() -> AppState:
         interrupted_uploads = STORE.interrupt_stale_uploads()
         if interrupted_uploads:
             STORE.audit("system", "resume", f"把 {interrupted_uploads} 个中断上传标记为 error")
+        interrupted_inspections = STORE.mark_stale_inspections()
+        if interrupted_inspections:
+            STORE.audit("system", "resume", f"把 {interrupted_inspections} 个中断巡检标记为 error")
         removed = cleanup_old_reports()
         if removed:
             STORE.audit("system", "cleanup", f"清理 {removed} 个过期报告目录")
@@ -336,7 +347,8 @@ def _resolve_dataset(
             raise HTTPException(503, "上传数据集暂时不可用") from exc
         if upload is None:
             raise HTTPException(404, "上传数据集不存在或已被清理")
-        return upload["meta"], upload["metrics"], upload["duck_path"], "upload"
+        meta, metrics = merge_semantics(STORE, owner_id, upload["meta"], upload["metrics"])
+        return meta, metrics, upload["duck_path"], "upload"
     registry = get_state().registry
     try:
         meta = registry.get(dataset_id)
@@ -344,7 +356,8 @@ def _resolve_dataset(
         raise HTTPException(404, "数据集不存在") from exc
     if not meta.ready:
         raise HTTPException(409, meta.missing_reason or "数据集未就绪")
-    return meta, registry.metrics(dataset_id), registry.template_path(dataset_id), "builtin"
+    meta, metrics = merge_semantics(STORE, owner_id, meta, registry.metrics(dataset_id))
+    return meta, metrics, registry.template_path(dataset_id), "builtin"
 
 
 def _load_session(session_id: str, owner_id: str = "local") -> SessionState | None:
@@ -452,6 +465,137 @@ def list_datasets() -> dict[str, Any]:
     }
 
 
+def _refresh_sessions_for_dataset(owner: str, dataset_id: str) -> None:
+    state = get_state()
+    candidates = [
+        session
+        for session in list(state.sessions.values())
+        if session.owner_id == owner and session.meta.id == dataset_id and not session.active_turn
+    ]
+    for session in candidates:
+        try:
+            meta, metrics, _, _ = _resolve_dataset(dataset_id, owner)
+        except HTTPException:
+            continue
+        session.meta = meta
+        session.metrics = metrics
+
+
+@ROUTER.get(
+    "/datasets/{dataset_id}/semantics",
+    response_model=schemas.SemanticsOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_dataset_semantics(dataset_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    _resolve_dataset(dataset_id, owner)
+    return list_semantics(STORE, owner, dataset_id)
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/terms",
+    response_model=schemas.TermOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def create_term(
+    dataset_id: str, request: schemas.TermCreateRequest, http_request: Request
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    meta, metrics, _, _ = _resolve_dataset(dataset_id, owner)
+    try:
+        term, definition, metric_id = validate_term(
+            meta, metrics, request.term, request.definition, request.metric_id
+        )
+    except SemanticsError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if len(STORE.list_terms(owner, dataset_id)) >= 50 and not any(
+        item["term"] == term for item in STORE.list_terms(owner, dataset_id)
+    ):
+        raise HTTPException(400, "术语数量已达上限")
+    record = STORE.add_term(owner, dataset_id, term, definition, metric_id)
+    STORE.audit("", "create_term", f"{dataset_id}:{term}", owner)
+    _refresh_sessions_for_dataset(owner, dataset_id)
+    return record
+
+
+@ROUTER.delete(
+    "/datasets/{dataset_id}/terms/{term_id}",
+    response_model=schemas.OkOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def remove_term(dataset_id: str, term_id: str, http_request: Request) -> dict[str, str]:
+    owner = _owner(http_request)
+    if not STORE.delete_term(term_id, owner, dataset_id):
+        raise HTTPException(404, "术语不存在")
+    STORE.audit("", "delete_term", f"{dataset_id}:{term_id}", owner)
+    _refresh_sessions_for_dataset(owner, dataset_id)
+    return {"status": "deleted"}
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/custom-metrics",
+    response_model=schemas.CustomMetricOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def create_custom_metric(
+    dataset_id: str, request: schemas.CustomMetricCreateRequest, http_request: Request
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    meta, metrics, _, _ = _resolve_dataset(dataset_id, owner)
+    if len(STORE.list_custom_metrics(owner, dataset_id)) >= 20:
+        raise HTTPException(400, "自定义指标数量已达上限")
+    if any(item.get("name") == request.name.strip() for item in STORE.list_custom_metrics(owner, dataset_id)):
+        raise HTTPException(409, "已存在同名自定义指标")
+    try:
+        metric = make_custom_metric(
+            meta,
+            metrics,
+            request.name,
+            request.formula,
+            fmt=request.format,
+            chart=request.default_chart,
+            caveats=request.caveats,
+            synonyms=request.synonyms,
+        )
+    except (SemanticsError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    record = STORE.add_custom_metric(
+        {
+            "metric_id": metric.id,
+            "owner_id": owner,
+            "dataset_id": dataset_id,
+            "name": metric.name,
+            "source": metric.source,
+            "formula": metric.formula or {},
+            "format": metric.format,
+            "default_chart": metric.default_chart,
+            "caveats": metric.caveats,
+            "synonyms": metric.synonyms,
+        }
+    )
+    STORE.audit("", "create_custom_metric", f"{dataset_id}:{metric.id}", owner)
+    _refresh_sessions_for_dataset(owner, dataset_id)
+    return record
+
+
+@ROUTER.delete(
+    "/datasets/{dataset_id}/custom-metrics/{metric_id}",
+    response_model=schemas.OkOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def remove_custom_metric(dataset_id: str, metric_id: str, http_request: Request) -> dict[str, str]:
+    owner = _owner(http_request)
+    if STORE.get_custom_metric(metric_id, owner) is None:
+        raise HTTPException(404, "自定义指标不存在")
+    if any(term.get("metric_id") == metric_id for term in STORE.list_terms(owner, dataset_id)):
+        raise HTTPException(409, "该指标仍被业务术语引用，请先删除对应术语")
+    if not STORE.delete_custom_metric(metric_id, owner, dataset_id):
+        raise HTTPException(404, "自定义指标不存在")
+    STORE.audit("", "delete_custom_metric", f"{dataset_id}:{metric_id}", owner)
+    _refresh_sessions_for_dataset(owner, dataset_id)
+    return {"status": "deleted"}
+
+
 # ---------------------------------------------------------------------------
 # Uploads & sessions
 # ---------------------------------------------------------------------------
@@ -554,6 +698,46 @@ def upload_status(upload_id: str, http_request: Request) -> dict[str, Any]:
     return _upload_out(upload, owner)
 
 
+def _inspection_payload(record: dict[str, Any] | None) -> dict[str, Any]:
+    record = record or {"status": "pending", "findings": []}
+    return {
+        "status": record.get("status", "pending"),
+        "findings": record.get("findings") or [],
+        "error": record.get("error"),
+        "updated_at": record.get("updated_at"),
+    }
+
+
+@ROUTER.get(
+    "/datasets/{dataset_id}/inspection",
+    response_model=schemas.InspectionOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_dataset_inspection(dataset_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    _resolve_dataset(dataset_id, owner)
+    record = STORE.get_inspection(owner, dataset_id)
+    if record is None and SETTINGS.inspection_enabled:
+        record = schedule_inspection(
+            owner, dataset_id, lambda: _resolve_dataset(dataset_id, owner)
+        )
+    return _inspection_payload(record)
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/inspection/refresh",
+    response_model=schemas.InspectionOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def refresh_dataset_inspection(dataset_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    _resolve_dataset(dataset_id, owner)
+    record = schedule_inspection(
+        owner, dataset_id, lambda: _resolve_dataset(dataset_id, owner), force=True
+    )
+    return _inspection_payload(record)
+
+
 @ROUTER.post("/sessions", response_model=schemas.SessionOut, responses=schemas.ERROR_RESPONSES)
 def create_session(request: schemas.CreateSessionRequest, http_request: Request) -> dict[str, Any]:
     owner = _owner(http_request)
@@ -567,6 +751,13 @@ def create_session(request: schemas.CreateSessionRequest, http_request: Request)
     state.touch(session)
     state.evict()
     STORE.audit(session_id, "create_session", f"{kind}:{meta.id}", owner)
+    if SETTINGS.inspection_enabled:
+        try:
+            from .inspection_service import schedule_inspection
+
+            schedule_inspection(owner, meta.id, lambda: _resolve_dataset(meta.id, owner))
+        except Exception:  # noqa: BLE001 - inspection is a sidecar, not a prerequisite
+            LOG.exception("could not schedule inspection for %s", meta.id)
     return _session_payload(state, session)
 
 
@@ -620,6 +811,15 @@ def chat_stream(request: schemas.ChatRequest, http_request: Request) -> Streamin
     session = _load_session(request.session_id, owner)
     if session is None:
         raise HTTPException(404, "会话不存在或已过期")
+    # Terms/custom metrics can change while a session is warm; refresh before
+    # planning so the next turn sees the owner's latest semantics.
+    try:
+        fresh_meta, fresh_metrics, _, _ = _resolve_dataset(session.meta.id, owner)
+        with session.turn_lock:
+            session.meta = fresh_meta
+            session.metrics = fresh_metrics
+    except HTTPException:
+        pass
     if not session.begin_turn():
         raise HTTPException(409, "该会话已有分析正在进行中，请等待完成或刷新页面")
 
@@ -635,6 +835,7 @@ def chat_stream(request: schemas.ChatRequest, http_request: Request) -> Streamin
             store=STORE,
             llm=state.llm,
             mode=getattr(state.llm, "name", "mock"),
+            owner_id=owner,
             analysis_context=session.analysis_context,
         )
         current_turn_id: str | None = None
@@ -721,18 +922,118 @@ def get_turn(turn_id: str, http_request: Request) -> dict[str, Any]:
     return record
 
 
+def _create_example_candidate(turn: dict[str, Any], owner: str) -> str | None:
+    """Create a pending Planner example from a successful, approved-up turn.
+
+    The thumbs-up is an insight signal, so this only stages a candidate. A human
+    must approve it in the example library before it can enter a prompt.
+    """
+    try:
+        session = STORE.get_session(str(turn.get("session_id") or ""), owner)
+        if session is None or turn.get("status") != "ok" or not turn.get("spec"):
+            return None
+        meta, metrics, _, _ = _resolve_dataset(str(session["dataset_id"]), owner)
+        spec = QuerySpec(**turn["spec"])
+        resolved = resolve_spec(spec, meta, metrics)
+        compiled = compile_spec(resolved, meta, metrics)
+        guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+        if not guard.ok:
+            return None
+        record = STORE.add_example_candidate(
+            owner,
+            meta.id,
+            str(turn["turn_id"]),
+            str(turn.get("question") or ""),
+            resolved.model_dump(mode="json"),
+        )
+        return str(record.get("status") or "pending")
+    except Exception:  # noqa: BLE001 - feedback must not fail because example staging failed
+        LOG.exception("could not stage example from turn %s", turn.get("turn_id"))
+        return None
+
+
 @ROUTER.post(
     "/turns/{turn_id}/feedback",
-    response_model=schemas.OkOut,
+    response_model=schemas.FeedbackOut,
     responses=schemas.ERROR_RESPONSES,
 )
 def feedback(
     turn_id: str, request: schemas.FeedbackRequest, http_request: Request
-) -> dict[str, str]:
-    if STORE.get_turn(turn_id, _owner(http_request)) is None:
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    turn = STORE.get_turn(turn_id, owner)
+    if turn is None:
         raise HTTPException(404, "查询不存在")
     STORE.update_turn(turn_id, feedback=request.value)
-    return {"status": "ok"}
+    if request.value == "down":
+        STORE.reject_examples_for_turn(turn_id, owner)
+        return {"status": "ok", "example_status": "rejected"}
+    example_status = _create_example_candidate(turn, owner)
+    STORE.audit(str(turn.get("session_id") or ""), "feedback", f"{turn_id}:{request.value}", owner)
+    return {"status": "ok", "example_status": example_status}
+
+
+@ROUTER.get(
+    "/examples",
+    response_model=schemas.ExampleListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_examples(
+    http_request: Request,
+    dataset_id: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=20),
+) -> dict[str, Any]:
+    if status and status not in {"pending", "approved", "rejected"}:
+        raise HTTPException(400, "示例状态非法")
+    examples = STORE.list_examples(_owner(http_request), dataset_id, status)
+    return {"examples": examples, "count": len(examples)}
+
+
+@ROUTER.post(
+    "/examples/{example_id}/approve",
+    response_model=schemas.ExampleOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def approve_example(example_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    example = STORE.get_example(example_id, owner)
+    if example is None:
+        raise HTTPException(404, "示例不存在")
+    turn = STORE.get_turn(str(example.get("turn_id") or ""), owner)
+    if turn is None or turn.get("status") != "ok" or turn.get("feedback") != "up":
+        raise HTTPException(409, "只有点赞且成功的分析才能保存为示例")
+    if not isinstance(example.get("spec"), dict):
+        raise HTTPException(409, "示例缺少可复用口径")
+    try:
+        meta, metrics, _, _ = _resolve_dataset(str(example["dataset_id"]), owner)
+        spec = QuerySpec(**example["spec"])
+        resolved = resolve_spec(spec, meta, metrics)
+        compiled = compile_spec(resolved, meta, metrics)
+        guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+        if not guard.ok:
+            raise HTTPException(409, f"示例口径已失效：{guard.reason}")
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(409, f"示例口径无法通过校验：{type(exc).__name__}") from exc
+    STORE.set_example_status(example_id, owner, "approved")
+    STORE.audit("", "approve_example", example_id, owner)
+    updated = STORE.get_example(example_id, owner) or example
+    return updated
+
+
+@ROUTER.post(
+    "/examples/{example_id}/reject",
+    response_model=schemas.ExampleOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def reject_example(example_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    if STORE.get_example(example_id, owner) is None:
+        raise HTTPException(404, "示例不存在")
+    STORE.set_example_status(example_id, owner, "rejected")
+    STORE.audit("", "reject_example", example_id, owner)
+    return STORE.get_example(example_id, owner) or {}
 
 
 # ---------------------------------------------------------------------------

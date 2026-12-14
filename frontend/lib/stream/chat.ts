@@ -1,10 +1,17 @@
 import { errorFromResponse } from "@/lib/api/errors";
-import type { ChartPayload, DoneEvent, Insight, StageEvent } from "@/lib/api/types";
+import type {
+  ChartPayload,
+  Clarification,
+  DoneEvent,
+  Insight,
+  StageEvent,
+} from "@/lib/api/types";
 
 export interface StreamHandlers {
   onStage?: (stage: StageEvent) => void;
   onChart?: (payload: ChartPayload) => void;
   onInsight?: (insight: Insight) => void;
+  onClarify?: (clarification: Clarification) => void;
   onNotice?: (notice: { level: string; text: string; suggestions?: string[] }) => void;
   onError?: (error: { code: string; message: string; suggestions?: string[] }) => void;
   onDone?: (done: DoneEvent) => void;
@@ -33,6 +40,9 @@ function dispatch(chunk: string, handlers: StreamHandlers): void {
       break;
     case "insight":
       handlers.onInsight?.(data as Insight);
+      break;
+    case "clarify":
+      handlers.onClarify?.(data as Clarification);
       break;
     case "notice":
       handlers.onNotice?.(data as { level: string; text: string; suggestions?: string[] });

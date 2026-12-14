@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyClarify,
   applyDone,
   applyError,
   applyStage,
@@ -20,6 +21,7 @@ describe("mapBackendStatus", () => {
     expect(mapBackendStatus("error")).toBe("failed");
     expect(mapBackendStatus("interrupted")).toBe("interrupted");
     expect(mapBackendStatus("running")).toBe("running");
+    expect(mapBackendStatus("needs_clarification")).toBe("clarifying");
   });
 
   it("treats unknown states as failed rather than success", () => {
@@ -63,6 +65,30 @@ describe("turn transitions", () => {
   it("marks cancelled when the user stops waiting", () => {
     const turn = markCancelled({ ...base, status: "streaming" });
     expect(turn.status).toBe("cancelled");
+  });
+
+  it("keeps clarification options as a terminal non-failure turn", () => {
+    const clarification = {
+      question: "请选择口径",
+      options: [
+        {
+          label: "GMV 趋势",
+          description: "按 GMV",
+          spec: { intent: "trend" },
+          assumptions: [],
+        },
+        {
+          label: "订单趋势",
+          description: "按订单数",
+          spec: { intent: "trend" },
+          assumptions: [],
+        },
+      ],
+    };
+    const turn = applyClarify(base, clarification);
+    expect(turn.status).toBe("clarifying");
+    expect(turn.clarification?.options).toHaveLength(2);
+    expect(TERMINAL.has(turn.status)).toBe(true);
   });
 });
 

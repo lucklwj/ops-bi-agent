@@ -309,9 +309,11 @@ def views_online_retail_ii(conn: duckdb.DuckDBPyConnection) -> None:
             date_diff('day', last_ts, a) AS r_days,
             f_orders,
             m_spend,
-            6 - ntile(5) OVER (ORDER BY date_diff('day', last_ts, a) ASC) AS r_score,
-            ntile(5) OVER (ORDER BY f_orders DESC) AS f_score,
-            ntile(5) OVER (ORDER BY m_spend DESC) AS m_score
+            -- Stable tie-breakers keep RFM scores/segments deterministic across
+            -- connections and LIMIT/pushdown plans.
+            6 - ntile(5) OVER (ORDER BY date_diff('day', last_ts, a) ASC, customer_id) AS r_score,
+            ntile(5) OVER (ORDER BY f_orders DESC, m_spend DESC, customer_id) AS f_score,
+            ntile(5) OVER (ORDER BY m_spend DESC, f_orders DESC, customer_id) AS m_score
         FROM base CROSS JOIN anchor
         """
     )

@@ -96,9 +96,21 @@ DEEPSEEK_API_KEY=<model key>
 LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-flash
 DATA_EGRESS=strict
+# Optional P1 switches (defaults shown):
+FEWSHOT_ENABLED=true
+FEWSHOT_MAX_EXAMPLES=2
+CLARIFY_ENABLED=true
+INSPECTION_ENABLED=true
 SENTRY_DSN=<可选>
 LOG_JSON=true
 ```
+
+P1 使用 schema v8；首次启动会备份旧 SQLite 并重建 `turns`（SQLite 不能原地扩展
+CHECK 状态）。数据库快照由现有 TOS 备份自动覆盖。若升级了
+`DATA_BUNDLE_KEY` 指向的数据包，需要同步更新 `DATA_BUNDLE_SHA256`；当前
+`prepared-data-v1` 的 RFM 分位在 v8 中增加了稳定 tie-breaker，避免随机分组。
+`DATA_EGRESS=strict` 时不会注入历史示例；生产如需启用示例飞轮，使用
+`DATA_EGRESS=relaxed` 并确保业务允许将必要查询上下文发送给模型。
 
 生成 `AUTH_SECRET`：
 

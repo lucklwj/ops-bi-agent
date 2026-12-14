@@ -10,6 +10,7 @@ import { ChartCard } from "@/features/workbench/components/chart-card";
 import { InsightBlock } from "@/features/workbench/components/insight-block";
 import { StageTimeline } from "@/features/workbench/components/stage-timeline";
 import { downloadBrief } from "@/features/workbench/export";
+import type { ClarificationOption } from "@/lib/api/types";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
 function chartAssumptions(turn: UiTurn): string[] {
@@ -28,6 +29,7 @@ export function ChatTurn({
   onOpenStep,
   onPin,
   onFeedback,
+  onClarify,
   onLoad,
 }: {
   turn: UiTurn;
@@ -36,6 +38,7 @@ export function ChatTurn({
   onOpenStep: (turn: UiTurn, stepId: string) => void;
   onPin: (turn: UiTurn, stepId?: string) => void;
   onFeedback: (turn: UiTurn, value: "up" | "down") => void;
+  onClarify?: (turn: UiTurn, option: ClarificationOption) => void;
   onLoad?: (turn: UiTurn) => void;
 }) {
   const waiting = turn.status === "submitting" && !turn.chart;
@@ -88,6 +91,28 @@ export function ChatTurn({
             <p className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-[12.5px] text-muted">
               这条分析仍在后台执行，或来自另一个标签页；可以刷新状态查看最新结果。
             </p>
+          ) : null}
+
+          {turn.clarification ? (
+            <div role="group" aria-label="口径确认" className="rounded-xl border border-line bg-surface-muted p-3">
+              <p className="text-[13px] font-semibold">{turn.clarification.question}</p>
+              <div className="mt-2 flex flex-col gap-2">
+                {turn.clarification.options.map((option) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    disabled={!onClarify}
+                    onClick={() => onClarify?.(turn, option)}
+                    className="rounded-lg border border-line bg-white px-3 py-2 text-left transition-colors hover:border-primary hover:bg-primary-soft disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <span className="block text-[12.5px] font-semibold text-ink">{option.label}</span>
+                    {option.description ? (
+                      <span className="mt-0.5 block text-[11.5px] text-muted">{option.description}</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : null}
 
           {turn.status === "empty" && !turn.chart ? (

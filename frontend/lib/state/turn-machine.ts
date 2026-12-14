@@ -1,5 +1,6 @@
 import type {
   ChartPayload,
+  Clarification,
   DoneEvent,
   Insight,
   StageEvent,
@@ -13,6 +14,7 @@ export type UiTurnStatus =
   | "streaming"
   | "succeeded"
   | "empty"
+  | "clarifying"
   | "failed"
   | "cancelled"
   | "interrupted";
@@ -24,6 +26,7 @@ export interface UiTurn {
   stages: StageEvent[];
   chart?: ChartPayload;
   insight?: Insight;
+  clarification?: Clarification;
   notice?: { level: string; text: string; suggestions?: string[] };
   error?: { code: string; message: string; suggestions?: string[] };
   done?: DoneEvent;
@@ -34,6 +37,7 @@ export interface UiTurn {
 export const TERMINAL: ReadonlySet<UiTurnStatus> = new Set([
   "succeeded",
   "empty",
+  "clarifying",
   "failed",
   "cancelled",
   "interrupted",
@@ -46,6 +50,8 @@ export function mapBackendStatus(status: string | null | undefined): UiTurnStatu
       return "succeeded";
     case "empty":
       return "empty";
+    case "needs_clarification":
+      return "clarifying";
     case "error":
       return "failed";
     case "interrupted":
@@ -82,6 +88,7 @@ export function fromDetail(detail: TurnDetail): UiTurn {
     stages: [],
     chart,
     insight: detail.insight ?? undefined,
+    clarification: detail.clarification ?? undefined,
     error: status === "empty" || !detail.error ? undefined : { code: "BACKEND", message: detail.error },
   };
 }
@@ -105,6 +112,10 @@ export function applyChart(turn: UiTurn, chart: ChartPayload): UiTurn {
 
 export function applyInsight(turn: UiTurn, insight: Insight): UiTurn {
   return { ...turn, insight };
+}
+
+export function applyClarify(turn: UiTurn, clarification: Clarification): UiTurn {
+  return { ...turn, clarification, status: "clarifying" };
 }
 
 export function applyNotice(turn: UiTurn, notice: UiTurn["notice"]): UiTurn {
