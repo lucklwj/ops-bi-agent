@@ -435,6 +435,40 @@ def test_relation_change_locks_on_boards_examples_and_active_turns():
         STORE.delete_session(session_id, "local")
 
 
+def test_pending_planner_notes_do_not_lock_project_relations():
+    client = TestClient(app)
+    project = _upload_project(client, _default_files())
+    project_id = project["project_id"]
+    relation = {
+        "primary_table": "orders",
+        "relations": [
+            {
+                "right_table": "customers",
+                "left_column": "customer_id",
+                "right_column": "customer_id",
+                "join_type": "left",
+            }
+        ],
+    }
+    note = STORE.add_planner_note(
+        "local",
+        project_id,
+        "turn-pending-note",
+        "订单金额口径",
+        reason="feedback_down",
+        spec=None,
+    )
+    try:
+        pending = client.post(f"/api/upload-projects/{project_id}/relations", json=relation)
+        assert pending.status_code == 200, pending.text
+        STORE.set_planner_note_status(note["note_id"], "local", "approved")
+        approved = client.post(f"/api/upload-projects/{project_id}/relations", json=relation)
+        assert approved.status_code == 409
+        assert "planner_notes" in approved.json()["error"]["details"]["blockers"]
+    finally:
+        STORE.execute("DELETE FROM planner_notes WHERE note_id = ?", (note["note_id"],))
+
+
 def test_restart_marks_upload_files_and_project_error():
     with tempfile.TemporaryDirectory() as tmp:
         store = Store(Path(tmp) / "restart.sqlite3")

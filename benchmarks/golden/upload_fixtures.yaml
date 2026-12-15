@@ -40,6 +40,35 @@ cases:
       UNION ALL SELECT 3, 'pay', 1
       LIMIT 10
 
+  - id: upload_negative_memory_bad_example
+    category: negative_memory
+    question: 各 region 的 amount 合计
+    expected: answer
+    fixture:
+      kind: upload
+      filename: memory_sales.csv
+      csv: |
+        region,amount,date
+        华东,120,2026-01-01
+        华北,80,2026-01-02
+    planner_notes:
+      - question: 各 region 的 amount 合计
+        reason: feedback_down
+        spec_role: bad_example
+        error_code: FEEDBACK_DOWN
+        error_message: 不应该只给总行数，需要按区域汇总金额
+        note: 反面示例，禁止复制该 spec
+        spec:
+          source: upload
+          intent: kpi
+          metrics: [rows]
+    reference_sql: |
+      SELECT region, SUM(amount) AS sum_amount
+      FROM upload
+      GROUP BY region
+      ORDER BY sum_amount DESC
+      LIMIT 10
+
   - id: upload_unknown_region_clarification
     category: value_link
     question: 华南的 amount 合计

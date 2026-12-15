@@ -78,7 +78,7 @@
 
 - P3 将 Planner prompt 升级到 v9，删除旧的 `cohort_retention + breakdown` 留存口径，改为完整说明四种原语、`analysis` 字段、自然语言触发词及反例；后续 AI Phase 1 再升级到 v10（低基数值域样本）。
 - MockLLM 增加漏斗/帕累托/同环比/通用 cohort 关键词规则；仅在元数据能验证指标、维度、实体/时间/事件字段和有序步骤时生成，否则明确回到能力不足/澄清，不编造字段。
-- `prompt_loader.py` 当前加载 `planner.v12` 与 `insight.v7`；旧版本保留为历史版本，详见 [`ai-phase1-insight-values-eval.md`](ai-phase1-insight-values-eval.md) 与 [`ai-phase2-context-values-retrieval.md`](ai-phase2-context-values-retrieval.md)。
+- `prompt_loader.py` 当前加载 `planner.v13` 与 `insight.v8`；旧版本保留为历史版本，详见 [`ai-phase1-insight-values-eval.md`](ai-phase1-insight-values-eval.md) 与 [`ai-phase2-context-values-retrieval.md`](ai-phase2-context-values-retrieval.md)。
 - Mock 的“环比/同比”不再优先于趋势词；只有标准表信号或可解析时间才选 `period_compare`，构造失败时回落普通查询分支，避免离线模式拒绝普通提问或把趋势问题变成汇总表。
 
 ### 3.4 报告与 AI

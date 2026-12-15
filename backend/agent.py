@@ -37,6 +37,7 @@ from .duck import DuckSession
 from .examples import retrieve_examples, retrieve_planner_notes
 from .llm import MockLLM, ModelError, format_value
 from .metadata import DatasetRegistry
+from .retrieval import resolve_retrieval_scorer
 from .models import (
     Clarification,
     DatasetMeta,
@@ -195,6 +196,9 @@ def run_turn(
     compiled = None
     result: ResultSet | None = None
     last_error = ""
+    first_error_code = ""
+    first_error_message = ""
+    first_failed_spec: dict[str, Any] | None = None
     assumptions: list[str] = []
     followup = is_followup(question)
     use_context_policy = (
@@ -213,6 +217,7 @@ def run_turn(
     # Prompt examples contain historical user questions. Respect strict egress:
     # business terms are schema data, but approved question/spec pairs are only
     # injected when data egress is relaxed.
+    retrieval_scorer = resolve_retrieval_scorer()
     examples = (
         retrieve_examples(
             ctx.store,
@@ -222,6 +227,7 @@ def run_turn(
             metrics=ctx.metrics,
             terms=ctx.meta.glossary,
             limit=SETTINGS.fewshot_max,
+            scorer=retrieval_scorer,
         )
         if SETTINGS.data_egress != "strict" and SETTINGS.fewshot_enabled
         else []
@@ -234,6 +240,7 @@ def run_turn(
             question,
             terms=ctx.meta.glossary,
             limit=SETTINGS.negative_memory_max,
+            scorer=retrieval_scorer,
         )
         if SETTINGS.data_egress != "strict" and SETTINGS.negative_memory_enabled
         else []
@@ -449,6 +456,14 @@ def run_turn(
                 }
                 return
             last_error = str(exc).splitlines()[0][:300]
+            if not first_error_code:
+                first_error_code = str(getattr(exc, "code", "") or type(exc).__name__)
+                first_error_message = str(exc).splitlines()[0][:300]
+                if spec is not None:
+                    try:
+                        first_failed_spec = spec.model_dump(mode="json")
+                    except Exception:  # noqa: BLE001 - diagnostic only
+                        first_failed_spec = None
             attempts += 1
             if attempts > SETTINGS.max_repairs:
                 message = f"这个问题暂时查不出来：{last_error}"
@@ -868,8 +883,10 @@ def run_turn(
                 question,
                 reason="repaired",
                 spec=resolved.model_dump(mode="json"),
-                error_code="REPAIRED",
-                error_message=last_error or "自动修复后获得可执行计划",
+                spec_role="repaired_spec",
+                failed_spec=first_failed_spec,
+                error_code=first_error_code or "REPAIRED",
+                error_message=first_error_message or last_error or "自动修复后获得可执行计划",
                 note="该问题经过自动修复，请复核修正后的查询计划",
             )
         except Exception:  # noqa: BLE001 - negative memory must never block a turn

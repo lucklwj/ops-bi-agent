@@ -1084,7 +1084,7 @@ def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
         blockers.append("custom_metrics")
     if STORE.list_examples(owner, project_id):
         blockers.append("fewshot_examples")
-    if STORE.list_planner_notes(owner, project_id):
+    if STORE.list_planner_notes(owner, project_id, "approved"):
         blockers.append("planner_notes")
     if any(card.get("dataset_id") == project_id for card in STORE.list_cards(owner)):
         blockers.append("boards")
@@ -1788,13 +1788,14 @@ def feedback(
     STORE.update_turn(turn_id, feedback=request.value)
     if request.value == "down":
         STORE.reject_examples_for_turn(turn_id, owner)
+        feedback_note = (request.note or "").strip()
         note_status = _create_planner_note(
             turn,
             owner,
             reason="feedback_down",
             error_code="FEEDBACK_DOWN",
-            error_message="用户反馈该结果不准确",
-            note="用户反馈结果不准确，复核此问题与修正后的查询计划",
+            error_message=feedback_note or "用户反馈该结果不准确",
+            note=feedback_note or "用户反馈结果不准确，复核此问题与修正后的查询计划",
         )
         STORE.audit(str(turn.get("session_id") or ""), "feedback", f"{turn_id}:{request.value}", owner)
         return {
@@ -1886,6 +1887,24 @@ def list_planner_notes(
     return {"notes": notes, "count": len(notes)}
 
 
+@ROUTER.patch(
+    "/planner-notes/{note_id}",
+    response_model=schemas.PlannerNoteOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def update_planner_note(
+    note_id: str,
+    request: schemas.PlannerNoteUpdate,
+    http_request: Request,
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    note = STORE.get_planner_note(note_id, owner)
+    if note is None:
+        raise HTTPException(404, "提醒不存在")
+    STORE.update_planner_note(note_id, owner, request.note)
+    return STORE.get_planner_note(note_id, owner) or note
+
+
 @ROUTER.post(
     "/planner-notes/{note_id}/approve",
     response_model=schemas.PlannerNoteOut,
@@ -1896,7 +1915,7 @@ def approve_planner_note(note_id: str, http_request: Request) -> dict[str, Any]:
     note = STORE.get_planner_note(note_id, owner)
     if note is None:
         raise HTTPException(404, "提醒不存在")
-    if isinstance(note.get("spec"), dict):
+    if isinstance(note.get("spec"), dict) and note.get("spec_role") != "bad_example":
         try:
             meta, metrics, _, _ = _resolve_dataset(str(note["dataset_id"]), owner)
             spec = QuerySpec(**note["spec"])

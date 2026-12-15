@@ -348,6 +348,7 @@ class ChatRequest(BaseModel):
 
 class FeedbackRequest(BaseModel):
     value: Literal["up", "down"]
+    note: str | None = Field(default=None, max_length=500)
 
 
 class FeedbackOut(BaseModel):
@@ -424,6 +425,8 @@ class PlannerNoteOut(BaseModel):
     error_code: str | None = None
     error_message: str | None = None
     spec: dict[str, Any] | None = None
+    spec_role: str | None = None
+    failed_spec: dict[str, Any] | None = None
     status: str
     note: str | None = None
     created_at: str | None = None
@@ -433,6 +436,10 @@ class PlannerNoteOut(BaseModel):
 class PlannerNoteListOut(BaseModel):
     notes: list[PlannerNoteOut] = Field(default_factory=list)
     count: int = 0
+
+
+class PlannerNoteUpdate(BaseModel):
+    note: str = Field(default="", max_length=500)
 
 
 class InspectionFindingOut(BaseModel):

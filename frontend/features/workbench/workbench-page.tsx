@@ -373,7 +373,11 @@ export default function WorkbenchPage() {
   async function feedback(turn: UiTurn, value: "up" | "down") {
     if (!turn.chart) return;
     try {
-      const result = await sendFeedback(turn.chart.turn_id, value);
+      const reason =
+        value === "down"
+          ? window.prompt("请填写不准确原因（可选，将进入易错提醒审核）") ?? ""
+          : undefined;
+      const result = await sendFeedback(turn.chart.turn_id, value, reason);
       setToast(
         value === "up"
           ? result.example_status

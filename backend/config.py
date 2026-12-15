@@ -149,6 +149,9 @@ class Settings:
     negative_memory_max: int = field(
         default_factory=lambda: _int("NEGATIVE_MEMORY_MAX", 1)
     )
+    retrieval_scorer: str = field(
+        default_factory=lambda: _env("RETRIEVAL_SCORER", "lexical")
+    )
     clarify_enabled: bool = field(default_factory=lambda: _bool("CLARIFY_ENABLED", True))
     inspection_enabled: bool = field(default_factory=lambda: _bool("INSPECTION_ENABLED", True))
 

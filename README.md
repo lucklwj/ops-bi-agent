@@ -32,7 +32,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 183 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 185 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -102,7 +102,7 @@ npm run start          # 3000（standalone）
 
 ## 离线评测摘要
 
-`deepseek-flash` · planner v12 / insight v7 · 2026-12-15（UTC）· 44 题（37 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0%
+`deepseek-flash` · planner v13 / insight v8 · 2026-12-15（UTC）· 47 题（40 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0% · 接地删除 4/40
 
 | 指标 | 结果 |
 |---|---:|
@@ -206,7 +206,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 183 项
+.venv\Scripts\python -m pytest tests -q      # 185 项
 
 # 前端
 cd frontend
@@ -267,7 +267,7 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **示例只做人工审核后生效**：点赞只代表洞察准确，不能直接证明 QuerySpec 正确；示例库中的 `pending` 示例不会进入 Prompt。`DATA_EGRESS=strict` 时禁用示例注入。
 - **自定义口径仅限上传数据集**：内置数据集只能加术语别名；上传数据集（包括多表项目生成的 VIEW 字段）支持 sum/avg/count 的受限加减乘除公式，不支持任意 SQL；关联变更会锁定术语、自定义口径、示例和看板卡片。
 - **数据体检不调用模型**：只识别月度明显突变、高缺失字段、低基数维度头部集中度；不构成因果判断。
-- **Benchmark 是小型工程回归集**：44 题、内置 + 上传/多表 fixture、结果集等价，含多轮 follow-up、funnel 和 Value Linking 澄清 case，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
+- **Benchmark 是小型工程回归集**：47 题、内置 + 上传/多表 fixture、结果集等价，含 3 条多轮 follow-up、funnel、负向记忆和 Value Linking 澄清 case，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
 - **多表 v1 的边界**：最多 5 个文件、主表 + 最多 2 个一跳关联、仅单列关联键、仅 one-to-one / many-to-one、`left`/`inner` join；不做复合键、多对多、自关联、多跳或自动启用关联。确认关联前不能创建会话；关联变更会关闭空闲会话并清空追问上下文，详见 [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md)。
 - **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。单表更新会保留初始 `uploads.object_key`，归档排除并清理被替换的 `raw.*` 源文件。
 - **完整导出**：默认最多 100000 行 / 50MB，超过明确返回 413；导出不等于无限制下载，仍受 SQL guard 与只读沙箱约束。

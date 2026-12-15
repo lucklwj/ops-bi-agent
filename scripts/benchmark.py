@@ -22,6 +22,7 @@ import shutil
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -47,6 +48,7 @@ from backend.uploads import UPLOAD_ROOT, load_upload, save_upload  # noqa: E402
 
 GOLDEN_DIR = ROOT / "benchmarks" / "golden"
 CONFIG_PATH = ROOT / "benchmarks" / "config.yaml"
+_FIXTURE_LOCK = threading.RLock()
 
 
 def _load_cases(paths: list[Path] | None = None) -> list[dict[str, Any]]:
@@ -132,6 +134,14 @@ def _same_result(
 
 
 def _materialize_fixture(case: dict[str, Any], store: Store) -> dict[str, Any] | None:
+    # project_uploads uses a module-level STORE and storage switches.  Keep
+    # fixture construction serialized so two concurrent benchmark cases cannot
+    # observe each other's temporary module state.
+    with _FIXTURE_LOCK:
+        return _materialize_fixture_locked(case, store)
+
+
+def _materialize_fixture_locked(case: dict[str, Any], store: Store) -> dict[str, Any] | None:
     """Build an upload/project fixture for a benchmark case using local storage."""
     fixture = case.get("fixture")
     if not fixture:
@@ -222,6 +232,32 @@ def _materialize_fixture(case: dict[str, Any], store: Store) -> dict[str, Any] |
         }
 
     raise RuntimeError(f"unsupported benchmark fixture kind: {kind}")
+
+
+def _seed_planner_notes(
+    case: dict[str, Any],
+    store: Store,
+    meta: Any,
+) -> None:
+    """Seed case-local negative memory; approval is explicit in the fixture."""
+    for index, note in enumerate(case.get("planner_notes") or []):
+        if not isinstance(note, dict) or not note.get("question"):
+            continue
+        record = store.add_planner_note(
+            "local",
+            meta.id,
+            f"bench-{case['id']}-{index}",
+            str(note["question"]),
+            reason=str(note.get("reason") or "repaired"),
+            spec=note.get("spec"),
+            spec_role=note.get("spec_role"),
+            failed_spec=note.get("failed_spec"),
+            error_code=note.get("error_code"),
+            error_message=note.get("error_message"),
+            note=note.get("note"),
+        )
+        if note.get("status", "approved") == "approved":
+            store.set_planner_note_status(record["note_id"], "local", "approved")
 
 
 def _query_reference(
@@ -328,6 +364,7 @@ def live(
                     assert meta is not None
                     metrics = registry.metrics(meta.id)
                     duck_path = registry.template_path(meta.id)
+                _seed_planner_notes(case, store, meta)
                 session_id = store.add_session(meta.id, meta.name, "fixture" if fixture else "builtin")
                 duck = DuckSession(duck_path, read_only=True)
                 ctx = TurnContext(
@@ -343,6 +380,7 @@ def live(
                 previous_spec = None
                 all_turn_events: list[list[dict[str, Any]]] = []
                 events: list[dict[str, Any]] = []
+                failed = False
                 try:
                     for turn in questions:
                         question = turn.get("question", "") if isinstance(turn, dict) else str(turn)
@@ -358,8 +396,14 @@ def live(
                                 previous_spec = QuerySpec(**chart_turn["spec"])
                             except Exception:  # noqa: BLE001 - a malformed chart spec falls back to no history
                                 previous_spec = None
+                except Exception:
+                    failed = True
+                    raise
                 finally:
                     duck.close()
+                    if failed and fixture is not None:
+                        fixture["cleanup"]()
+                        fixture = None
             finally:
                 store.close()
         elapsed_ms = int((time.perf_counter() - case_started) * 1000)
@@ -449,7 +493,7 @@ def live(
         item for item in answer if item.get("status") in {"error", "empty"}
     ]
     hallucination_violations = [
-        item for item in results if item.get("hallucination_violation")
+        item for item in answer if item.get("hallucination_violation")
     ]
     latencies = sorted(item.get("latency_ms", 0) for item in results)
 
@@ -475,8 +519,9 @@ def live(
         "false_clarification_rate": round(len(false_clarify) / len(answer), 4) if answer else 0.0,
         "false_refusal_rate": round(len(false_refusal) / len(answer), 4) if answer else 0.0,
         "hallucination_violation_rate": round(
-            len(hallucination_violations) / len(results), 4
-        ) if results else 0.0,
+            len(hallucination_violations) / len(answer), 4
+        ) if answer else 0.0,
+        "hallucination_violations": len(hallucination_violations),
         "latency_ms": {
             "p50": percentile(latencies, 0.5),
             "p95": percentile(latencies, 0.95),
@@ -516,7 +561,7 @@ def markdown(report: dict[str, Any]) -> str:
         f"- Clarification accuracy: {summary['clarification_accuracy']:.1%}",
         f"- False clarification rate: {summary.get('false_clarification_rate', 0):.1%}",
         f"- False refusal rate: {summary.get('false_refusal_rate', 0):.1%}",
-        f"- Hallucination/grounding violation rate: {summary.get('hallucination_violation_rate', 0):.1%}",
+        f"- Hallucination/grounding violation rate (answerable): {summary.get('hallucination_violation_rate', 0):.1%} ({summary.get('hallucination_violations', 0)}/{summary.get('answerable', 0)})",
         f"- Latency p50/p95: {summary['latency_ms']['p50']} / {summary['latency_ms']['p95']} ms",
         f"- Estimated cost: ${summary['estimated_cost_usd']:.6f} (${summary['per_case_cost_usd']:.6f}/case)",
         "",

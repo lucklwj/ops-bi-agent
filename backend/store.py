@@ -15,7 +15,7 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 UPDATE_MODES = ("overwrite", "append", "upsert")
@@ -24,6 +24,7 @@ UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
 UPLOAD_FILE_STATUSES = ("pending", "processing", "ready", "error")
 EXAMPLE_STATUSES = ("pending", "approved", "rejected")
 PLANNER_NOTE_STATUSES = ("pending", "approved", "rejected")
+PLANNER_NOTE_SPEC_ROLES = ("bad_example", "repaired_spec", "reference")
 INSPECTION_STATUSES = ("pending", "running", "ok", "error")
 
 SCHEMA = """
@@ -235,6 +236,8 @@ CREATE TABLE IF NOT EXISTS planner_notes (
     error_code TEXT,
     error_message TEXT,
     spec_json TEXT,
+    spec_role TEXT,
+    failed_spec_json TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected')),
     note TEXT,
     created_at TEXT,
@@ -301,6 +304,10 @@ class Store:
             backup = self.path.with_name(self.path.name + ".pre-v11.bak")
             if not backup.exists():
                 shutil.copy2(self.path, backup)
+        if version < 12:
+            backup = self.path.with_name(self.path.name + ".pre-v12.bak")
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
@@ -338,6 +345,18 @@ class Store:
             )
         if "last_update_id" not in upload_columns:
             self._conn.execute("ALTER TABLE uploads ADD COLUMN last_update_id TEXT")
+        note_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(planner_notes)")}
+        if note_columns:
+            if "spec_role" not in note_columns:
+                self._conn.execute("ALTER TABLE planner_notes ADD COLUMN spec_role TEXT")
+            if "failed_spec_json" not in note_columns:
+                self._conn.execute("ALTER TABLE planner_notes ADD COLUMN failed_spec_json TEXT")
+            self._conn.execute(
+                "UPDATE planner_notes SET spec_role = CASE reason "
+                "WHEN 'feedback_down' THEN 'bad_example' "
+                "WHEN 'repaired' THEN 'repaired_spec' "
+                "ELSE 'reference' END WHERE spec_role IS NULL"
+            )
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
@@ -1400,20 +1419,29 @@ class Store:
         *,
         reason: str,
         spec: dict[str, Any] | None = None,
+        spec_role: str | None = None,
+        failed_spec: dict[str, Any] | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
         """Stage a negative-memory candidate; it is never injected until approved."""
         now = _now()
+        role = spec_role or {
+            "feedback_down": "bad_example",
+            "repaired": "repaired_spec",
+        }.get(reason, "reference")
+        if role not in PLANNER_NOTE_SPEC_ROLES:
+            raise ValueError(f"invalid planner note spec role: {role!r}")
         self.execute(
             "INSERT INTO planner_notes "
             "(note_id, owner_id, dataset_id, turn_id, question, reason, error_code, "
-            "error_message, spec_json, status, note, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) "
+            "error_message, spec_json, spec_role, failed_spec_json, status, note, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) "
             "ON CONFLICT(owner_id, turn_id, reason) DO UPDATE SET "
             "question = excluded.question, error_code = excluded.error_code, "
             "error_message = excluded.error_message, spec_json = excluded.spec_json, "
+            "spec_role = excluded.spec_role, failed_spec_json = excluded.failed_spec_json, "
             "note = excluded.note, "
             "status = CASE WHEN planner_notes.status = 'approved' THEN 'approved' ELSE 'pending' END, "
             "updated_at = excluded.updated_at",
@@ -1427,6 +1455,8 @@ class Store:
                 error_code,
                 error_message,
                 json.dumps(spec, ensure_ascii=False) if spec is not None else None,
+                role,
+                json.dumps(failed_spec, ensure_ascii=False) if failed_spec is not None else None,
                 note,
                 now,
                 now,
@@ -1441,11 +1471,12 @@ class Store:
     @staticmethod
     def _decode_note(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         record = dict(row)
-        try:
-            record["spec"] = json.loads(record.pop("spec_json")) if record.get("spec_json") else None
-        except json.JSONDecodeError:
-            record["spec"] = None
-            record.pop("spec_json", None)
+        for source, target in (("spec_json", "spec"), ("failed_spec_json", "failed_spec")):
+            try:
+                record[target] = json.loads(record.pop(source)) if record.get(source) else None
+            except json.JSONDecodeError:
+                record[target] = None
+                record.pop(source, None)
         return record
 
     def list_planner_notes(
@@ -1470,6 +1501,15 @@ class Store:
             (note_id, owner_id),
         )
         return self._decode_note(rows[0]) if rows else None
+
+    def update_planner_note(self, note_id: str, owner_id: str, note: str) -> bool:
+        return bool(
+            self.execute_rowcount(
+                "UPDATE planner_notes SET note = ?, updated_at = ? "
+                "WHERE note_id = ? AND owner_id = ?",
+                (note, _now(), note_id, owner_id),
+            )
+        )
 
     def set_planner_note_status(self, note_id: str, owner_id: str, status: str) -> bool:
         if status not in PLANNER_NOTE_STATUSES:

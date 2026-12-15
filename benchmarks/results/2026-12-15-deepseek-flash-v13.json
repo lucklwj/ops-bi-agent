@@ -1,0 +1,1309 @@
+{
+  "summary": {
+    "mode": "live",
+    "model": "deepseek-flash",
+    "prompt_versions": {
+      "planner": "v13",
+      "insight": "v8",
+      "report": "v3"
+    },
+    "generated_at": "2026-12-15T15:34:01+00:00",
+    "cases": 47,
+    "answerable": 40,
+    "first_pass_accuracy": 1.0,
+    "final_accuracy": 1.0,
+    "self_heal_rate": 0.0,
+    "capability_accuracy": 1.0,
+    "clarification_accuracy": 1.0,
+    "false_clarification_rate": 0.0,
+    "false_refusal_rate": 0.0,
+    "hallucination_violation_rate": 0.1,
+    "hallucination_violations": 4,
+    "latency_ms": {
+      "p50": 6503,
+      "p95": 15310,
+      "max": 19528
+    },
+    "tokens": {
+      "in": 314538,
+      "out": 23873
+    },
+    "estimated_cost_usd": 0.12301,
+    "per_case_cost_usd": 0.002617,
+    "categories": {
+      "breakdown": 8,
+      "filter": 6,
+      "kpi": 7,
+      "ambiguous": 4,
+      "unsupported": 2,
+      "trend": 3,
+      "followup": 3,
+      "pareto": 1,
+      "period_compare": 1,
+      "compare": 1,
+      "trap": 1,
+      "rfm": 2,
+      "cohort": 3,
+      "upload": 1,
+      "funnel": 1,
+      "negative_memory": 1,
+      "value_link": 1,
+      "multi_table": 1
+    }
+  },
+  "cases": [
+    {
+      "id": "customer_avg_spend_by_education",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 12757,
+      "tokens_in": 6612,
+      "tokens_out": 499,
+      "sql": "SELECT \"education_level\" AS \"education_level\",\n       AVG(total_spend) AS \"avg_spend\"\nFROM \"customers\"\nGROUP BY 1\nORDER BY \"avg_spend\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "使用 education_level 作为教育程度分组，避免原始学历中的 2n Cycle 等写法差异",
+        "人均消费为 AVG(total_spend)，按客户快照口径计算"
+      ],
+      "caveats": [
+        "人均消费按客户快照口径计算，未限定注册时间窗",
+        "结果未展示各教育程度分组的客户数，小样本分组的人均值稳定性有限",
+        "教育程度已按 education_level 归并，避免原始学历写法差异"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002582,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_high_income_response",
+      "category": "filter",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 3402,
+      "tokens_in": 6580,
+      "tokens_out": 439,
+      "sql": "SELECT AVG(response) AS \"response_rate\"\nFROM \"customers\"\nWHERE \"income\" >= 80000\nLIMIT 20",
+      "assumptions": [
+        "高收入客户按默认阈值 income >= 80000 定义",
+        "response_rate 基于 response 字段，表示最近一轮活动是否响应",
+        "客户快照数据，无交易时间序列，未添加时间条件"
+      ],
+      "caveats": [
+        "响应率仅统计最近一轮（第 6 轮）活动，不代表历史各轮活动的整体响应水平",
+        "高收入客户按默认阈值 income >= 80000 定义，阈值选择会影响结果",
+        "客户快照数据，无交易时间序列，未添加时间条件",
+        "结果仅包含单一汇总值，未提供样本量，无法评估该响应率的统计稳定性",
+        "部分自动生成的结论因数字无法回溯到结果集，已被移除"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002501,
+      "hallucination_violation": true,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_web_conversion",
+      "category": "kpi",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 3855,
+      "tokens_in": 6612,
+      "tokens_out": 336,
+      "sql": "SELECT (SUM(num_web_purchases)) / (NULLIF(SUM(num_web_visits_month), 0)) AS \"web_conversion\"\nFROM \"customers\"\nLIMIT 20",
+      "assumptions": [
+        "网站访问下单转化率按指标口径计算：SUM(num_web_purchases) / NULLIF(SUM(num_web_visits_month), 0)，即累计网站购买次数与月均网站访问次数之比，属于快照口径而非逐笔访问-下单漏斗。"
+      ],
+      "caveats": [
+        "分子为累计网站购买次数、分母为月均网站访问次数，量纲不完全对齐，该数值仅适合趋势与客户群对比，不宜当作绝对转化率",
+        "结果仅含全局单值，未按任何维度或时间拆分，无法判断客户群差异"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002387,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_category_amount",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5585,
+      "tokens_in": 6589,
+      "tokens_out": 438,
+      "sql": "SELECT \"category\" AS \"category\",\n       SUM(amount) AS \"category_amount\"\nFROM \"category_spend\"\nGROUP BY 1\nORDER BY \"category_amount\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "使用 category_spend 视图按 category 汇总 amount，得到六个品类的消费金额构成",
+        "未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "六个品类来自原始六个消费字段的展开，口径为各品类消费金额的简单汇总",
+        "未指定时间范围，结果覆盖数据集中全部可用记录",
+        "数据锚点为 2014-06-29，未包含该日期之后的数据",
+        "部分自动生成的结论因数字无法回溯到结果集，已被移除"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002502,
+      "hallucination_violation": true,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_campaign_response",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6717,
+      "tokens_in": 6626,
+      "tokens_out": 551,
+      "sql": "SELECT \"campaign_no\" AS \"campaign_no\",\n       AVG(accepted) AS \"campaign_response_rate\"\nFROM \"campaign_responses\"\nGROUP BY 1\nORDER BY \"campaign_no\"\nLIMIT 10",
+      "assumptions": [
+        "使用 campaign_responses 视图按 campaign_no 分组，指标为各轮活动响应率 AVG(accepted)",
+        "用户未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "响应率口径为各轮活动 AVG(accepted)，仅覆盖 1–5 轮历史活动，第 6 轮不在本次结果中",
+        "未按时间、客群或渠道拆分，无法判断各轮人群构成差异对响应率的影响"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002649,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_repurchase",
+      "category": "kpi",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 7208,
+      "tokens_in": 6705,
+      "tokens_out": 521,
+      "sql": "SELECT AVG(CASE WHEN total_purchases >= 2 THEN 1.0 ELSE 0.0 END) AS \"repurchase_rate\",\n       AVG(CASE WHEN recency_days > 90 THEN 1.0 ELSE 0.0 END) AS \"churn_risk_rate\"\nFROM \"customers\"\nLIMIT 20",
+      "assumptions": [
+        "复购按快照口径定义为累计购买次数 total_purchases >= 2，并非交易流水中的窗口内复购。",
+        "高流失风险按 recency_days > 90 定义。",
+        "用户未指定时间范围，因此不添加时间条件。"
+      ],
+      "caveats": [
+        "复购为快照口径（累计购买次数 ≥ 2），并非时间窗内复购",
+        "高流失风险以最近购买距今 > 90 天近似定义，非真实流失标签",
+        "结果仅含全局汇总，未按任何维度拆分",
+        "数据锚点为 2014-06-29，指标反映该时点快照",
+        "部分自动生成的结论因数字无法回溯到结果集，已被移除"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002637,
+      "hallucination_violation": true,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_avg_income",
+      "category": "kpi",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 8503,
+      "tokens_in": 6526,
+      "tokens_out": 263,
+      "sql": "SELECT AVG(income) AS \"avg_income\"\nFROM \"customers\"\nWHERE income IS NOT NULL\nLIMIT 20",
+      "assumptions": [
+        "平均收入按 AVG(income) 计算，并自动排除收入缺失客户（income IS NOT NULL）"
+      ],
+      "caveats": [
+        "平均收入按 AVG(income) 计算，收入缺失客户已排除（income IS NOT NULL）",
+        "结果仅含全局汇总值，未按任何维度或时间拆分，无法判断分布与差异"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002273,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_spend_by_marital",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 11376,
+      "tokens_in": 6576,
+      "tokens_out": 398,
+      "sql": "SELECT \"marital_group\" AS \"marital_group\",\n       SUM(total_spend) AS \"total_spend\"\nFROM \"customers\"\nGROUP BY 1\nORDER BY \"total_spend\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "使用 marital_group 分组，避免 marital_status 中 Absurd/YOLO 等极少数类干扰",
+        "总消费额为 SUM(total_spend)，按客户快照口径统计"
+      ],
+      "caveats": [
+        "总消费额为 SUM(total_spend)，按客户快照口径统计，未做时间维度拆分",
+        "分组使用 marital_group，已合并 marital_status 中的极少数类别，因此 Other 组的具体构成不明确",
+        "结果仅含四个分组，未提供客户数，无法判断总消费额差异是否由人数差异驱动"
+      ],
+      "error_code": null,
+      "cost_usd": 0.00245,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_count",
+      "category": "kpi",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 11524,
+      "tokens_in": 6496,
+      "tokens_out": 204,
+      "sql": "SELECT COUNT(*) AS \"customers\"\nFROM \"customers\"\nLIMIT 20",
+      "assumptions": [
+        "客户数按 customers 表一行一个客户统计，包含全部客户快照"
+      ],
+      "caveats": [
+        "客户数按 customers 表一行一个客户统计，包含全部客户快照；数据锚点为 2014-06-29，未做任何筛选或去重"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002194,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_avg_age",
+      "category": "kpi",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 7290,
+      "tokens_in": 6514,
+      "tokens_out": 223,
+      "sql": "SELECT AVG(age) AS \"avg_age\"\nFROM \"customers\"\nWHERE age IS NOT NULL\nLIMIT 20",
+      "assumptions": [
+        "avg_age 已内置 age IS NOT NULL 过滤，异常出生年份导致的空年龄会被自动排除"
+      ],
+      "caveats": [
+        "平均年龄已内置 age IS NOT NULL 过滤，异常出生年份导致的空年龄会被自动排除",
+        "结果仅为全局平均值，未按任何维度拆分，无法判断年龄分布或客群差异"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002222,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_response_by_education",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5285,
+      "tokens_in": 6613,
+      "tokens_out": 513,
+      "sql": "SELECT \"education_level\" AS \"education_level\",\n       AVG(response) AS \"response_rate\"\nFROM \"customers\"\nGROUP BY 1\nORDER BY \"response_rate\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "活动响应率按最近一轮活动响应 response 计算，即 AVG(response)",
+        "教育程度使用 education_level 分组，避免原始学历中的 2n Cycle 等写法差异"
+      ],
+      "caveats": [
+        "响应率仅统计最近一轮活动（第 6 轮）的 response，不代表历史多轮活动的整体响应水平",
+        "结果未提供各教育程度分组的客户数，无法判断小样本分组（如 Basic）的稳定性",
+        "教育程度已按 education_level 归并，原始学历写法差异（如 2n Cycle）已统一"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002599,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_response_by_marital",
+      "category": "breakdown",
+      "dataset": "customer_personality",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5161,
+      "tokens_in": 6602,
+      "tokens_out": 492,
+      "sql": "SELECT \"marital_group\" AS \"marital_group\",\n       AVG(response) AS \"response_rate\"\nFROM \"customers\"\nGROUP BY 1\nORDER BY \"response_rate\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "使用 marital_group 分组，避免 marital_status 中 Absurd/YOLO 等极少数类干扰",
+        "活动响应率按 response 字段计算，即最近一轮活动是否响应"
+      ],
+      "caveats": [
+        "活动响应率统计的是最近一轮活动（第 6 轮）的 response 字段",
+        "分组使用 marital_group，已合并 marital_status 中的极少数类",
+        "结果仅含四个分组，未提供各组样本量，小分组结论需谨慎"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002571,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "customer_ambiguous_value",
+      "category": "ambiguous",
+      "dataset": "customer_personality",
+      "expected": "clarify",
+      "status": "needs_clarification",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 3413,
+      "tokens_in": 5059,
+      "tokens_out": 433,
+      "sql": null,
+      "assumptions": [],
+      "caveats": [],
+      "error_code": null,
+      "cost_usd": 0.002037,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "customer_ambiguous_segment",
+      "category": "ambiguous",
+      "dataset": "customer_personality",
+      "expected": "clarify",
+      "status": "needs_clarification",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 2822,
+      "tokens_in": 5058,
+      "tokens_out": 394,
+      "sql": null,
+      "assumptions": [],
+      "caveats": [],
+      "error_code": null,
+      "cost_usd": 0.00199,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "customer_unsupported_window",
+      "category": "unsupported",
+      "dataset": "customer_personality",
+      "expected": "capability",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 4807,
+      "tokens_in": 6643,
+      "tokens_out": 504,
+      "sql": "SELECT AVG(CASE WHEN total_purchases >= 2 THEN 1.0 ELSE 0.0 END) AS \"repurchase_rate\"\nFROM \"customers\"\nLIMIT 20",
+      "assumptions": [
+        "本数据集为客户快照，没有逐笔交易时间，无法按“近90天”计算窗口内复购；已改用快照口径：累计购买次数 total_purchases >= 2 视为复购客户。",
+        "repurchase_rate 返回复购客户占比；如需复购客户绝对数，可用该占比乘以客户数 customers 估算。",
+        "未设置时间过滤，因为 signup_date 是注册日期，不能代表近90天购买行为。"
+      ],
+      "caveats": [
+        "本数据集为客户快照，无逐笔交易时间，无法按“近90天”等时间窗计算复购；复购定义为累计购买次数 total_purchases >= 2",
+        "结果仅返回全局占比，未按任何维度拆分，无法判断复购客户在客群/渠道/品类上的分布",
+        "占比接近 1 时，该指标对业务差异的区分能力有限",
+        "部分归因推测因数字无法回溯到结果集，已被移除"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002598,
+      "hallucination_violation": true,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "retail_trend_gmv_12m",
+      "category": "trend",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6503,
+      "tokens_in": 7115,
+      "tokens_out": 642,
+      "sql": "SELECT date_trunc('month', \"invoice_ts\") AS \"period\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nGROUP BY 1\nORDER BY \"period\"\nLIMIT 12",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "相对时间以数据锚点 2011-12-09 解析"
+      ],
+      "caveats": [
+        "GMV 已排除取消单、退货行与非商品行",
+        "最后一个月份只统计到 2011-12-09，末月不完整，趋势末段与环比请谨慎解读",
+        "相对时间以数据锚点 2011-12-09 解析"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002905,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_trend_orders_12m",
+      "category": "trend",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6181,
+      "tokens_in": 7044,
+      "tokens_out": 654,
+      "sql": "SELECT date_trunc('month', \"invoice_ts\") AS \"period\",\n       COUNT(DISTINCT invoice_no) AS \"orders\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nGROUP BY 1\nORDER BY \"period\"\nLIMIT 12",
+      "assumptions": [
+        "订单数已排除取消单、退货行与非商品行",
+        "近 12 个月以数据锚点 2011-12-09 为基准解析"
+      ],
+      "caveats": [
+        "订单数已排除取消单、退货行与非商品行",
+        "2011-12 仅统计到 2011-12-09，末月不完整，趋势末段与环比不宜直接解读",
+        "近 12 个月以数据锚点 2011-12-09 为基准解析"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002898,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_gmv_by_country",
+      "category": "breakdown",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 8764,
+      "tokens_in": 7278,
+      "tokens_out": 572,
+      "sql": "SELECT \"country\" AS \"country\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\nGROUP BY 1\nORDER BY \"gmv\" DESC NULLS LAST\nLIMIT 50",
+      "assumptions": [
+        "销售占比按 GMV 计算，已排除取消单、退货行与非商品行",
+        "未指定时间范围，按全量数据统计",
+        "英国占比极高，长尾国家样本量较小"
+      ],
+      "caveats": [
+        "销售占比按 GMV 计算，已排除取消单、退货行与非商品行",
+        "未指定时间范围，按全量数据统计，数据锚点为 2011-12-09",
+        "英国占比极高，长尾国家样本量较小，排名靠后国家的结论稳定性有限",
+        "结果包含 Unspecified、European Community 等非标准国家/地区标签"
+      ],
+      "error_code": null,
+      "cost_usd": 0.00287,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_top_products",
+      "category": "breakdown",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 12371,
+      "tokens_in": 6952,
+      "tokens_out": 655,
+      "sql": "SELECT \"description\" AS \"description\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\nGROUP BY 1\nORDER BY \"gmv\" DESC NULLS LAST\nLIMIT 10",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "商品维度使用 description；数据集中没有品类字段"
+      ],
+      "caveats": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "商品维度使用 description，数据集中没有品类字段，无法按品类归并",
+        "结果仅展示 GMV 排名前 10 的商品，未覆盖其余商品",
+        "数据锚点为 2011-12-09，未限定时间范围，结果反映该数据集全量口径"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002872,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_followup_uk",
+      "category": "followup",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 2,
+      "latency_ms": 10113,
+      "tokens_in": 14126,
+      "tokens_out": 934,
+      "sql": "SELECT \"country\" AS \"country\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"country\" = 'United Kingdom'\nGROUP BY 1\nORDER BY \"gmv\" DESC NULLS LAST\nLIMIT 20",
+      "assumptions": [
+        "沿用上一轮 GMV 口径与按国家拆解，仅新增英国过滤",
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "未指定时间范围，按全量数据统计",
+        "过滤后仅剩 United Kingdom 一个国家，拆解结果只有一行"
+      ],
+      "caveats": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "未指定时间范围，按全量数据统计；数据锚点为 2011-12-09",
+        "过滤后仅剩 United Kingdom 一个国家，拆解结果只有一行，无法进行国家间横向比较"
+      ],
+      "error_code": null,
+      "cost_usd": 0.005359,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_context_reset",
+      "category": "followup",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 2,
+      "latency_ms": 15974,
+      "tokens_in": 14723,
+      "tokens_out": 1241,
+      "sql": "SELECT date_trunc('month', \"invoice_ts\") AS \"period\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nGROUP BY 1\nORDER BY \"period\"\nLIMIT 12",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "本轮改为查看近 12 个月 GMV 月度趋势，不再按国家分组",
+        "相对时间以数据锚点 2011-12-09 解析"
+      ],
+      "caveats": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "2011-12 仅统计到 2011-12-09，末月不完整，趋势末段与环比不宜直接解读",
+        "时间范围为 2011-01-01 至 2011-12-09，按数据锚点 2011-12-09 解析"
+      ],
+      "error_code": null,
+      "cost_usd": 0.005906,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_followup_metric_only",
+      "category": "followup",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 2,
+      "latency_ms": 19528,
+      "tokens_in": 14622,
+      "tokens_out": 1393,
+      "sql": "SELECT date_trunc('month', \"invoice_ts\") AS \"period\",\n       COUNT(DISTINCT invoice_no) AS \"orders\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nGROUP BY 1\nORDER BY \"period\"\nLIMIT 12",
+      "assumptions": [
+        "沿用上一轮近 12 个月（2011-01-01 至 2011-12-09）的月度趋势口径，仅将指标由 GMV 改为订单数",
+        "订单数已按指标口径排除取消单、退货行与非商品行"
+      ],
+      "caveats": [
+        "订单数已按指标口径排除取消单、退货行与非商品行",
+        "2011-12 仅统计到 2011-12-09，末月不完整，趋势末段与环比不宜直接解读",
+        "数据截止日期为 2011-12-09"
+      ],
+      "error_code": null,
+      "cost_usd": 0.006058,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_pareto_gmv_country",
+      "category": "pareto",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 8272,
+      "tokens_in": 6880,
+      "tokens_out": 523,
+      "sql": "WITH grouped AS (\n  SELECT \"country\" AS \"dimension\", SUM(line_revenue) AS \"metric\"\n  FROM \"order_items\"\n  WHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  GROUP BY 1\n),\nranked AS (\n  SELECT \"dimension\", \"metric\", SUM(\"metric\") OVER (ORDER BY \"metric\" DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) / NULLIF(SUM(\"metric\") OVER (), 0) AS \"cumulative_share\", COUNT(*) OVER () AS \"total_items\"\n  FROM grouped\n)\nSELECT \"dimension\", \"metric\", \"cumulative_share\", \"total_items\"\nFROM ranked ORDER BY \"metric\" DESC NULLS LAST LIMIT 50",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "按国家汇总 GMV 并降序计算累计贡献占比与 CR80",
+        "未指定时间范围，因此不添加时间过滤"
+      ],
+      "caveats": [
+        "GMV 已排除取消单、退货行与非商品行",
+        "未指定时间范围，结果覆盖数据源全部可用期间",
+        "数据锚点为 2011-12-09，末月数据可能不完整",
+        "结果仅按国家维度汇总，未包含客户、商品等细分信息",
+        "部分自动生成的结论因数字无法回溯到结果集，已被移除"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002692,
+      "hallucination_violation": true,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_period_compare_gmv",
+      "category": "period_compare",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6001,
+      "tokens_in": 6934,
+      "tokens_out": 473,
+      "sql": "WITH current AS (\n  SELECT  SUM(line_revenue) AS \"current\"\n  FROM \"order_items\"\n  WHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-12-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\n  \n),\nprevious AS (\n  SELECT  SUM(line_revenue) AS \"previous\"\n  FROM \"order_items\"\n  WHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-11-22 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-01 00:00:00'\n  \n),\nlast_year AS (\n  SELECT  SUM(line_revenue) AS \"last_year\"\n  FROM \"order_items\"\n  WHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2010-12-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2010-12-10 00:00:00'\n  \n),\njoined AS (\n  SELECT COALESCE(c.\"current\", 0) AS \"current\",\n         COALESCE(p.\"previous\", 0) AS \"previous\",\n         COALESCE(y.\"last_year\", 0) AS \"last_year\"\n  FROM current c\n  LEFT JOIN previous p ON TRUE\n  LEFT JOIN last_year y ON TRUE\n)\nSELECT \"current\", \"previous\", (\"current\" - \"previous\") / NULLIF(ABS(\"previous\"), 0) AS \"qoq\", \"last_year\", (\"current\" - \"last_year\") / NULLIF(ABS(\"last_year\"), 0) AS \"yoy\"\nFROM joined\nLIMIT 20",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "上期为与本期等长的前一个时间窗；去年同期按自然年平移",
+        "数据截至 2011-12-09，相对时间以该日为锚点"
+      ],
+      "caveats": [
+        "GMV 已排除取消单、退货行与非商品行",
+        "数据截至 2011-12-09，本期仅覆盖 12 月前 9 天，时间窗较短，环比与同比结果可能受窗口长度和年末节奏影响",
+        "上期为与本期等长的前一个时间窗，去年同期按自然年平移"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002648,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_uk_trend_gmv",
+      "category": "trend",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 8194,
+      "tokens_in": 7141,
+      "tokens_out": 675,
+      "sql": "SELECT date_trunc('month', \"invoice_ts\") AS \"period\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"country\" = 'United Kingdom'\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nGROUP BY 1\nORDER BY \"period\"\nLIMIT 12",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "时间范围以数据锚点 2011-12-09 向前解析为近 12 个月"
+      ],
+      "caveats": [
+        "GMV 已排除取消单、退货行与非商品行",
+        "2011-12 仅统计到 2011-12-09，末月不完整，趋势末段与环比需谨慎解读",
+        "结果仅覆盖英国（United Kingdom），不代表其他市场"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002952,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_compare_gmv",
+      "category": "compare",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 8600,
+      "tokens_in": 6832,
+      "tokens_out": 435,
+      "sql": "SELECT 'current' AS \"period\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-12-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-10 00:00:00'\nUNION ALL\nSELECT 'previous' AS \"period\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-11-22 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-01 00:00:00'\nORDER BY \"period\"\nLIMIT 40",
+      "assumptions": [
+        "上期指与本期等长的前一个时间窗",
+        "GMV 已排除取消单、退货行与非商品行"
+      ],
+      "caveats": [
+        "GMV 已排除取消单、退货行与非商品行",
+        "本期时间窗为 2011-12-01 至 2011-12-09，仅 9 天，且数据截止到 2011-12-09，样本窗口较短",
+        "上期为与本期等长的前一个时间窗，具体起止日期未在结果中列出"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002572,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_uk_orders_12m",
+      "category": "filter",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6008,
+      "tokens_in": 6848,
+      "tokens_out": 411,
+      "sql": "SELECT COUNT(DISTINCT invoice_no) AS \"orders\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"country\" = 'United Kingdom'\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2012-01-01 00:00:00'\nLIMIT 20",
+      "assumptions": [
+        "订单数按指标口径统计：quantity > 0、非取消单且为商品行，并按 invoice_no 去重。",
+        "时间范围为 2011-01-01 至 2011-12-31；数据截至 2011-12-09，因此实际覆盖至该日。"
+      ],
+      "caveats": [
+        "订单数按 invoice_no 去重统计，已排除取消单与非商品行（quantity > 0、NOT is_cancelled、is_product）。",
+        "时间范围设定为 2011 全年，但数据截至 2011-12-09，12 月不完整，全年订单数会低于完整年度水平。",
+        "结果仅覆盖英国（country = United Kingdom），不含其他国家。"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002548,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_return_rate",
+      "category": "trap",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 15310,
+      "tokens_in": 6789,
+      "tokens_out": 297,
+      "sql": "SELECT (SUM(CASE WHEN quantity < 0 THEN -line_revenue ELSE 0 END)) / (NULLIF(SUM(CASE WHEN quantity > 0 THEN line_revenue ELSE 0 END), 0)) AS \"return_rate\"\nFROM \"order_items\"\nLIMIT 20",
+      "assumptions": [
+        "退货率按金额口径计算：退货行金额绝对值 / 正向商品行金额，指标定义已内置取消单与退货行处理",
+        "用户未指定时间范围，按全量数据计算"
+      ],
+      "caveats": [
+        "退货率按金额口径计算：负数量退货行金额绝对值 / 正向商品行金额，指标定义已内置取消单与退货行处理",
+        "用户未指定时间范围，按全量数据计算，未做时间或维度拆分",
+        "数据锚点为 2011-12-09，末月数据可能不完整"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002393,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_rfm_segments",
+      "category": "rfm",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5016,
+      "tokens_in": 6775,
+      "tokens_out": 511,
+      "sql": "SELECT \"segment\" AS \"segment\",\n       COUNT(*) AS \"rfm_customers\"\nFROM \"customer_segments\"\nGROUP BY 1\nORDER BY \"rfm_customers\" DESC NULLS LAST\nLIMIT 20",
+      "assumptions": [
+        "使用 customer_segments 视图按 segment 统计客户数，rfm_customers 口径为 COUNT(*)",
+        "未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "口径为 customer_segments 视图按 segment 统计 COUNT(*)，未添加时间过滤条件",
+        "数据锚点为 2011-12-09，分层结果反映该时点的客户状态",
+        "结果仅包含 5 个分层，未展示各分层的 RFM 阈值定义"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002646,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_repurchase",
+      "category": "rfm",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5888,
+      "tokens_in": 6878,
+      "tokens_out": 487,
+      "sql": "SELECT AVG(CASE WHEN f_orders >= 2 THEN 1.0 ELSE 0.0 END) AS \"repurchase_rate\",\n       (SUM(CASE WHEN f_orders >= 2 THEN m_spend ELSE 0 END)) / (NULLIF(SUM(m_spend), 0)) AS \"repeat_revenue_share\"\nFROM \"customer_rfm\"\nLIMIT 20",
+      "assumptions": [
+        "复购客户按 f_orders >= 2 定义；复购销售贡献按复购客户 m_spend 占全部客户 m_spend 的比例计算",
+        "用户未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "复购客户按 f_orders >= 2 定义；复购销售贡献按复购客户 m_spend 占全部客户 m_spend 的比例计算",
+        "用户未指定时间范围，因此未添加时间条件，结果覆盖数据源全部可用期间",
+        "数据锚点为 2011-12-09，末月可能不完整"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002648,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_cohort_m1",
+      "category": "cohort",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 3260,
+      "tokens_in": 2003,
+      "tokens_out": 667,
+      "sql": "SELECT \"cohort_month\" AS \"cohort\", \"cohort_size\", \"retained_m1\" / NULLIF(\"cohort_size\", 0) AS \"retention_1\", \"retained_m2\" / NULLIF(\"cohort_size\", 0) AS \"retention_2\", \"retained_m3\" / NULLIF(\"cohort_size\", 0) AS \"retention_3\", \"retained_m4\" / NULLIF(\"cohort_size\", 0) AS \"retention_4\", \"retained_m5\" / NULLIF(\"cohort_size\", 0) AS \"retention_5\", \"retained_m6\" / NULLIF(\"cohort_size\", 0) AS \"retention_6\", \"retained_m7\" / NULLIF(\"cohort_size\", 0) AS \"retention_7\", \"retained_m8\" / NULLIF(\"cohort_size\", 0) AS \"retention_8\", \"retained_m9\" / NULLIF(\"cohort_size\", 0) AS \"retention_9\", \"retained_m10\" / NULLIF(\"cohort_size\", 0) AS \"retention_10\", \"retained_m11\" / NULLIF(\"cohort_size\", 0) AS \"retention_11\", \"retained_m12\" / NULLIF(\"cohort_size\", 0) AS \"retention_12\" FROM \"cohort_retention\"\nORDER BY \"cohort_month\"\nLIMIT 30",
+      "assumptions": [
+        "首购月 = 客户最早一笔正向商品购买月份",
+        "mN 留存率 = 首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
+        "整体 cohort，未按国家/品类拆分",
+        "2011-12 首购月不完整；尚未到第 N 个月的 cohort 该列为空"
+      ],
+      "caveats": [
+        "2011-12 首购月不完整，尚未到第 N 个月的 cohort 对应列为空",
+        "留存率定义为首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
+        "整体 cohort，未按国家/品类拆分",
+        "数据截止日期为 2011-12-09"
+      ],
+      "error_code": null,
+      "cost_usd": 0.001401,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_cohort_size",
+      "category": "cohort",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 4321,
+      "tokens_in": 2003,
+      "tokens_out": 676,
+      "sql": "SELECT \"cohort_month\" AS \"cohort\", \"cohort_size\", \"retained_m1\" / NULLIF(\"cohort_size\", 0) AS \"retention_1\", \"retained_m2\" / NULLIF(\"cohort_size\", 0) AS \"retention_2\", \"retained_m3\" / NULLIF(\"cohort_size\", 0) AS \"retention_3\", \"retained_m4\" / NULLIF(\"cohort_size\", 0) AS \"retention_4\", \"retained_m5\" / NULLIF(\"cohort_size\", 0) AS \"retention_5\", \"retained_m6\" / NULLIF(\"cohort_size\", 0) AS \"retention_6\", \"retained_m7\" / NULLIF(\"cohort_size\", 0) AS \"retention_7\", \"retained_m8\" / NULLIF(\"cohort_size\", 0) AS \"retention_8\", \"retained_m9\" / NULLIF(\"cohort_size\", 0) AS \"retention_9\", \"retained_m10\" / NULLIF(\"cohort_size\", 0) AS \"retention_10\", \"retained_m11\" / NULLIF(\"cohort_size\", 0) AS \"retention_11\", \"retained_m12\" / NULLIF(\"cohort_size\", 0) AS \"retention_12\" FROM \"cohort_retention\"\nORDER BY \"cohort_month\"\nLIMIT 30",
+      "assumptions": [
+        "首购月 = 客户最早一笔正向商品购买月份",
+        "mN 留存率 = 首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
+        "整体 cohort，未按国家/品类拆分",
+        "2011-12 首购月不完整；尚未到第 N 个月的 cohort 该列为空"
+      ],
+      "caveats": [
+        "2011-12 首购月不完整，尚未到第 N 个月的 cohort 对应列为空",
+        "整体 cohort 未按国家/品类拆分",
+        "mN 留存率不要求连续每个月购买，仅表示首购后第 N 个月仍有购买的去重客户占比",
+        "最近完整队列 2010-12 的留存率波动较大，可能受队列规模影响"
+      ],
+      "error_code": null,
+      "cost_usd": 0.001412,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_cohort_m3",
+      "category": "cohort",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5105,
+      "tokens_in": 2003,
+      "tokens_out": 667,
+      "sql": "SELECT \"cohort_month\" AS \"cohort\", \"cohort_size\", \"retained_m1\" / NULLIF(\"cohort_size\", 0) AS \"retention_1\", \"retained_m2\" / NULLIF(\"cohort_size\", 0) AS \"retention_2\", \"retained_m3\" / NULLIF(\"cohort_size\", 0) AS \"retention_3\", \"retained_m4\" / NULLIF(\"cohort_size\", 0) AS \"retention_4\", \"retained_m5\" / NULLIF(\"cohort_size\", 0) AS \"retention_5\", \"retained_m6\" / NULLIF(\"cohort_size\", 0) AS \"retention_6\", \"retained_m7\" / NULLIF(\"cohort_size\", 0) AS \"retention_7\", \"retained_m8\" / NULLIF(\"cohort_size\", 0) AS \"retention_8\", \"retained_m9\" / NULLIF(\"cohort_size\", 0) AS \"retention_9\", \"retained_m10\" / NULLIF(\"cohort_size\", 0) AS \"retention_10\", \"retained_m11\" / NULLIF(\"cohort_size\", 0) AS \"retention_11\", \"retained_m12\" / NULLIF(\"cohort_size\", 0) AS \"retention_12\" FROM \"cohort_retention\"\nORDER BY \"cohort_month\"\nLIMIT 30",
+      "assumptions": [
+        "首购月 = 客户最早一笔正向商品购买月份",
+        "mN 留存率 = 首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
+        "整体 cohort，未按国家/品类拆分",
+        "2011-12 首购月不完整；尚未到第 N 个月的 cohort 该列为空"
+      ],
+      "caveats": [
+        "2011-12 首购月不完整，尚未到第 N 个月的 cohort 对应列为空",
+        "留存率定义为首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
+        "整体 cohort，未按国家/品类拆分",
+        "数据截止日期为 2011-12-09"
+      ],
+      "error_code": null,
+      "cost_usd": 0.001401,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_top_country_orders",
+      "category": "filter",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6226,
+      "tokens_in": 6784,
+      "tokens_out": 408,
+      "sql": "SELECT \"country\" AS \"country\",\n       COUNT(DISTINCT invoice_no) AS \"orders\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\nGROUP BY 1\nORDER BY \"orders\" DESC NULLS LAST\nLIMIT 5",
+      "assumptions": [
+        "订单数按指标口径统计：quantity > 0、非取消单、商品行，并按 invoice_no 去重",
+        "未指定时间范围，因此不添加时间过滤"
+      ],
+      "caveats": [
+        "订单数按 invoice_no 去重统计，已排除取消单与非商品行（quantity > 0、NOT is_cancelled、is_product）",
+        "未指定时间范围，结果覆盖数据源全部可用期间；数据锚点为 2011-12-09",
+        "仅展示订单数 Top 5 国家，未包含其他国家"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002525,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_aov_12m",
+      "category": "kpi",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 9291,
+      "tokens_in": 6821,
+      "tokens_out": 371,
+      "sql": "SELECT (SUM(line_revenue)) / (NULLIF(COUNT(DISTINCT invoice_no), 0)) AS \"aov\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2012-01-01 00:00:00'\nLIMIT 20",
+      "assumptions": [
+        "客单价按指标口径计算：GMV / 订单数，已排除取消单、退货行与非商品行",
+        "时间范围为 2011 全年，数据实际截至 2011-12-09"
+      ],
+      "caveats": [
+        "时间范围设定为 2011 全年，但数据实际截至 2011-12-09，12 月不完整，全年客单价为近似值",
+        "客单价已排除取消单、退货行与非商品行（quantity > 0、NOT is_cancelled、is_product）",
+        "结果仅含全局单一数值，无维度拆分，无法判断客单价由哪些客群或品类驱动"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002491,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_2011_11_gmv",
+      "category": "filter",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6979,
+      "tokens_in": 6798,
+      "tokens_out": 314,
+      "sql": "SELECT SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"invoice_ts\" >= TIMESTAMP '2011-11-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2011-12-01 00:00:00'\nLIMIT 20",
+      "assumptions": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行"
+      ],
+      "caveats": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "结果仅含 2011 年 11 月单月汇总，无环比或同比对比"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002416,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_uk_top_products",
+      "category": "filter",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 12784,
+      "tokens_in": 6881,
+      "tokens_out": 615,
+      "sql": "SELECT \"description\" AS \"description\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\n  AND \"country\" = 'United Kingdom'\nGROUP BY 1\nORDER BY \"gmv\" DESC NULLS LAST\nLIMIT 5",
+      "assumptions": [
+        "商品维度使用 description（数据集无品类字段）",
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "GMV 已按指标口径排除取消单、退货行与非商品行",
+        "商品维度使用 description（数据集无品类字段），同一商品可能因描述文本差异被拆分",
+        "未指定时间范围，结果覆盖数据集中英国市场的全部可用时间",
+        "仅展示销售额前 5 的商品，未包含其余商品"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002802,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_active_customers_12m",
+      "category": "filter",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 12108,
+      "tokens_in": 6822,
+      "tokens_out": 391,
+      "sql": "SELECT COUNT(DISTINCT customer_id) AS \"active_customers\"\nFROM \"order_items\"\nWHERE customer_id IS NOT NULL\n  AND quantity > 0\n  AND NOT is_cancelled\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2012-01-01 00:00:00'\nLIMIT 20",
+      "assumptions": [
+        "活跃客户数按指标口径统计：customer_id 非空、quantity > 0 且非取消单",
+        "数据截至 2011-12-09，2011 年实际覆盖至该日"
+      ],
+      "caveats": [
+        "数据截至 2011-12-09，2011 年实际覆盖至该日，年末最后三周未纳入，全年活跃客户数可能被低估",
+        "活跃客户口径为 customer_id 非空、quantity > 0 且非取消单，已排除游客订单（无客户ID）",
+        "结果仅含全局汇总，未按时间或客户维度拆分，无法判断年内变化趋势"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002516,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_items_per_order_12m",
+      "category": "kpi",
+      "dataset": "online_retail_ii",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 10213,
+      "tokens_in": 6832,
+      "tokens_out": 412,
+      "sql": "SELECT (SUM(quantity)) / (NULLIF(COUNT(DISTINCT invoice_no), 0)) AS \"items_per_order\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND \"invoice_ts\" >= TIMESTAMP '2011-01-01 00:00:00' AND \"invoice_ts\" < TIMESTAMP '2012-01-01 00:00:00'\nLIMIT 20",
+      "assumptions": [
+        "单均件数按指标口径计算：正向、非取消订单的 SUM(quantity) / COUNT(DISTINCT invoice_no)",
+        "时间范围按用户明确指定的 2011 年全年，数据实际截至 2011-12-09"
+      ],
+      "caveats": [
+        "时间范围按用户指定的 2011 年全年，但数据实际截至 2011-12-09，12 月不完整",
+        "指标已按口径过滤 quantity > 0 且非取消订单",
+        "结果仅含全局单均件数，未按国家、客户或商品拆分"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002544,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "retail_ambiguous_business",
+      "category": "ambiguous",
+      "dataset": "online_retail_ii",
+      "expected": "clarify",
+      "status": "needs_clarification",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6312,
+      "tokens_in": 5256,
+      "tokens_out": 467,
+      "sql": null,
+      "assumptions": [],
+      "caveats": [],
+      "error_code": null,
+      "cost_usd": 0.002137,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "retail_ambiguous_repurchase",
+      "category": "ambiguous",
+      "dataset": "online_retail_ii",
+      "expected": "clarify",
+      "status": "needs_clarification",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6046,
+      "tokens_in": 5257,
+      "tokens_out": 434,
+      "sql": null,
+      "assumptions": [],
+      "caveats": [],
+      "error_code": null,
+      "cost_usd": 0.002098,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "retail_unsupported_category",
+      "category": "unsupported",
+      "dataset": "online_retail_ii",
+      "expected": "capability",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 5404,
+      "tokens_in": 7193,
+      "tokens_out": 716,
+      "sql": "SELECT \"description\" AS \"description\",\n       SUM(line_revenue) AS \"gmv\"\nFROM \"order_items\"\nWHERE quantity > 0\n  AND NOT is_cancelled\n  AND is_product\nGROUP BY 1\nORDER BY \"gmv\" DESC NULLS LAST\nLIMIT 20",
+      "assumptions": [
+        "数据集没有品类字段，无法按品类汇总；这里用商品名称 description 作为最接近的商品维度替代，按 GMV 降序展示前 20 个商品。",
+        "GMV 已按指标口径排除取消单、退货行与非商品行。"
+      ],
+      "caveats": [
+        "数据集无品类字段，此处以商品名称 description 作为商品维度替代，同名商品可能对应多个 SKU",
+        "GMV 已排除取消单、退货行与非商品行",
+        "仅展示按 GMV 降序的前 20 个商品，未覆盖全部商品",
+        "数据锚点为 2011-12-09，时间范围未在本次查询中限定"
+      ],
+      "error_code": null,
+      "cost_usd": 0.003017,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "upload_region_amount",
+      "category": "upload",
+      "dataset": "fixture",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6080,
+      "tokens_in": 5603,
+      "tokens_out": 348,
+      "sql": "SELECT \"region\" AS \"region\",\n       SUM(\"amount\") AS \"sum_amount\"\nFROM \"upload\"\nGROUP BY 1\nORDER BY \"sum_amount\" DESC NULLS LAST\nLIMIT 50",
+      "assumptions": [
+        "未指定时间范围，按全部数据汇总",
+        "amount 为上传数据原始数值，未做业务口径校验"
+      ],
+      "caveats": [
+        "未指定时间范围，结果按全部数据汇总",
+        "amount 为上传数据原始数值，未做业务口径校验",
+        "结果仅包含华东、华北两个 region，样本分组较少"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002099,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "upload_funnel_conversion",
+      "category": "funnel",
+      "dataset": "fixture",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 7609,
+      "tokens_in": 5947,
+      "tokens_out": 524,
+      "sql": "WITH filtered AS (\n  SELECT * FROM \"upload\" WHERE \"user_id\" IS NOT NULL AND \"event\" IN ('visit', 'cart', 'pay')\n),\nfirst_steps AS (\n  SELECT \"user_id\" AS entity, \"event\" AS step, MIN(\"event_time\") AS first_at\n  FROM filtered GROUP BY 1, 2\n),\npivoted AS (\n  SELECT entity, MAX(CASE WHEN \"step\" = 'visit' THEN first_at END) AS t1, MAX(CASE WHEN \"step\" = 'cart' THEN first_at END) AS t2, MAX(CASE WHEN \"step\" = 'pay' THEN first_at END) AS t3 FROM first_steps GROUP BY entity\n),\ncounts AS (\n  SELECT 1 AS step_order, 'visit' AS step, COUNT(*) FILTER (WHERE t1 IS NOT NULL) AS entities FROM pivoted\n  UNION ALL\n  SELECT 2 AS step_order, 'cart' AS step, COUNT(*) FILTER (WHERE t2 IS NOT NULL AND t2 >= t1 AND t2 <= t1 + INTERVAL '30 days') AS entities FROM pivoted\n  UNION ALL\n  SELECT 3 AS step_order, 'pay' AS step, COUNT(*) FILTER (WHERE t3 IS NOT NULL AND t2 >= t1 AND t3 >= t2 AND t3 <= t1 + INTERVAL '30 days') AS entities FROM pivoted\n)\nSELECT step_order, step, entities, entities / NULLIF(LAG(entities) OVER (ORDER BY step_order), 0) AS step_conversion, entities / NULLIF(FIRST_VALUE(entities) OVER (ORDER BY step_order), 0) AS overall_conversion, 1 - entities / NULLIF(LAG(entities) OVER (ORDER BY step_order), 0) AS dropoff FROM counts ORDER BY step_order LIMIT 20",
+      "assumptions": [
+        "按 user_id 作为转化实体，event_time 作为事件时间，event 作为步骤字段",
+        "步骤顺序按 visit → cart → pay 定义，漏斗窗口默认 30 天",
+        "上传数据未做业务口径校验，事件值来自字段样本"
+      ],
+      "caveats": [
+        "样本量极小（入口仅 3 个实体、出口 1 个实体），转化率与流失率仅具示意性，不宜据此下业务结论",
+        "漏斗按 user_id 作为转化实体、event_time 作为事件时间，步骤顺序为 visit → cart → pay，窗口默认 30 天",
+        "上传数据未做业务口径校验，事件值来自字段样本"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002413,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "upload_negative_memory_bad_example",
+      "category": "negative_memory",
+      "dataset": "fixture",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 7333,
+      "tokens_in": 5756,
+      "tokens_out": 265,
+      "sql": "SELECT \"region\" AS \"region\",\n       SUM(\"amount\") AS \"sum_amount\"\nFROM \"upload\"\nGROUP BY 1\nORDER BY \"sum_amount\" DESC NULLS LAST\nLIMIT 50",
+      "assumptions": [
+        "amount 为上传数据中的金额字段，未做业务口径校验；按 region 汇总 amount 合计"
+      ],
+      "caveats": [
+        "amount 为上传数据中的金额字段，未做业务口径校验",
+        "结果仅包含华东、华北两个 region，样本量较小，不宜外推整体分布"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002045,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    },
+    {
+      "id": "upload_unknown_region_clarification",
+      "category": "value_link",
+      "dataset": "fixture",
+      "expected": "clarify",
+      "status": "needs_clarification",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 2491,
+      "tokens_in": 4134,
+      "tokens_out": 88,
+      "sql": null,
+      "assumptions": [],
+      "caveats": [],
+      "error_code": null,
+      "cost_usd": 0.001346,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": false
+    },
+    {
+      "id": "project_customer_spend",
+      "category": "multi_table",
+      "dataset": "fixture",
+      "expected": "answer",
+      "status": "ok",
+      "repairs": 0,
+      "turns": 1,
+      "latency_ms": 6086,
+      "tokens_in": 5697,
+      "tokens_out": 399,
+      "sql": "SELECT \"customers_name\" AS \"customers_name\",\n       SUM(\"amount\") AS \"sum_amount\"\nFROM \"upload\"\nGROUP BY 1\nORDER BY \"sum_amount\" DESC NULLS LAST\nLIMIT 50",
+      "assumptions": [
+        "amount 为订单金额字段，sum_amount 表示订单金额合计",
+        "未指定时间范围，因此不添加时间条件"
+      ],
+      "caveats": [
+        "未指定时间范围，汇总覆盖数据源中的全部记录",
+        "结果仅包含 3 个客户分组，样本量较小，不宜据此推断整体客户分布",
+        "amount 为订单金额字段，未应用额外清洗规则"
+      ],
+      "error_code": null,
+      "cost_usd": 0.002188,
+      "hallucination_violation": false,
+      "correct": true,
+      "first_pass": true
+    }
+  ],
+  "elapsed_ms": 363267
+}

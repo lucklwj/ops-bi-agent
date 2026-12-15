@@ -10,6 +10,7 @@ import {
   listPlannerNotes,
   rejectExample,
   rejectPlannerNote,
+  updatePlannerNote,
 } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
 import type { ExampleItem, PlannerNoteItem } from "@/lib/api/types";
@@ -57,6 +58,21 @@ export function ExamplesDialog({
     try {
       if (action === "approve") await approveExample(id);
       else await rejectExample(id);
+      await reload();
+    } catch (err) {
+      setError(normalizeError(err).userMessage);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function editNote(item: PlannerNoteItem) {
+    const note = window.prompt("编辑提醒说明（审核人可见）", item.note ?? "");
+    if (note === null) return;
+    setBusy(true);
+    setError("");
+    try {
+      await updatePlannerNote(item.note_id, note);
       await reload();
     } catch (err) {
       setError(normalizeError(err).userMessage);
@@ -140,6 +156,11 @@ export function ExamplesDialog({
                     <p className="text-[12.5px] font-semibold">{item.question}</p>
                     <p className="mt-0.5 text-[11.5px] text-faint">
                       {item.reason === "feedback_down" ? "低分反馈" : item.reason === "repaired" ? "自动修复" : item.reason}
+                      {item.spec_role === "bad_example"
+                        ? " · 反面示例（禁止照抄）"
+                        : item.spec_role === "repaired_spec"
+                          ? " · 修正参考"
+                          : ""}
                       {item.error_code ? ` · ${item.error_code}` : ""}
                       {" · "}
                       {item.status === "pending" ? "待审核" : item.status === "approved" ? "已启用" : "已拒绝"}
@@ -147,7 +168,13 @@ export function ExamplesDialog({
                     {item.error_message ? (
                       <p className="mt-1 text-[11.5px] text-muted">{item.error_message}</p>
                     ) : null}
+                    {item.note ? (
+                      <p className="mt-1 text-[11.5px] text-muted">说明：{item.note}</p>
+                    ) : null}
                   </div>
+                  <Button variant="ghost" disabled={busy} onClick={() => void editNote(item)}>
+                    编辑说明
+                  </Button>
                   {item.status !== "approved" ? (
                     <Button variant="ghost" disabled={busy} onClick={() => void changeNoteStatus(item.note_id, "approve")}>
                       批准提醒

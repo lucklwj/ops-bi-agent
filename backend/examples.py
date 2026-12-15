@@ -108,7 +108,10 @@ def retrieve_planner_notes(
             "reason": item.get("reason"),
             "error_code": item.get("error_code"),
             "error_message": item.get("error_message"),
-            "spec": item.get("spec"),
+            # A down-vote note contains the *bad* plan.  Keep it as an anti-
+            # example, never as a corrected spec for the model to copy.
+            "spec_role": item.get("spec_role"),
+            "spec": None if item.get("spec_role") == "bad_example" else item.get("spec"),
             "note": item.get("note"),
         }
         for _, _, item in scored[: max(1, min(limit, 3))]

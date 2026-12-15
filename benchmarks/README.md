@@ -26,14 +26,15 @@ SQL**, not SQL text similarity.
 
 ## Corpus
 
-- `golden/online_retail_ii.yaml` — 25 cases.
+- `golden/online_retail_ii.yaml` — 27 cases.
 - `golden/customer_personality.yaml` — 15 cases.
-- `golden/upload_fixtures.yaml` — 4 cases (upload, funnel, Value Linking
-  clarification, multi-table project).
-- **Total: 44** cases covering trend, compare, filter, breakdown, cohort, Pareto
-  CR80, standard period comparison, multi-turn follow-up, upload, funnel,
-  multi-table, Value Linking clarification, RFM, metric/capability traps,
-  ambiguous clarification, and capability gaps.
+- `golden/upload_fixtures.yaml` — 5 cases (upload, funnel, negative-memory
+  bad-example, Value Linking clarification, multi-table project).
+- **Total: 47** cases covering trend, compare, filter, breakdown, cohort, Pareto
+  CR80, standard period comparison, multi-turn follow-up (including reset and
+  omitted-metric follow-up), upload, funnel, negative memory, multi-table, Value
+  Linking clarification, RFM, metric/capability traps, ambiguous clarification,
+  and capability gaps.
 - All cases use the built-in datasets. Customer uploaded data is never used by
   this benchmark.
 - Reference SQL is reviewed as code and is not generated from the planner's
@@ -68,33 +69,35 @@ Rules for live runs:
 ## Latest recorded live run
 
 Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
-`planner v12` / `insight v7` / `report v3`:
+`planner v13` / `insight v8` / `report v3`:
 
 | Metric | Result |
 |---|---:|
-| Cases | 44 (37 answerable, 2 capability, 5 ambiguous/value-link) |
-| First-pass accuracy | **100.0%** (37/37) |
-| Final accuracy | **100.0%** (37/37) |
+| Cases | 47 (40 answerable, 2 capability, 5 ambiguous/value-link) |
+| First-pass accuracy | **100.0%** (40/40) |
+| Final accuracy | **100.0%** (40/40) |
 | Self-heal rate | 0.0% (no repairs were needed) |
 | Capability-gap handling | **100.0%** (2/2) |
 | Clarification accuracy | **100.0%** (5/5) |
 | False clarification / refusal | **0.0% / 0.0%** |
-| Hallucination/grounding violation rate | **13.6%** (dropped-claim proxy) |
-| Latency p50 / p95 | **3,508 / 4,764 ms** |
-| Tokens in / out | 272,915 / 21,027 |
-| Estimated cost | **$0.1072** (~$0.00243/case) |
+| Hallucination/grounding violation rate (answerable) | **10.0%** (4/40, dropped-claim proxy) |
+| Latency p50 / p95 | **6,503 / 15,310 ms** |
+| Tokens in / out | 314,538 / 23,873 |
+| Estimated cost | **$0.1230** (~$0.00262/case) |
 
-Raw artifacts: [`results/2026-12-15-deepseek-flash-v12.json`](results/2026-12-15-deepseek-flash-v12.json)
-and its Markdown companion. The 44-case corpus includes one two-turn follow-up,
-upload/project fixtures, funnel and Value Linking clarification; turn tokens and
-latency are cumulative. The hallucination figure is a conservative proxy based
-on grounding-drop caveats, not a human adjudication of every sentence. This is
-one model run, not a population estimate; see the limitations above. A repeated
-run can move clarification behaviour, so always compare runs with the same
-prompt/model/date context.
+Raw artifacts: [`results/2026-12-15-deepseek-flash-v13.json`](results/2026-12-15-deepseek-flash-v13.json)
+and its Markdown companion. The 47-case corpus includes three two-turn
+follow-ups (including reset and omitted-metric follow-up), upload/project
+fixtures, funnel, negative-memory bad-example and Value Linking clarification;
+turn tokens and latency are cumulative. The hallucination figure is a
+conservative proxy based on grounding-drop caveats over answerable cases, not a
+human adjudication of every sentence. This is one model run, not a population
+estimate; see the limitations above. A repeated run can move clarification
+behaviour, so always compare runs with the same prompt/model/date context.
 
 Previous baseline:
-[`results/2026-12-15-deepseek-flash-v11-insight-v7.json`](results/2026-12-15-deepseek-flash-v11-insight-v7.json)
+[`results/2026-12-15-deepseek-flash-v12.json`](results/2026-12-15-deepseek-flash-v12.json)
+— planner v12, insight v7; [`results/2026-12-15-deepseek-flash-v11-insight-v7.json`](results/2026-12-15-deepseek-flash-v11-insight-v7.json)
 — planner v11, insight v7, 40 cases; [`results/2026-12-15-deepseek-flash-v11.json`](results/2026-12-15-deepseek-flash-v11.json)
 — planner v11, insight v6, 40 cases; [`results/2026-12-15-deepseek-flash.json`](results/2026-12-15-deepseek-flash.json)
 — planner v10, 39 cases; and the older
@@ -118,7 +121,7 @@ Previous baseline:
 
 ## Honest limitations
 
-- 37 answerable cases are enough to catch regressions and prompt drift, not to
+- 40 answerable cases are enough to catch regressions and prompt drift, not to
   establish a general accuracy rate.
 - Model sampling is not perfectly deterministic even at temperature 0; report
   the model name, date and prompt version with every run. A single changed

@@ -35,7 +35,7 @@ Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
 - `scripts/benchmark.py --live` 支持 `turns` 列表，同会话顺序执行并传递上一轮 spec；token 和延迟按所有轮次累计。
 - Golden 语料包含一条两轮 follow-up case（各国 GMV 对比 → 只看英国，仍按国家拆解），并在本阶段扩展到 44 题。
 - 报告输出 `false_clarification_rate`、`false_refusal_rate`；仍保留首轮/最终准确率、能力缺口、澄清准确率、延迟与成本。
-- 当前基线：44 题、37 可回答，planner v12 / insight v7，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 5/5，p50/p95 3,508/4,764 ms，估算成本 $0.1072。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v12.json`](../benchmarks/results/2026-12-15-deepseek-flash-v12.json)。
+- 当前基线：47 题、40 可回答，planner v13 / insight v8，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 5/5，p50/p95 6,503/15,310 ms，估算成本 $0.1230。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v13.json`](../benchmarks/results/2026-12-15-deepseek-flash-v13.json)。
 
 ## 5. 负向 Planner 记忆
 
@@ -48,9 +48,9 @@ Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
 ## 6. 评测 fixture 与覆盖
 
 - Benchmark 支持 `fixture.kind: upload` 和 `fixture.kind: project`，在临时会话中真实构造上传单表/多表 VIEW；`--validate` 和 `--live` 共用构造逻辑，结束后清理临时上传目录。
-- 新增 `benchmarks/golden/upload_fixtures.yaml`：上传单表 breakdown、funnel、Value Linking 未知枚举澄清、多表关联项目共 4 题。
-- 新增 `hallucination_violation_rate`：基于接地移除 caveat 的保守代理指标，不是人工逐句判定；当前 44 题基线为 13.6%。
-- 当前 live 44 题全部正确，37 可回答题 First-pass/Final 100%，clarification 5/5，false clarify/refusal 0%。
+- 新增 `benchmarks/golden/upload_fixtures.yaml`：上传单表 breakdown、funnel、负向记忆 bad-example、Value Linking 未知枚举澄清、多表关联项目共 5 题；`online_retail_ii` 另新增 reset 与省略指标追问两条多轮 case。
+- 新增 `hallucination_violation_rate`：基于接地移除 caveat 的保守代理指标，分母为可回答题而非全部题；当前 47 题基线为 4/40 = 10.0%。不是人工逐句判定。
+- 当前 live 47 题全部正确，40 可回答题 First-pass/Final 100%，clarification 5/5，false clarify/refusal 0%；多轮覆盖三条 follow-up（含 `context_policy=reset` 与无指代词省略指标追问）。
 
 ## 7. 原语洞察、值域与修复项汇总
 
@@ -67,6 +67,12 @@ Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
 - **旧适配器兼容**：原语 `write_insight` 对新关键字参数增加 `TypeError` 回退，旧测试/嵌入适配器不再额外产出“AI 洞察生成失败”提示。
 - **宽表保底列**：宽 schema 至少保留 20 列，且无字面匹配时优先保留低基数分类/步骤列（如 `event_name`），避免通用漏斗问题看不见步骤字段。
 - **内置样本**：已执行 `scripts/prepare_datasets.py --force`，`distinct <= 30` 的内置字段样本重新生成 Top 10（例如客户画像 `num_*` 字段），`country`（43 个枚举）仍按 Phase 1 约定不进入样本阈值，但 `value_link` 会检查其全部枚举。
+- **负向记忆角色**：Schema v12 增加 `spec_role`/`failed_spec`；`feedback_down` 存为 `bad_example`，检索时不传其错误 spec，`repaired` 才是 `repaired_spec`；`planner.v13` 按角色约束模型。
+- **修复初因**：自动修复记录保留第 1 次失败的错误码/错误信息和失败 spec，不再被最后一次 `last_error` 覆盖。
+- **待审核不锁项目**：多表项目关联锁只检查 `approved` 的 planner notes；pending/rejected 不阻塞关联修改。
+- **反馈原因与审核编辑**：点踩可填写原因；审核人可通过 `PATCH /api/planner-notes/{id}` 和界面“编辑说明”修改提醒说明。
+- **运行时检索器**：新增 `RETRIEVAL_SCORER=module:function`，agent、examples 和宽表 metadata Top-K 都使用同一可插拔 scorer 解析。
+- **评测清理与并发**：fixture 全局 monkeypatch 由锁串行化；`run_turn` 异常时也清理临时上传目录；`hallucination_violation_rate` 分母改为可回答题。根据抽样审计，`insight.v8` 明确禁止自行计算占比、Top N 合计、排名外推等派生统计量。
 
 ## 9. 已知边界 / 下一批
 

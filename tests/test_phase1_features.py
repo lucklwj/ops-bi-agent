@@ -21,7 +21,9 @@ from backend.inspection import inspect_dataset
 from backend.llm import LLMResult, MockLLM
 from backend.metadata import DatasetRegistry
 from backend.models import DatasetMeta, MetricRef, QuerySpec, ResultSet
+from backend.retrieval import resolve_retrieval_scorer
 from backend.semantics import merge_semantics
+from backend.config import SETTINGS
 from backend.store import Store
 
 REGISTRY = DatasetRegistry()
@@ -135,6 +137,17 @@ def test_examples_require_approval_and_are_scoped(tmp_path):
     store.close()
 
 
+def test_runtime_retrieval_scorer_is_configurable():
+    original = SETTINGS.retrieval_scorer
+    try:
+        object.__setattr__(SETTINGS, "retrieval_scorer", "backend.examples:score")
+        assert resolve_retrieval_scorer() is score
+        object.__setattr__(SETTINGS, "retrieval_scorer", "not-a-module")
+        assert resolve_retrieval_scorer() is None
+    finally:
+        object.__setattr__(SETTINGS, "retrieval_scorer", original)
+
+
 def test_planner_notes_require_approval_and_are_scoped(tmp_path):
     store = Store(tmp_path / "notes.db")
     spec = {
@@ -154,13 +167,37 @@ def test_planner_notes_require_approval_and_are_scoped(tmp_path):
         error_message="修正了时间范围",
     )
     assert note["status"] == "pending"
+    assert note["spec_role"] == "repaired_spec"
     assert retrieve_planner_notes(store, "owner-a", "online_retail_ii", "近12个月GMV趋势") == []
     store.set_planner_note_status(note["note_id"], "owner-a", "approved")
     found = retrieve_planner_notes(store, "owner-a", "online_retail_ii", "近12个月GMV趋势")
     assert found and found[0]["error_code"] == "REPAIRED"
+    assert found[0]["spec_role"] == "repaired_spec"
     assert found[0]["spec"]["metrics"] == ["gmv"]
     assert retrieve_planner_notes(store, "owner-b", "online_retail_ii", "近12个月GMV趋势") == []
     assert retrieve_planner_notes(store, "owner-a", "other_dataset", "近12个月GMV趋势") == []
+
+    bad = store.add_planner_note(
+        "owner-a",
+        "online_retail_ii",
+        "turn-note-bad",
+        "近12个月GMV趋势",
+        reason="feedback_down",
+        spec={"intent": "kpi", "metrics": ["wrong_metric"]},
+        error_message="用户觉得口径不对",
+    )
+    assert bad["spec_role"] == "bad_example"
+    store.set_planner_note_status(bad["note_id"], "owner-a", "approved")
+    bad_found = retrieve_planner_notes(
+        store,
+        "owner-a",
+        "online_retail_ii",
+        "近12个月GMV趋势",
+        limit=3,
+    )
+    bad_item = next(item for item in bad_found if item["spec_role"] == "bad_example")
+    assert bad_item["spec"] is None
+    assert bad_item["error_message"] == "用户觉得口径不对"
     store.close()
 
 
@@ -290,11 +327,12 @@ def test_v7_turns_table_migrates_without_losing_rows(tmp_path):
     assert row["question"] == "旧问题"
     assert row["status"] == "ok"
     assert row["clarification"] is None
-    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 11
+    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 12
     assert (tmp_path / "old.sqlite3.pre-v8.bak").exists()
     assert (tmp_path / "old.sqlite3.pre-v9.bak").exists()
     assert (tmp_path / "old.sqlite3.pre-v10.bak").exists()
     assert (tmp_path / "old.sqlite3.pre-v11.bak").exists()
+    assert (tmp_path / "old.sqlite3.pre-v12.bak").exists()
     store.close()
 
 
@@ -428,12 +466,23 @@ def test_api_custom_metric_and_example_candidate(monkeypatch):
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "approved"
 
-        down = client.post(f"/api/turns/{turn_id}/feedback", json={"value": "down"})
+        down = client.post(
+            f"/api/turns/{turn_id}/feedback",
+            json={"value": "down", "note": "口径不对，应该是净额"},
+        )
         assert down.status_code == 200
         assert down.json()["note_status"] == "pending"
         notes = client.get("/api/planner-notes", params={"dataset_id": dataset_id}).json()
         pending_notes = [item for item in notes["notes"] if item["status"] == "pending"]
         assert pending_notes
+        assert pending_notes[0]["spec_role"] == "bad_example"
+        assert pending_notes[0]["note"] == "口径不对，应该是净额"
+        edited = client.patch(
+            f"/api/planner-notes/{pending_notes[0]['note_id']}",
+            json={"note": "审核人补充：应使用净额口径"},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["note"] == "审核人补充：应使用净额口径"
         note_approved = client.post(
             f"/api/planner-notes/{pending_notes[0]['note_id']}/approve"
         )

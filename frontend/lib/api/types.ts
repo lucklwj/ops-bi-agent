@@ -138,6 +138,8 @@ export interface PlannerNoteItem {
   error_code: string | null;
   error_message: string | null;
   spec: Record<string, unknown> | null;
+  spec_role: string | null;
+  failed_spec: Record<string, unknown> | null;
   status: PlannerNoteStatus;
   note: string | null;
   created_at?: string;

@@ -1251,12 +1251,13 @@ def test_repaired_turn_stages_pending_negative_memory():
     assert done["status"] == "ok"
     assert done["repairs"] == 1
     notes = STORE.list_planner_notes("local", dataset_id, "pending")
-    assert any(
-        note["turn_id"] == done["turn_id"]
-        and note["reason"] == "repaired"
-        and note["error_code"] == "REPAIRED"
-        for note in notes
+    repaired = next(
+        note for note in notes if note["turn_id"] == done["turn_id"] and note["reason"] == "repaired"
     )
+    assert repaired["spec_role"] == "repaired_spec"
+    assert repaired["error_code"] == "METRIC_UNKNOWN"
+    assert repaired["failed_spec"]["metrics"] == ["missing_metric"]
+    assert repaired["spec"]["metrics"] == ["sum_amount"]
 
 
 def test_primitive_insight_supports_legacy_write_insight_signature():

@@ -77,7 +77,7 @@ export async function putToPresigned(
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "DELETE";
+  method?: "GET" | "POST" | "DELETE" | "PATCH";
   body?: unknown;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -560,12 +560,13 @@ export function downloadReportArtifact(
 export function sendFeedback(
   turnId: string,
   value: "up" | "down",
-): Promise<{ status: string; example_status?: string | null }> {
-  return request<{ status: string; example_status?: string | null }>(
+  note?: string,
+): Promise<{ status: string; example_status?: string | null; note_status?: string | null }> {
+  return request<{ status: string; example_status?: string | null; note_status?: string | null }>(
     `/turns/${encodeURIComponent(turnId)}/feedback`,
     {
       method: "POST",
-      body: { value },
+      body: { value, ...(note ? { note } : {}) },
     },
   );
 }
@@ -650,6 +651,13 @@ export function listPlannerNotes(params: {
   if (params.status) query.set("status", params.status);
   const suffix = query.toString() ? `?${query.toString()}` : "";
   return request<PlannerNoteListPayload>(`/planner-notes${suffix}`);
+}
+
+export function updatePlannerNote(noteId: string, note: string): Promise<unknown> {
+  return request<unknown>(`/planner-notes/${encodeURIComponent(noteId)}`, {
+    method: "PATCH",
+    body: { note },
+  });
 }
 
 export function approvePlannerNote(noteId: string): Promise<unknown> {

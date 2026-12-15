@@ -8,11 +8,13 @@ const {
   rejectExample,
   approvePlannerNote,
   rejectPlannerNote,
+  updatePlannerNote,
 } = vi.hoisted(() => ({
   approveExample: vi.fn(async (_id: string) => ({})),
   rejectExample: vi.fn(async (_id: string) => ({})),
   approvePlannerNote: vi.fn(async (_id: string) => ({})),
   rejectPlannerNote: vi.fn(async (_id: string) => ({})),
+  updatePlannerNote: vi.fn(async (_id: string, _note: string) => ({})),
 }));
 
 vi.mock("@/lib/api/client", () => ({
@@ -43,6 +45,8 @@ vi.mock("@/lib/api/client", () => ({
         error_code: "REPAIRED",
         error_message: "修正了时间范围",
         spec: { intent: "trend" },
+        spec_role: "repaired_spec",
+        failed_spec: { intent: "trend", time: { relative: "上个月" } },
         status: "pending",
         note: null,
       },
@@ -51,6 +55,7 @@ vi.mock("@/lib/api/client", () => ({
   })),
   approvePlannerNote,
   rejectPlannerNote,
+  updatePlannerNote,
 }));
 
 beforeEach(() => {
@@ -64,6 +69,7 @@ beforeEach(() => {
   rejectExample.mockClear();
   approvePlannerNote.mockClear();
   rejectPlannerNote.mockClear();
+  updatePlannerNote.mockClear();
 });
 
 describe("ExamplesDialog", () => {
@@ -80,6 +86,10 @@ describe("ExamplesDialog", () => {
     await waitFor(() =>
       expect(screen.getByText("为什么 2011-04 的 GMV 下跌")).toBeInTheDocument(),
     );
+    const promptSpy = vi.spyOn(window, "prompt").mockReturnValue("审核人补充说明");
+    await userEvent.click(screen.getByRole("button", { name: "编辑说明" }));
+    expect(updatePlannerNote).toHaveBeenCalledWith("pn1", "审核人补充说明");
+    promptSpy.mockRestore();
     await userEvent.click(screen.getByRole("button", { name: "批准提醒" }));
     expect(approvePlannerNote).toHaveBeenCalledWith("pn1");
   });

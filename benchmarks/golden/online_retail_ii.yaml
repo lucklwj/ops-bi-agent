@@ -59,6 +59,36 @@ cases:
         AND country = 'United Kingdom'
       GROUP BY country ORDER BY gmv DESC LIMIT 10
 
+  - id: retail_context_reset
+    category: followup
+    turns:
+      - question: 各国的 GMV 对比
+      - question: 近 12 个月 GMV 月度趋势
+    expected: answer
+    ordered: true
+    reference_sql: |
+      SELECT date_trunc('month', invoice_ts) AS period, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      GROUP BY 1 ORDER BY 1 LIMIT 24
+
+  - id: retail_followup_metric_only
+    category: followup
+    turns:
+      - question: 近 12 个月 GMV 月度趋势
+      - question: 订单数呢
+    expected: answer
+    ordered: true
+    reference_sql: |
+      SELECT date_trunc('month', invoice_ts) AS period, COUNT(DISTINCT invoice_no) AS orders
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND invoice_ts >= TIMESTAMP '2011-01-01 00:00:00'
+        AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      GROUP BY 1 ORDER BY 1 LIMIT 24
+
   - id: retail_pareto_gmv_country
     category: pareto
     question: 各国 GMV 的帕累托分布（CR80）
