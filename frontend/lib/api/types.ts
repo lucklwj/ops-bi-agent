@@ -127,6 +127,28 @@ export interface ExampleListPayload {
   count: number;
 }
 
+export type PlannerNoteStatus = "pending" | "approved" | "rejected";
+
+export interface PlannerNoteItem {
+  note_id: string;
+  dataset_id: string;
+  turn_id: string;
+  question: string;
+  reason: string;
+  error_code: string | null;
+  error_message: string | null;
+  spec: Record<string, unknown> | null;
+  status: PlannerNoteStatus;
+  note: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PlannerNoteListPayload {
+  notes: PlannerNoteItem[];
+  count: number;
+}
+
 export interface InspectionAction {
   type: "run_spec" | "show_profile";
   title?: string;

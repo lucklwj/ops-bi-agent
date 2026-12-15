@@ -34,7 +34,7 @@ from .diagnose import (
     source_has_time,
 )
 from .duck import DuckSession
-from .examples import retrieve_examples
+from .examples import retrieve_examples, retrieve_planner_notes
 from .llm import MockLLM, ModelError, format_value
 from .metadata import DatasetRegistry
 from .models import (
@@ -226,6 +226,18 @@ def run_turn(
         if SETTINGS.data_egress != "strict" and SETTINGS.fewshot_enabled
         else []
     )
+    notes = (
+        retrieve_planner_notes(
+            ctx.store,
+            ctx.owner_id,
+            ctx.meta.id,
+            question,
+            terms=ctx.meta.glossary,
+            limit=SETTINGS.negative_memory_max,
+        )
+        if SETTINGS.data_egress != "strict" and SETTINGS.negative_memory_enabled
+        else []
+    )
 
     while True:
         try:
@@ -251,13 +263,33 @@ def run_turn(
                         history,
                         memory=memory,
                         examples=examples,
+                        notes=notes,
                     )
                 except TypeError as exc:
                     # Older/custom LLM adapters in tests and embeddings may not
-                    # know about the new optional examples argument.
-                    if "examples" not in str(exc) or "unexpected keyword" not in str(exc):
+                    # know about the newer optional keyword arguments.  Drop
+                    # notes first, then examples, rather than failing the turn.
+                    if "unexpected keyword" not in str(exc):
                         raise
-                    reply = ctx.llm.plan_spec(ctx.meta, ctx.metrics, prompt, history, memory=memory)
+                    try:
+                        reply = ctx.llm.plan_spec(
+                            ctx.meta,
+                            ctx.metrics,
+                            prompt,
+                            history,
+                            memory=memory,
+                            examples=examples,
+                        )
+                    except TypeError as exc2:
+                        if "unexpected keyword" not in str(exc2):
+                            raise
+                        reply = ctx.llm.plan_spec(
+                            ctx.meta,
+                            ctx.metrics,
+                            prompt,
+                            history,
+                            memory=memory,
+                        )
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
                 raw_payload = reply.data if isinstance(reply.data, dict) else {}
@@ -826,6 +858,22 @@ def run_turn(
         latency_ms=int((time.perf_counter() - insight_started) * 1000),
         detail=f"{len(insight.facts)} 条数据事实 · {len(insight.hypotheses)} 条推测 · {caveat_total} 条口径说明",
     )
+
+    if repairs > 0:
+        try:
+            ctx.store.add_planner_note(
+                ctx.owner_id,
+                ctx.meta.id,
+                turn_id,
+                question,
+                reason="repaired",
+                spec=resolved.model_dump(mode="json"),
+                error_code="REPAIRED",
+                error_message=last_error or "自动修复后获得可执行计划",
+                note="该问题经过自动修复，请复核修正后的查询计划",
+            )
+        except Exception:  # noqa: BLE001 - negative memory must never block a turn
+            LOG.exception("failed to stage planner note for turn %s", turn_id)
 
     persist(
         "ok",

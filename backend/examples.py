@@ -9,13 +9,15 @@ retriever can replace it later.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Callable
 
 from .models import MetricRef
 from .store import Store
 
 MIN_SCORE = 0.16
 DEFAULT_LIMIT = 2
+DEFAULT_NOTE_LIMIT = 1
+RetrievalScorer = Callable[[str, str, list[dict[str, Any]] | None], float]
 
 
 def _norm(text: str) -> str:
@@ -52,7 +54,11 @@ def retrieve_examples(
     metrics: dict[str, MetricRef] | None = None,
     terms: list[dict[str, Any]] | None = None,
     limit: int = DEFAULT_LIMIT,
+    scorer: RetrievalScorer | None = None,
 ) -> list[dict[str, Any]]:
+    # ``scorer`` is the pluggable seam for a future lexical+vector hybrid; the
+    # default remains deterministic character-bigram scoring.
+    scorer = scorer or score
     scored: list[tuple[float, str, dict[str, Any]]] = []
     for item in store.list_examples(owner_id, dataset_id, "approved"):
         spec = item.get("spec")
@@ -62,7 +68,7 @@ def retrieve_examples(
             ids = spec.get("metrics") or []
             if not isinstance(ids, list) or any(metric_id not in metrics for metric_id in ids):
                 continue
-        value = score(question, str(item.get("question") or ""), terms)
+        value = scorer(question, str(item.get("question") or ""), terms)
         if value < MIN_SCORE:
             continue
         scored.append((value, str(item.get("example_id") or ""), item))
@@ -72,6 +78,38 @@ def retrieve_examples(
             "question": item["question"],
             "spec": item["spec"],
             "assumptions": (item["spec"] or {}).get("assumptions", []),
+        }
+        for _, _, item in scored[: max(1, min(limit, 3))]
+    ]
+
+
+def retrieve_planner_notes(
+    store: Store,
+    owner_id: str,
+    dataset_id: str,
+    question: str,
+    *,
+    terms: list[dict[str, Any]] | None = None,
+    limit: int = DEFAULT_NOTE_LIMIT,
+    scorer: RetrievalScorer | None = None,
+) -> list[dict[str, Any]]:
+    """Return only owner-approved negative-memory reminders for this dataset."""
+    scorer = scorer or score
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for item in store.list_planner_notes(owner_id, dataset_id, "approved"):
+        value = scorer(question, str(item.get("question") or ""), terms)
+        if value < MIN_SCORE:
+            continue
+        scored.append((value, str(item.get("note_id") or ""), item))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        {
+            "question": item["question"],
+            "reason": item.get("reason"),
+            "error_code": item.get("error_code"),
+            "error_message": item.get("error_message"),
+            "spec": item.get("spec"),
+            "note": item.get("note"),
         }
         for _, _, item in scored[: max(1, min(limit, 3))]
     ]

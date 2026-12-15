@@ -143,6 +143,12 @@ class Settings:
     multi_step_enabled: bool = field(default_factory=lambda: _bool("MULTI_STEP_ENABLED", True))
     fewshot_enabled: bool = field(default_factory=lambda: _bool("FEWSHOT_ENABLED", True))
     fewshot_max: int = field(default_factory=lambda: _int("FEWSHOT_MAX_EXAMPLES", 2))
+    negative_memory_enabled: bool = field(
+        default_factory=lambda: _bool("NEGATIVE_MEMORY_ENABLED", True)
+    )
+    negative_memory_max: int = field(
+        default_factory=lambda: _int("NEGATIVE_MEMORY_MAX", 1)
+    )
     clarify_enabled: bool = field(default_factory=lambda: _bool("CLARIFY_ENABLED", True))
     inspection_enabled: bool = field(default_factory=lambda: _bool("INSPECTION_ENABLED", True))
 

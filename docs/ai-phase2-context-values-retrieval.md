@@ -1,8 +1,8 @@
-# AI Phase 2A：上下文策略、空结果取值纠偏与字段筛选
+# AI Phase 2：上下文策略、空结果纠偏、负向记忆与评测覆盖
 
-本轮继续按“可控、可评测”的顺序实施 Phase 2 的前半部分：
-显式上下文策略、未知枚举值的本地纠偏、宽表字段/术语词法筛选，以及多轮评测 runner 支持。
-负向记忆、上传/多表/漏斗 benchmark fixture 和 Embedding 检索仍需后续实施。
+本页记录 Phase 2 的完整实现：显式上下文策略、未知枚举值纠偏、宽表字段/术语筛选、
+负向 Planner 记忆、可插拔检索 scorer，以及上传/多表/漏斗/Value Linking 评测 fixture。
+Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
 
 ## 1. 显式上下文策略（`planner.v11`）
 
@@ -33,11 +33,33 @@
 ## 4. 多轮评测
 
 - `scripts/benchmark.py --live` 支持 `turns` 列表，同会话顺序执行并传递上一轮 spec；token 和延迟按所有轮次累计。
-- Golden 语料新增一条两轮 follow-up case（各国 GMV 对比 → 只看英国，仍按国家拆解），共 40 题。
-- 报告新增 `false_clarification_rate`、`false_refusal_rate`；仍保留首轮/最终准确率、能力缺口、澄清准确率、延迟与成本。
-- 当前基线：40 题、34 可回答，planner v11 / insight v7，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 4/4；p50/p95 4,526/7,354 ms，估算成本 $0.0985。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v11-insight-v7.json`](../benchmarks/results/2026-12-15-deepseek-flash-v11-insight-v7.json)。
+- Golden 语料包含一条两轮 follow-up case（各国 GMV 对比 → 只看英国，仍按国家拆解），并在本阶段扩展到 44 题。
+- 报告输出 `false_clarification_rate`、`false_refusal_rate`；仍保留首轮/最终准确率、能力缺口、澄清准确率、延迟与成本。
+- 当前基线：44 题、37 可回答，planner v12 / insight v7，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 5/5，p50/p95 3,508/4,764 ms，估算成本 $0.1072。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v12.json`](../benchmarks/results/2026-12-15-deepseek-flash-v12.json)。
 
-## 5. 评审修复（2026-12-15）
+## 5. 负向 Planner 记忆
+
+- 新增 `planner_notes` 表（Schema v11），记录低分反馈和自动修复过的问题、错误码、错误信息和修正后的 spec；按 owner/dataset 隔离。
+- 低分反馈会生成 `feedback_down` 候选；需要修复才成功的回合会生成 `repaired` 候选。两者都先处于 `pending`。
+- 通过 `/api/planner-notes` 列表、批准/拒绝；界面在“示例与易错提醒”中显示并允许审核。
+- 只有 `approved` 的提醒才会被检索；检索沿用可插拔 `scorer` 接口（默认 character-bigram），严格出境模式不注入。
+- `planner.v12` 增加易错提醒规则：把提醒当纠错参考，不照抄无关过滤条件，元数据冲突时以当前元数据为准。
+
+## 6. 评测 fixture 与覆盖
+
+- Benchmark 支持 `fixture.kind: upload` 和 `fixture.kind: project`，在临时会话中真实构造上传单表/多表 VIEW；`--validate` 和 `--live` 共用构造逻辑，结束后清理临时上传目录。
+- 新增 `benchmarks/golden/upload_fixtures.yaml`：上传单表 breakdown、funnel、Value Linking 未知枚举澄清、多表关联项目共 4 题。
+- 新增 `hallucination_violation_rate`：基于接地移除 caveat 的保守代理指标，不是人工逐句判定；当前 44 题基线为 13.6%。
+- 当前 live 44 题全部正确，37 可回答题 First-pass/Final 100%，clarification 5/5，false clarify/refusal 0%。
+
+## 7. 原语洞察、值域与修复项汇总
+
+- 原语洞察：`model_summary` 透传、摘要候选接地、旧 `write_insight` 适配器回退。
+- 值域：Top 10 样本、宽表至少 20 列且低基数分类列保底、Value Linking 候选上限 50。
+- 漏斗：单步未知给 2–3 个 Clarification 选项；多步未知返回 empty 提示，不再渲染全 0 图。
+- Pareto/period_compare 摘要带 `top1_dimension`，`insight.v7` 要求模型点名第一位对象。
+
+## 8. 评审修复（2026-12-15）
 
 - **值域抽样完整性**：`value_link` 的候选查询上限与低基数阈值对齐为 50，并按频次降序取全量候选，避免 21–50 个枚举列把合法值误判为未知值；新增 38 个枚举值的回归测试。
 - **多步骤错误漏斗**：漏斗同时存在多个未知步骤时不再渲染全 0 图，而是返回包含数据实际步骤的 `empty` 提示；单步骤错误仍给出 2–3 个可选值。
@@ -46,9 +68,8 @@
 - **宽表保底列**：宽 schema 至少保留 20 列，且无字面匹配时优先保留低基数分类/步骤列（如 `event_name`），避免通用漏斗问题看不见步骤字段。
 - **内置样本**：已执行 `scripts/prepare_datasets.py --force`，`distinct <= 30` 的内置字段样本重新生成 Top 10（例如客户画像 `num_*` 字段），`country`（43 个枚举）仍按 Phase 1 约定不进入样本阈值，但 `value_link` 会检查其全部枚举。
 
-## 6. 已知边界 / 下一批
+## 9. 已知边界 / 下一批
 
-- 尚未实现负向记忆（低分/修复过的问题、审核后注入）；目前只有现有 fewshot 的正向审核流。
-- 评测 runner 还没有上传数据、多表关联和漏斗 fixture；当前新增的是多轮内置数据集 case。
-- 尚未接入 Embedding/BM25 复核或自适应 Step-2 路由。
+- 尚未接入 Embedding/BM25 复核或自适应 Step-2 路由；当前 `scorer` 已是可插拔接口。
+- 评测仍是 44 题的小型工程回归集；`hallucination_violation_rate` 是基于接地移除 caveat 的保守代理，需要人工复核最终事实。
 - 已重建内置 prepared manifest；`distinct <= 30` 的字段样本已更新为 Top 10 口径。上传数据每次预处理都会按同一画像逻辑生成样本。

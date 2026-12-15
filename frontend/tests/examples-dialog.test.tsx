@@ -3,9 +3,16 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ExamplesDialog } from "@/features/workbench/components/examples-dialog";
 
-const { approveExample, rejectExample } = vi.hoisted(() => ({
+const {
+  approveExample,
+  rejectExample,
+  approvePlannerNote,
+  rejectPlannerNote,
+} = vi.hoisted(() => ({
   approveExample: vi.fn(async (_id: string) => ({})),
   rejectExample: vi.fn(async (_id: string) => ({})),
+  approvePlannerNote: vi.fn(async (_id: string) => ({})),
+  rejectPlannerNote: vi.fn(async (_id: string) => ({})),
 }));
 
 vi.mock("@/lib/api/client", () => ({
@@ -25,6 +32,25 @@ vi.mock("@/lib/api/client", () => ({
   })),
   approveExample,
   rejectExample,
+  listPlannerNotes: vi.fn(async () => ({
+    notes: [
+      {
+        note_id: "pn1",
+        dataset_id: "online_retail_ii",
+        turn_id: "t2",
+        question: "为什么 2011-04 的 GMV 下跌",
+        reason: "repaired",
+        error_code: "REPAIRED",
+        error_message: "修正了时间范围",
+        spec: { intent: "trend" },
+        status: "pending",
+        note: null,
+      },
+    ],
+    count: 1,
+  })),
+  approvePlannerNote,
+  rejectPlannerNote,
 }));
 
 beforeEach(() => {
@@ -36,6 +62,8 @@ beforeEach(() => {
   });
   approveExample.mockClear();
   rejectExample.mockClear();
+  approvePlannerNote.mockClear();
+  rejectPlannerNote.mockClear();
 });
 
 describe("ExamplesDialog", () => {
@@ -45,5 +73,14 @@ describe("ExamplesDialog", () => {
     expect(screen.getAllByText(/待审核/).length).toBeGreaterThan(0);
     await userEvent.click(screen.getAllByRole("button", { name: "批准" })[0]);
     expect(approveExample).toHaveBeenCalledWith("ex1");
+  });
+
+  it("shows negative-memory reminders and requires explicit approval", async () => {
+    render(<ExamplesDialog open datasetId="online_retail_ii" onClose={() => {}} />);
+    await waitFor(() =>
+      expect(screen.getByText("为什么 2011-04 的 GMV 下跌")).toBeInTheDocument(),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "批准提醒" }));
+    expect(approvePlannerNote).toHaveBeenCalledWith("pn1");
   });
 });

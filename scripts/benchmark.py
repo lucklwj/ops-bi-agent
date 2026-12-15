@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import statistics
 import sys
 import tempfile
@@ -42,6 +43,7 @@ from backend.models import QuerySpec  # noqa: E402
 from backend.prompt_loader import PROMPT_VERSIONS  # noqa: E402
 from backend.sqlguard import allowed_tables_for, guard_sql  # noqa: E402
 from backend.store import Store  # noqa: E402
+from backend.uploads import UPLOAD_ROOT, load_upload, save_upload  # noqa: E402
 
 GOLDEN_DIR = ROOT / "benchmarks" / "golden"
 CONFIG_PATH = ROOT / "benchmarks" / "config.yaml"
@@ -129,12 +131,112 @@ def _same_result(
     return model_counter == ref_counter
 
 
-def _query_reference(dataset: str, sql: str, meta: Any) -> Any:
+def _materialize_fixture(case: dict[str, Any], store: Store) -> dict[str, Any] | None:
+    """Build an upload/project fixture for a benchmark case using local storage."""
+    fixture = case.get("fixture")
+    if not fixture:
+        return None
+    kind = str(fixture.get("kind") or "upload")
+    owner = "benchmark"
+
+    if kind == "upload":
+        from backend import uploads as uploads_module
+
+        filename = str(fixture.get("filename") or "fixture.csv")
+        payload = str(fixture.get("csv") or "").encode("utf-8")
+        original_storage = uploads_module.storage_enabled
+        uploads_module.storage_enabled = lambda _settings: False
+        try:
+            saved = save_upload(filename, payload, owner)
+        finally:
+            uploads_module.storage_enabled = original_storage
+        loaded = load_upload(saved["upload_id"], owner)
+        if loaded is None:
+            raise RuntimeError(f"fixture upload not loadable: {saved['upload_id']}")
+        return {
+            "meta": loaded["meta"],
+            "metrics": loaded["metrics"],
+            "duck_path": loaded["duck_path"],
+            "cleanup": lambda: shutil.rmtree(
+                UPLOAD_ROOT / saved["upload_id"], ignore_errors=True
+            ),
+        }
+
+    if kind == "project":
+        from backend import project_uploads as project_module
+        from backend import uploads as uploads_module
+
+        old_store = project_module.STORE
+        old_project_storage = project_module.storage_enabled
+        old_upload_storage = uploads_module.storage_enabled
+        project_module.STORE = store
+        project_module.storage_enabled = lambda _settings: False
+        uploads_module.storage_enabled = lambda _settings: False
+        project_id = ""
+        try:
+            raw_files = list(fixture.get("files") or [])
+            file_specs = []
+            for item in raw_files:
+                name = str(item.get("filename") or "table.csv")
+                data = str(item.get("csv") or "").encode("utf-8")
+                file_specs.append((name, data))
+            project = project_module.create_project(
+                owner,
+                str(fixture.get("name") or "benchmark project"),
+                [{"filename": name, "size": len(data)} for name, data in file_specs],
+            )
+            project_id = str(project["project_id"])
+            for target, (name, data) in zip(project["files"], file_specs):
+                temp = tempfile.NamedTemporaryFile(delete=False, suffix=".upload")
+                temp.write(data)
+                temp.close()
+                project_module.direct_upload(
+                    owner,
+                    project_id,
+                    str(target["file_id"]),
+                    Path(temp.name),
+                    name,
+                )
+            store.update_upload(project_id, status="processing", error=None)
+            for file in store.list_upload_files(project_id, owner):
+                store.update_upload_file(file["file_id"], status="processing", error=None)
+            project_module.process_project_job(project_id, owner)
+            project_module.confirm_project_relations(
+                owner,
+                project_id,
+                str(fixture["primary_table"]),
+                list(fixture.get("relations") or []),
+            )
+            loaded = uploads_module.load_upload(project_id, owner)
+            if loaded is None:
+                raise RuntimeError(f"fixture project not loadable: {project_id}")
+        finally:
+            project_module.STORE = old_store
+            project_module.storage_enabled = old_project_storage
+            uploads_module.storage_enabled = old_upload_storage
+        return {
+            "meta": loaded["meta"],
+            "metrics": loaded["metrics"],
+            "duck_path": loaded["duck_path"],
+            "cleanup": lambda: shutil.rmtree(UPLOAD_ROOT / project_id, ignore_errors=True),
+        }
+
+    raise RuntimeError(f"unsupported benchmark fixture kind: {kind}")
+
+
+def _query_reference(
+    dataset: str,
+    sql: str,
+    meta: Any,
+    *,
+    duck_path: Path | None = None,
+) -> Any:
     allowed = allowed_tables_for(meta)
     guarded = guard_sql(sql, allowed)
     if not guarded.ok:
         raise RuntimeError(f"reference SQL rejected by guard: {guarded.reason}")
-    duck = DuckSession(SETTINGS.prepared_dir / f"{dataset}.duckdb", read_only=True)
+    path = duck_path or SETTINGS.prepared_dir / f"{dataset}.duckdb"
+    duck = DuckSession(path, read_only=True)
     try:
         return duck.query(sql, 5000)
     finally:
@@ -152,11 +254,29 @@ def validate(cases: list[dict[str, Any]], registry: DatasetRegistry) -> dict[str
             "ok": True,
         }
         if case.get("expected") == "answer":
+            fixture = None
             try:
-                meta = registry.get(case["dataset"])
-                if not meta.ready:
-                    raise RuntimeError(meta.missing_reason or "dataset not ready")
-                result = _query_reference(case["dataset"], case["reference_sql"], meta)
+                if case.get("fixture"):
+                    with tempfile.TemporaryDirectory(prefix="bi-bench-fixture-") as tmp:
+                        store = Store(Path(tmp) / "fixture.sqlite3")
+                        try:
+                            fixture = _materialize_fixture(case, store)
+                            meta = fixture["meta"]
+                            result = _query_reference(
+                                case["dataset"],
+                                case["reference_sql"],
+                                meta,
+                                duck_path=fixture["duck_path"],
+                            )
+                        finally:
+                            if fixture is not None:
+                                fixture["cleanup"]()
+                            store.close()
+                else:
+                    meta = registry.get(case["dataset"])
+                    if not meta.ready:
+                        raise RuntimeError(meta.missing_reason or "dataset not ready")
+                    result = _query_reference(case["dataset"], case["reference_sql"], meta)
                 item["reference_rows"] = result.row_count
             except Exception as exc:  # noqa: BLE001
                 item["ok"] = False
@@ -187,21 +307,33 @@ def live(
     results = []
     started = time.perf_counter()
     for case in cases:
-        meta = registry.get(case["dataset"])
-        if not meta.ready:
-            results.append({"id": case["id"], "error": "dataset not ready", "status": "error"})
-            continue
+        fixture = None
+        meta = None
+        if not case.get("fixture"):
+            meta = registry.get(case["dataset"])
+            if not meta.ready:
+                results.append({"id": case["id"], "error": "dataset not ready", "status": "error"})
+                continue
         case_started = time.perf_counter()
         events: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory(prefix="bi-bench-") as tmp:
             store = Store(Path(tmp) / "bench.sqlite3")
             try:
-                session_id = store.add_session(meta.id, meta.name, "builtin")
-                duck = DuckSession(registry.template_path(meta.id), read_only=True)
+                if case.get("fixture"):
+                    fixture = _materialize_fixture(case, store)
+                    meta = fixture["meta"]
+                    metrics = fixture["metrics"]
+                    duck_path = fixture["duck_path"]
+                else:
+                    assert meta is not None
+                    metrics = registry.metrics(meta.id)
+                    duck_path = registry.template_path(meta.id)
+                session_id = store.add_session(meta.id, meta.name, "fixture" if fixture else "builtin")
+                duck = DuckSession(duck_path, read_only=True)
                 ctx = TurnContext(
                     session_id=session_id,
                     meta=meta,
-                    metrics=registry.metrics(meta.id),
+                    metrics=metrics,
                     duck=duck,
                     store=store,
                     llm=llm,
@@ -267,11 +399,19 @@ def live(
             result["tokens_in"] / 1e6 * input_price + result["tokens_out"] / 1e6 * output_price,
             6,
         )
+        result["hallucination_violation"] = any(
+            "无法回溯" in str(caveat) for caveat in result.get("caveats", [])
+        )
         passed = False
         if expected == "answer":
             if chart and done.get("status") == "ok":
                 try:
-                    reference = _query_reference(case["dataset"], case["reference_sql"], meta)
+                    reference = _query_reference(
+                        case["dataset"],
+                        case["reference_sql"],
+                        meta,
+                        duck_path=fixture["duck_path"] if fixture else None,
+                    )
                     passed = _same_result(
                         chart.get("columns") or [],
                         chart.get("rows") or [],
@@ -296,6 +436,8 @@ def live(
         result["correct"] = passed
         result["first_pass"] = bool(passed and expected == "answer" and result["repairs"] == 0)
         results.append(result)
+        if fixture is not None:
+            fixture["cleanup"]()
 
     answer = [item for item in results if item.get("expected") == "answer"]
     repaired = [item for item in answer if item.get("repairs", 0) > 0]
@@ -305,6 +447,9 @@ def live(
     false_clarify = [item for item in answer if item.get("status") == "needs_clarification"]
     false_refusal = [
         item for item in answer if item.get("status") in {"error", "empty"}
+    ]
+    hallucination_violations = [
+        item for item in results if item.get("hallucination_violation")
     ]
     latencies = sorted(item.get("latency_ms", 0) for item in results)
 
@@ -329,6 +474,9 @@ def live(
         "clarification_accuracy": round(sum(1 for item in ambiguous if item.get("correct")) / len(ambiguous), 4) if ambiguous else 0.0,
         "false_clarification_rate": round(len(false_clarify) / len(answer), 4) if answer else 0.0,
         "false_refusal_rate": round(len(false_refusal) / len(answer), 4) if answer else 0.0,
+        "hallucination_violation_rate": round(
+            len(hallucination_violations) / len(results), 4
+        ) if results else 0.0,
         "latency_ms": {
             "p50": percentile(latencies, 0.5),
             "p95": percentile(latencies, 0.95),
@@ -368,6 +516,7 @@ def markdown(report: dict[str, Any]) -> str:
         f"- Clarification accuracy: {summary['clarification_accuracy']:.1%}",
         f"- False clarification rate: {summary.get('false_clarification_rate', 0):.1%}",
         f"- False refusal rate: {summary.get('false_refusal_rate', 0):.1%}",
+        f"- Hallucination/grounding violation rate: {summary.get('hallucination_violation_rate', 0):.1%}",
         f"- Latency p50/p95: {summary['latency_ms']['p50']} / {summary['latency_ms']['p95']} ms",
         f"- Estimated cost: ${summary['estimated_cost_usd']:.6f} (${summary['per_case_cost_usd']:.6f}/case)",
         "",

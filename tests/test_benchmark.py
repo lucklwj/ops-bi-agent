@@ -11,11 +11,12 @@ from scripts import benchmark
 
 def test_golden_corpus_shape_and_validate():
     cases = benchmark._load_cases()
-    assert 30 <= len(cases) <= 40
+    assert 30 <= len(cases) <= 60
     assert {case["expected"] for case in cases} >= {"answer", "capability", "clarify"}
     assert {case["category"] for case in cases} >= {"trend", "filter", "rfm", "cohort", "trap"}
     registry = DatasetRegistry()
-    if not all(registry.get(case["dataset"]).ready for case in cases):
+    builtin_cases = [case for case in cases if not case.get("fixture")]
+    if not all(registry.get(case["dataset"]).ready for case in builtin_cases):
         pytest.skip("prepared datasets not present")
     report = benchmark.validate(cases, registry)
     assert report["ok"], report["failures"]

@@ -15,7 +15,7 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 UPDATE_MODES = ("overwrite", "append", "upsert")
@@ -23,6 +23,7 @@ REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted
 UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
 UPLOAD_FILE_STATUSES = ("pending", "processing", "ready", "error")
 EXAMPLE_STATUSES = ("pending", "approved", "rejected")
+PLANNER_NOTE_STATUSES = ("pending", "approved", "rejected")
 INSPECTION_STATUSES = ("pending", "running", "ok", "error")
 
 SCHEMA = """
@@ -224,6 +225,22 @@ CREATE TABLE IF NOT EXISTS fewshot_examples (
     updated_at TEXT,
     UNIQUE(owner_id, turn_id)
 );
+CREATE TABLE IF NOT EXISTS planner_notes (
+    note_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    error_code TEXT,
+    error_message TEXT,
+    spec_json TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','approved','rejected')),
+    note TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(owner_id, turn_id, reason)
+);
 CREATE TABLE IF NOT EXISTS dataset_inspections (
     owner_id TEXT NOT NULL DEFAULT 'local',
     dataset_id TEXT NOT NULL,
@@ -278,6 +295,10 @@ class Store:
                 shutil.copy2(self.path, backup)
         if version < 10:
             backup = self.path.with_name(self.path.name + ".pre-v10.bak")
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
+        if version < 11:
+            backup = self.path.with_name(self.path.name + ".pre-v11.bak")
             if not backup.exists():
                 shutil.copy2(self.path, backup)
 
@@ -382,6 +403,10 @@ class Store:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_examples_owner_dataset_status ON fewshot_examples(owner_id, dataset_id, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_planner_notes_owner_dataset_status "
+            "ON planner_notes(owner_id, dataset_id, status)"
         )
         self._conn.execute(
             "INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (?, ?)",
@@ -1363,6 +1388,98 @@ class Store:
             "UPDATE fewshot_examples SET status = 'rejected', updated_at = ? "
             "WHERE turn_id = ? AND owner_id = ? AND status != 'rejected'",
             (_now(), turn_id, owner_id),
+        )
+
+    # -- negative planner memory -----------------------------------------
+    def add_planner_note(
+        self,
+        owner_id: str,
+        dataset_id: str,
+        turn_id: str,
+        question: str,
+        *,
+        reason: str,
+        spec: dict[str, Any] | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Stage a negative-memory candidate; it is never injected until approved."""
+        now = _now()
+        self.execute(
+            "INSERT INTO planner_notes "
+            "(note_id, owner_id, dataset_id, turn_id, question, reason, error_code, "
+            "error_message, spec_json, status, note, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?) "
+            "ON CONFLICT(owner_id, turn_id, reason) DO UPDATE SET "
+            "question = excluded.question, error_code = excluded.error_code, "
+            "error_message = excluded.error_message, spec_json = excluded.spec_json, "
+            "note = excluded.note, "
+            "status = CASE WHEN planner_notes.status = 'approved' THEN 'approved' ELSE 'pending' END, "
+            "updated_at = excluded.updated_at",
+            (
+                "pn_" + uuid.uuid4().hex[:10],
+                owner_id,
+                dataset_id,
+                turn_id,
+                question,
+                reason,
+                error_code,
+                error_message,
+                json.dumps(spec, ensure_ascii=False) if spec is not None else None,
+                note,
+                now,
+                now,
+            ),
+        )
+        rows = self.execute(
+            "SELECT * FROM planner_notes WHERE owner_id = ? AND turn_id = ? AND reason = ?",
+            (owner_id, turn_id, reason),
+        )
+        return self._decode_note(rows[0]) if rows else {}
+
+    @staticmethod
+    def _decode_note(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        record = dict(row)
+        try:
+            record["spec"] = json.loads(record.pop("spec_json")) if record.get("spec_json") else None
+        except json.JSONDecodeError:
+            record["spec"] = None
+            record.pop("spec_json", None)
+        return record
+
+    def list_planner_notes(
+        self, owner_id: str, dataset_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM planner_notes WHERE owner_id = ?"
+        params: list[Any] = [owner_id]
+        if dataset_id:
+            sql += " AND dataset_id = ?"
+            params.append(dataset_id)
+        if status:
+            if status not in PLANNER_NOTE_STATUSES:
+                raise ValueError(f"invalid planner note status: {status!r}")
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at DESC"
+        return [self._decode_note(row) for row in self.execute(sql, tuple(params))]
+
+    def get_planner_note(self, note_id: str, owner_id: str) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM planner_notes WHERE note_id = ? AND owner_id = ?",
+            (note_id, owner_id),
+        )
+        return self._decode_note(rows[0]) if rows else None
+
+    def set_planner_note_status(self, note_id: str, owner_id: str, status: str) -> bool:
+        if status not in PLANNER_NOTE_STATUSES:
+            raise ValueError(f"invalid planner note status: {status!r}")
+        return bool(
+            self.execute_rowcount(
+                "UPDATE planner_notes SET status = ?, updated_at = ? "
+                "WHERE note_id = ? AND owner_id = ?",
+                (status, _now(), note_id, owner_id),
+            )
         )
 
     # -- dataset inspections --------------------------------------------

@@ -353,6 +353,7 @@ class FeedbackRequest(BaseModel):
 class FeedbackOut(BaseModel):
     status: str
     example_status: str | None = None
+    note_status: str | None = None
 
 
 class TermOut(BaseModel):
@@ -411,6 +412,26 @@ class ExampleOut(BaseModel):
 
 class ExampleListOut(BaseModel):
     examples: list[ExampleOut] = Field(default_factory=list)
+    count: int = 0
+
+
+class PlannerNoteOut(BaseModel):
+    note_id: str
+    dataset_id: str
+    turn_id: str
+    question: str
+    reason: str
+    error_code: str | None = None
+    error_message: str | None = None
+    spec: dict[str, Any] | None = None
+    status: str
+    note: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class PlannerNoteListOut(BaseModel):
+    notes: list[PlannerNoteOut] = Field(default_factory=list)
     count: int = 0
 
 

@@ -15,7 +15,7 @@ from backend.agent import TurnContext, run_turn
 from backend.app import app
 from backend.compile import compile_spec, resolve_spec
 from backend.duck import DuckSession
-from backend.examples import retrieve_examples, score
+from backend.examples import retrieve_examples, retrieve_planner_notes, score
 from backend.formula import FormulaError, compile_formula, validate_formula
 from backend.inspection import inspect_dataset
 from backend.llm import LLMResult, MockLLM
@@ -117,6 +117,50 @@ def test_examples_require_approval_and_are_scoped(tmp_path):
         assert found and found[0]["question"] == "近12个月GMV趋势"
         assert retrieve_examples(store, "owner-b", "online_retail_ii", "近12个月GMV趋势", metrics=metrics) == []
     assert score("近12个月GMV趋势", "近12个月GMV趋势") > 0.9
+
+    # A custom scorer is the seam a future hybrid/embedding retriever can use.
+    store.add_example_candidate("owner-a", "online_retail_ii", "turn-2", "另一个问题", spec)
+    custom = store.list_examples("owner-a", "online_retail_ii", "pending")
+    if custom:
+        store.set_example_status(custom[0]["example_id"], "owner-a", "approved")
+        found_custom = retrieve_examples(
+            store,
+            "owner-a",
+            "online_retail_ii",
+            "完全无关",
+            metrics=metrics,
+            scorer=lambda _q, _c, _t: 1.0,
+        )
+        assert found_custom
+    store.close()
+
+
+def test_planner_notes_require_approval_and_are_scoped(tmp_path):
+    store = Store(tmp_path / "notes.db")
+    spec = {
+        "dataset_id": "online_retail_ii",
+        "source": "order_items",
+        "intent": "trend",
+        "metrics": ["gmv"],
+    }
+    note = store.add_planner_note(
+        "owner-a",
+        "online_retail_ii",
+        "turn-note-1",
+        "近12个月GMV趋势",
+        reason="repaired",
+        spec=spec,
+        error_code="REPAIRED",
+        error_message="修正了时间范围",
+    )
+    assert note["status"] == "pending"
+    assert retrieve_planner_notes(store, "owner-a", "online_retail_ii", "近12个月GMV趋势") == []
+    store.set_planner_note_status(note["note_id"], "owner-a", "approved")
+    found = retrieve_planner_notes(store, "owner-a", "online_retail_ii", "近12个月GMV趋势")
+    assert found and found[0]["error_code"] == "REPAIRED"
+    assert found[0]["spec"]["metrics"] == ["gmv"]
+    assert retrieve_planner_notes(store, "owner-b", "online_retail_ii", "近12个月GMV趋势") == []
+    assert retrieve_planner_notes(store, "owner-a", "other_dataset", "近12个月GMV趋势") == []
     store.close()
 
 
@@ -246,10 +290,11 @@ def test_v7_turns_table_migrates_without_losing_rows(tmp_path):
     assert row["question"] == "旧问题"
     assert row["status"] == "ok"
     assert row["clarification"] is None
-    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 10
+    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 11
     assert (tmp_path / "old.sqlite3.pre-v8.bak").exists()
     assert (tmp_path / "old.sqlite3.pre-v9.bak").exists()
     assert (tmp_path / "old.sqlite3.pre-v10.bak").exists()
+    assert (tmp_path / "old.sqlite3.pre-v11.bak").exists()
     store.close()
 
 
@@ -382,3 +427,15 @@ def test_api_custom_metric_and_example_candidate(monkeypatch):
         approved = client.post(f"/api/examples/{pending[0]['example_id']}/approve")
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "approved"
+
+        down = client.post(f"/api/turns/{turn_id}/feedback", json={"value": "down"})
+        assert down.status_code == 200
+        assert down.json()["note_status"] == "pending"
+        notes = client.get("/api/planner-notes", params={"dataset_id": dataset_id}).json()
+        pending_notes = [item for item in notes["notes"] if item["status"] == "pending"]
+        assert pending_notes
+        note_approved = client.post(
+            f"/api/planner-notes/{pending_notes[0]['note_id']}/approve"
+        )
+        assert note_approved.status_code == 200, note_approved.text
+        assert note_approved.json()["status"] == "approved"

@@ -1,0 +1,88 @@
+dataset: fixture
+cases:
+  - id: upload_region_amount
+    category: upload
+    question: 各 region 的 amount 合计
+    expected: answer
+    fixture:
+      kind: upload
+      filename: sales.csv
+      csv: |
+        region,amount,date
+        华东,100,2026-01-01
+        华东,50,2026-01-02
+        华北,80,2026-01-03
+    reference_sql: |
+      SELECT region, SUM(amount) AS sum_amount
+      FROM upload
+      GROUP BY region
+      ORDER BY sum_amount DESC
+      LIMIT 10
+
+  - id: upload_funnel_conversion
+    category: funnel
+    question: 从 visit 到 pay 的漏斗转化
+    expected: answer
+    fixture:
+      kind: upload
+      filename: events.csv
+      csv: |
+        user_id,event_time,event,amount
+        1,2026-01-01,visit,0
+        1,2026-01-02,cart,0
+        1,2026-01-03,pay,10
+        2,2026-01-01,visit,0
+        2,2026-01-02,cart,0
+        3,2026-01-01,visit,0
+    reference_sql: |
+      SELECT 1 AS step_order, 'visit' AS step, 3 AS entities
+      UNION ALL SELECT 2, 'cart', 2
+      UNION ALL SELECT 3, 'pay', 1
+      LIMIT 10
+
+  - id: upload_unknown_region_clarification
+    category: value_link
+    question: 华南的 amount 合计
+    expected: clarify
+    fixture:
+      kind: upload
+      filename: sales_regions.csv
+      csv: |
+        region,amount,date
+        华东,100,2026-01-01
+        华北,80,2026-01-03
+    reference_sql: |
+      SELECT 1 LIMIT 1
+
+  - id: project_customer_spend
+    category: multi_table
+    question: 按 customers_name 看订单金额合计
+    expected: answer
+    fixture:
+      kind: project
+      name: benchmark multi-table project
+      files:
+        - filename: orders.csv
+          csv: |
+            order_id,customer_id,amount
+            1,10,100
+            2,20,200
+            3,30,300
+        - filename: customers.csv
+          csv: |
+            customer_id,name
+            10,Alice
+            20,Bob
+            30,Carol
+      primary_table: orders
+      relations:
+        - right_table: customers
+          left_column: customer_id
+          right_column: customer_id
+          join_type: left
+    reference_sql: |
+      SELECT customers_name, SUM(amount) AS sum_amount
+      FROM upload
+      GROUP BY customers_name
+      ORDER BY sum_amount DESC
+      LIMIT 10

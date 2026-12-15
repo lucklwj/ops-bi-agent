@@ -1,6 +1,6 @@
 # Phase 1：原语 AI 洞察、值域感知与评测基线
 
-> 历史记录：本页描述 Phase 1 完成时的状态；后续 Phase 2A 已将 planner 升至 v11、语料扩至 40 题，当前状态见 [`ai-phase2-context-values-retrieval.md`](ai-phase2-context-values-retrieval.md)。
+> 历史记录：本页描述 Phase 1 完成时的状态；后续 Phase 2 已将 planner 升至 v12、语料扩至 44 题，当前状态见 [`ai-phase2-context-values-retrieval.md`](ai-phase2-context-values-retrieval.md)。
 
 本轮按“先量测、再增强”的顺序完成三件事，范围小于完整 AI 优化路线：
 指标/术语的 Embedding 检索、负向记忆、自适应 Step-2 路由和显式 `context_policy` 留待后续阶段。

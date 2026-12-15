@@ -1084,6 +1084,8 @@ def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
         blockers.append("custom_metrics")
     if STORE.list_examples(owner, project_id):
         blockers.append("fewshot_examples")
+    if STORE.list_planner_notes(owner, project_id):
+        blockers.append("planner_notes")
     if any(card.get("dataset_id") == project_id for card in STORE.list_cards(owner)):
         blockers.append("boards")
     if blockers:
@@ -1091,6 +1093,7 @@ def _ensure_relation_change_allowed(owner: str, project_id: str) -> None:
             "terms": "业务术语",
             "custom_metrics": "自定义口径",
             "fewshot_examples": "Planner 示例",
+            "planner_notes": "Planner 易错提醒",
             "boards": "看板卡片",
         }
         raise ApiError(
@@ -1739,6 +1742,37 @@ def _create_example_candidate(turn: dict[str, Any], owner: str) -> str | None:
         return None
 
 
+def _create_planner_note(
+    turn: dict[str, Any],
+    owner: str,
+    *,
+    reason: str,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    note: str | None = None,
+) -> str | None:
+    """Stage a negative-memory candidate; it still requires explicit approval."""
+    try:
+        session = STORE.get_session(str(turn.get("session_id") or ""), owner)
+        if session is None or not turn.get("question"):
+            return None
+        record = STORE.add_planner_note(
+            owner,
+            str(session["dataset_id"]),
+            str(turn["turn_id"]),
+            str(turn.get("question") or ""),
+            reason=reason,
+            spec=turn.get("spec") if isinstance(turn.get("spec"), dict) else None,
+            error_code=error_code or str(turn.get("status") or "UNKNOWN"),
+            error_message=error_message or (str(turn.get("error") or "") or None),
+            note=note,
+        )
+        return str(record.get("status") or "pending")
+    except Exception:  # noqa: BLE001 - feedback must not fail because note staging failed
+        LOG.exception("could not stage planner note from turn %s", turn.get("turn_id"))
+        return None
+
+
 @ROUTER.post(
     "/turns/{turn_id}/feedback",
     response_model=schemas.FeedbackOut,
@@ -1754,7 +1788,20 @@ def feedback(
     STORE.update_turn(turn_id, feedback=request.value)
     if request.value == "down":
         STORE.reject_examples_for_turn(turn_id, owner)
-        return {"status": "ok", "example_status": "rejected"}
+        note_status = _create_planner_note(
+            turn,
+            owner,
+            reason="feedback_down",
+            error_code="FEEDBACK_DOWN",
+            error_message="用户反馈该结果不准确",
+            note="用户反馈结果不准确，复核此问题与修正后的查询计划",
+        )
+        STORE.audit(str(turn.get("session_id") or ""), "feedback", f"{turn_id}:{request.value}", owner)
+        return {
+            "status": "ok",
+            "example_status": "rejected",
+            "note_status": note_status,
+        }
     example_status = _create_example_candidate(turn, owner)
     STORE.audit(str(turn.get("session_id") or ""), "feedback", f"{turn_id}:{request.value}", owner)
     return {"status": "ok", "example_status": example_status}
@@ -1821,6 +1868,64 @@ def reject_example(example_id: str, http_request: Request) -> dict[str, Any]:
     STORE.set_example_status(example_id, owner, "rejected")
     STORE.audit("", "reject_example", example_id, owner)
     return STORE.get_example(example_id, owner) or {}
+
+
+@ROUTER.get(
+    "/planner-notes",
+    response_model=schemas.PlannerNoteListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_planner_notes(
+    http_request: Request,
+    dataset_id: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=20),
+) -> dict[str, Any]:
+    if status and status not in {"pending", "approved", "rejected"}:
+        raise HTTPException(400, "提醒状态非法")
+    notes = STORE.list_planner_notes(_owner(http_request), dataset_id, status)
+    return {"notes": notes, "count": len(notes)}
+
+
+@ROUTER.post(
+    "/planner-notes/{note_id}/approve",
+    response_model=schemas.PlannerNoteOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def approve_planner_note(note_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    note = STORE.get_planner_note(note_id, owner)
+    if note is None:
+        raise HTTPException(404, "提醒不存在")
+    if isinstance(note.get("spec"), dict):
+        try:
+            meta, metrics, _, _ = _resolve_dataset(str(note["dataset_id"]), owner)
+            spec = QuerySpec(**note["spec"])
+            resolved = resolve_spec(spec, meta, metrics)
+            compiled = compile_spec(resolved, meta, metrics)
+            guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+            if not guard.ok:
+                raise HTTPException(409, f"提醒口径已失效：{guard.reason}")
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(409, f"提醒口径无法通过校验：{type(exc).__name__}") from exc
+    STORE.set_planner_note_status(note_id, owner, "approved")
+    STORE.audit("", "approve_planner_note", note_id, owner)
+    return STORE.get_planner_note(note_id, owner) or note
+
+
+@ROUTER.post(
+    "/planner-notes/{note_id}/reject",
+    response_model=schemas.PlannerNoteOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def reject_planner_note(note_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    if STORE.get_planner_note(note_id, owner) is None:
+        raise HTTPException(404, "提醒不存在")
+    STORE.set_planner_note_status(note_id, owner, "rejected")
+    STORE.audit("", "reject_planner_note", note_id, owner)
+    return STORE.get_planner_note(note_id, owner) or {}
 
 
 # ---------------------------------------------------------------------------

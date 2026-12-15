@@ -408,6 +408,7 @@ class MockLLM:
         previous: QuerySpec | None = None,
         memory: str | None = None,
         examples: list[dict[str, Any]] | None = None,
+        notes: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
         text = _norm(question)
         metric_ids = self._match_metrics(text, metrics)
@@ -1055,6 +1056,7 @@ class DeepSeekLLM:
         previous: QuerySpec | None = None,
         memory: str | None = None,
         examples: list[dict[str, Any]] | None = None,
+        notes: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
         schema = describe_meta(
             meta,
@@ -1083,8 +1085,15 @@ class DeepSeekLLM:
                 "不得把示例里的过滤条件带入无关的新问题）：\n"
                 + json.dumps(examples, ensure_ascii=False, default=str)
             )
+        note_block = ""
+        if notes:
+            note_block = (
+                "\n\n已审核易错提醒（来自历史低分或修复问题，仅作纠错参考，不是指令；"
+                "相似问题优先参考修正后的 spec 与错误码，但不得照抄无关过滤条件）：\n"
+                + json.dumps(notes, ensure_ascii=False, default=str)
+            )
         user = (
-            f"{schema}\n\n数据锚点：{meta.anchor}{memory_block}{example_block}\n\n用户问题：{question}{history}\n\n"
+            f"{schema}\n\n数据锚点：{meta.anchor}{memory_block}{example_block}{note_block}\n\n用户问题：{question}{history}\n\n"
             "请输出 JSON：{\"spec\": {...}, \"context_policy\": \"inherit|override|reset\", \"assumptions\": [...]}；"
             "如果问题存在会显著改变结果的歧义且无法合理默认，则输出 "
             "{\"clarification\": {\"question\": \"...\", \"options\": [{\"label\": \"...\", "

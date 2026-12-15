@@ -1202,6 +1202,63 @@ def test_funnel_all_unknown_steps_is_intercepted_without_all_zero_chart():
     assert "visit" in notice["text"]
 
 
+def test_repaired_turn_stages_pending_negative_memory():
+    class RepairPlanner:
+        name = "deepseek"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def plan_spec(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(
+                    {
+                        "spec": {"source": "upload", "intent": "kpi", "metrics": ["missing_metric"]},
+                        "context_policy": "reset",
+                    },
+                    model="fake",
+                )
+            return LLMResult(
+                {
+                    "spec": {"source": "upload", "intent": "kpi", "metrics": ["sum_amount"]},
+                    "context_policy": "reset",
+                },
+                model="fake",
+            )
+
+        def write_insight(self, *args, **kwargs):
+            return LLMResult({"headline": "合计", "facts": []}, model="fake")
+
+    client = TestClient(app)
+    dataset_id = _single(client, "category,amount\nA,10\nB,20\n")
+    loaded = load_upload(dataset_id, "local")
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=RepairPlanner(),
+            mode="deepseek",
+        )
+        events = list(run_turn(context, "amount 合计"))
+    finally:
+        duck.close()
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert done["status"] == "ok"
+    assert done["repairs"] == 1
+    notes = STORE.list_planner_notes("local", dataset_id, "pending")
+    assert any(
+        note["turn_id"] == done["turn_id"]
+        and note["reason"] == "repaired"
+        and note["error_code"] == "REPAIRED"
+        for note in notes
+    )
+
+
 def test_primitive_insight_supports_legacy_write_insight_signature():
     class LegacyAdapter:
         name = "deepseek"

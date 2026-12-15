@@ -1381,9 +1381,24 @@ def test_deepseek_planner_prompt_includes_session_memory():
             return LLMResult({"spec": {"intent": "kpi", "source": "upload", "metrics": ["sum_amount"]}}, model="deepseek")
 
     llm = Capture()
-    llm.plan_spec(meta, metrics, "继续看", memory='{"goal": "看渠道"}')
+    llm.plan_spec(
+        meta,
+        metrics,
+        "继续看",
+        memory='{"goal": "看渠道"}',
+        notes=[
+            {
+                "question": "各渠道转化率",
+                "reason": "repaired",
+                "error_code": "REPAIRED",
+                "spec": {"intent": "kpi", "source": "upload", "metrics": ["sum_amount"]},
+            }
+        ],
+    )
     assert "会话分析记忆" in llm.prompt
     assert "看渠道" in llm.prompt
+    assert "已审核易错提醒" in llm.prompt
+    assert "REPAIRED" in llm.prompt
 
 
 def test_store_migrates_analysis_context_column(tmp_path):

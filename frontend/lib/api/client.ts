@@ -12,6 +12,7 @@ import type {
   HealthPayload,
   InspectionPayload,
   MonitorSummary,
+  PlannerNoteListPayload,
   PresignPayload,
   ProjectFile,
   RefreshPayload,
@@ -636,6 +637,29 @@ export function approveExample(exampleId: string): Promise<unknown> {
 
 export function rejectExample(exampleId: string): Promise<unknown> {
   return request<unknown>(`/examples/${encodeURIComponent(exampleId)}/reject`, {
+    method: "POST",
+  });
+}
+
+export function listPlannerNotes(params: {
+  datasetId?: string;
+  status?: string;
+} = {}): Promise<PlannerNoteListPayload> {
+  const query = new URLSearchParams();
+  if (params.datasetId) query.set("dataset_id", params.datasetId);
+  if (params.status) query.set("status", params.status);
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return request<PlannerNoteListPayload>(`/planner-notes${suffix}`);
+}
+
+export function approvePlannerNote(noteId: string): Promise<unknown> {
+  return request<unknown>(`/planner-notes/${encodeURIComponent(noteId)}/approve`, {
+    method: "POST",
+  });
+}
+
+export function rejectPlannerNote(noteId: string): Promise<unknown> {
+  return request<unknown>(`/planner-notes/${encodeURIComponent(noteId)}/reject`, {
     method: "POST",
   });
 }
