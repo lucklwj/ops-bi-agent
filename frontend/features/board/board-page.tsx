@@ -17,6 +17,7 @@ import {
   cancelReportJob,
   createReportJob,
   deleteCard,
+  downloadCardExport,
   downloadCardHtml,
   downloadReportArtifact,
   getBoards,
@@ -24,6 +25,7 @@ import {
   getReportJob,
   presignReportImages,
   putToPresigned,
+  refreshAllCards,
   refreshCard,
 } from "@/lib/api/client";
 import { normalizeError } from "@/lib/api/errors";
@@ -69,6 +71,8 @@ export default function BoardPage() {
   const [toast, setToast] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [exportingCard, setExportingCard] = useState<string | null>(null);
+  const [exportingFull, setExportingFull] = useState<string | null>(null);
+  const [weeklyBusy, setWeeklyBusy] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportTitle, setReportTitle] = useState("运营数据分析综合报告");
   const [reportSubtitle, setReportSubtitle] = useState("");
@@ -133,9 +137,10 @@ export default function BoardPage() {
     }
   };
 
-  const generateReport = async () => {
-    if (validSelectedIds.length === 0 || reportActive) return;
-    if (validSelectedIds.length > MAX_REPORT_CARDS) {
+  const generateReport = async (idsOverride?: string[], titleOverride?: string) => {
+    const targetIds = idsOverride ?? validSelectedIds;
+    if (targetIds.length === 0 || reportActive) return;
+    if (targetIds.length > MAX_REPORT_CARDS) {
       setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
       return;
     }
@@ -146,9 +151,9 @@ export default function BoardPage() {
     downloadedReport.current = null;
     try {
       const images: Record<string, string> = {};
-      for (let index = 0; index < validSelectedIds.length; index += 1) {
-        const cardId = validSelectedIds[index];
-        setCaptureProgress(`正在截取图表 ${index + 1}/${validSelectedIds.length}`);
+      for (let index = 0; index < targetIds.length; index += 1) {
+        const cardId = targetIds[index];
+        setCaptureProgress(`正在截取图表 ${index + 1}/${targetIds.length}`);
         await new Promise((resolve) => requestAnimationFrame(resolve));
         const png = captureRefs.current[cardId]?.() ?? null;
         if (png) {
@@ -173,19 +178,71 @@ export default function BoardPage() {
         }
       }
       const job = await createReportJob({
-        card_ids: validSelectedIds,
-        title: reportTitle.trim() || "运营数据分析综合报告",
+        card_ids: targetIds,
+        title: titleOverride || reportTitle.trim() || "运营数据分析综合报告",
         subtitle: reportSubtitle.trim() || undefined,
         scenario: reportScenario.trim() || undefined,
         ...(health.upload_mode === "presigned" ? { image_keys: imageKeys } : { images }),
         client_request_id: newRequestId(),
       });
       setReportJob(job);
-      setToast(`报告任务已提交（${validSelectedIds.length} 张看板）`);
+      setToast(`报告任务已提交（${targetIds.length} 张看板）`);
     } catch (error) {
       setReportError(normalizeError(error).userMessage);
     } finally {
       setCaptureProgress("");
+    }
+  };
+
+  const refreshAllAndGenerateWeekly = async () => {
+    if (reportActive || weeklyBusy) return;
+    const targetIds = (validSelectedIds.length ? validSelectedIds : cards.slice(0, MAX_REPORT_CARDS).map((card) => card.card_id));
+    if (!targetIds.length) return;
+    setWeeklyBusy(true);
+    try {
+      const result = await refreshAllCards(targetIds);
+      if (result.failures.length) {
+        setToast(`有 ${result.failures.length} 张卡片刷新失败，请先单独重算后重试`);
+        return;
+      }
+      const byId = new Map(result.cards.map((item) => [item.card_id, item]));
+      setCards((current) =>
+        current.map((item) => {
+          const refreshed = byId.get(item.card_id);
+          if (!refreshed) return item;
+          return {
+            ...item,
+            sql: refreshed.sql,
+            chart: refreshed.chart,
+            result: { columns: refreshed.columns, rows: refreshed.rows },
+            insight: null,
+          };
+        }),
+      );
+      if (!validSelectedIds.length) setSelectedIds(targetIds);
+      setReportOpen(true);
+      // Let refreshed charts mount and register their capture callbacks before
+      // taking report screenshots.
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await generateReport(targetIds, "本周运营周报");
+    } catch (error) {
+      setToast(`刷新失败：${normalizeError(error).userMessage}`);
+    } finally {
+      setWeeklyBusy(false);
+    }
+  };
+
+  const exportFullCard = async (card: BoardCard, format: "csv" | "xlsx") => {
+    setExportingFull(`${card.card_id}:${format}`);
+    try {
+      const { blob, filename } = await downloadCardExport(card.card_id, format);
+      triggerBlobDownload(blob, filename);
+      setToast(`已导出完整结果（${format.toUpperCase()}）`);
+    } catch (error) {
+      setToast(normalizeError(error).userMessage);
+    } finally {
+      setExportingFull(null);
     }
   };
 
@@ -367,6 +424,13 @@ export default function BoardPage() {
               {allSelected ? "取消全选" : `全选（最多 ${MAX_REPORT_CARDS}）`}
             </Button>
             <Button
+              onClick={() => void refreshAllAndGenerateWeekly()}
+              disabled={reportActive || weeklyBusy}
+            >
+              <RotateCw aria-hidden className="h-3.5 w-3.5" />
+              {weeklyBusy ? "刷新并生成中…" : "全部刷新并生成本周周报"}
+            </Button>
+            <Button
               variant="primary"
               onClick={() => {
                 if (!reportActive) {
@@ -450,6 +514,20 @@ export default function BoardPage() {
                   >
                     <Download aria-hidden className="h-3.5 w-3.5" />
                     {exportingCard === card.card_id ? "导出中…" : "导出简报"}
+                  </Button>
+                  <Button
+                    onClick={() => void exportFullCard(card, "csv")}
+                    disabled={exportingFull !== null}
+                    aria-label={`导出完整结果 CSV ${card.title}`}
+                  >
+                    {exportingFull === `${card.card_id}:csv` ? "导出中…" : "完整 CSV"}
+                  </Button>
+                  <Button
+                    onClick={() => void exportFullCard(card, "xlsx")}
+                    disabled={exportingFull !== null}
+                    aria-label={`导出完整结果 Excel ${card.title}`}
+                  >
+                    {exportingFull === `${card.card_id}:xlsx` ? "导出中…" : "完整 Excel"}
                   </Button>
                   <span className="flex-1" />
                   <Button variant="danger" onClick={() => setPendingDelete(card)}>

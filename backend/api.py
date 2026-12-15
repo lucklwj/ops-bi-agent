@@ -27,6 +27,7 @@ import duckdb
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 
 from . import schemas
 from .agent import TurnContext, run_turn, sse
@@ -36,7 +37,16 @@ from .charts import build_chart
 from .compile import SpecError, compile_spec, resolve_spec
 from .config import SETTINGS
 from .duck import DuckSession
+from .dataset_updates import (
+    complete_update,
+    create_update,
+    direct_upload_update,
+    list_updates,
+    update_payload,
+    update_targets,
+)
 from .errors import ApiError
+from .export_service import ExportError, export_spec
 from .inspection_service import schedule_inspection
 from .llm import MockLLM, build_llm, llm_mode_banner
 from .locks import dataset_lock
@@ -1088,6 +1098,160 @@ def confirm_project_relations_endpoint(
     return _project_payload(owner, project_id)
 
 
+@ROUTER.get(
+    "/datasets/{dataset_id}/update-targets",
+    response_model=schemas.UpdateTargetsOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_update_targets(dataset_id: str, http_request: Request) -> dict[str, Any]:
+    try:
+        return update_targets(_owner(http_request), dataset_id)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/updates",
+    response_model=schemas.DatasetUpdateOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def create_dataset_update(
+    dataset_id: str,
+    request: schemas.DatasetUpdateCreateRequest,
+    http_request: Request,
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    try:
+        result = create_update(
+            owner,
+            dataset_id,
+            [item.model_dump() for item in request.files],
+        )
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
+    record = STORE.get_upload(dataset_id, owner)
+    return {
+        **result,
+        "data_version": int(record.get("data_version") or 1) if record else None,
+    }
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/updates/{update_id}/files/{file_id}",
+    response_model=schemas.UpdateFileOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+async def upload_dataset_update_file(
+    dataset_id: str,
+    update_id: str,
+    file_id: str,
+    http_request: Request,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    suffix = Path(file.filename or "update.csv").suffix.lower() or ".csv"
+    incoming = SETTINGS.data_dir / "uploads" / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    temp_path = incoming / f"{uuid4().hex}{suffix}"
+    limit = SETTINGS.max_upload_mb * 1024 * 1024
+    received = 0
+    try:
+        with temp_path.open("wb") as sink:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > limit:
+                    raise ApiError(
+                        413,
+                        "FILE_TOO_LARGE",
+                        f"文件超过 {SETTINGS.max_upload_mb}MB 上限",
+                        {"max_mb": SETTINGS.max_upload_mb, "received": received},
+                    )
+                sink.write(chunk)
+        if received == 0:
+            raise ApiError(400, "EMPTY_FILE", "文件为空")
+        try:
+            direct_upload_update(
+                owner,
+                dataset_id,
+                update_id,
+                file_id,
+                temp_path,
+                file.filename or "update.csv",
+            )
+        except ProjectError as exc:
+            raise _project_error(exc) from exc
+    finally:
+        temp_path.unlink(missing_ok=True)
+    record = STORE.get_dataset_update_file(update_id, file_id, owner)
+    if record is None:
+        raise ApiError(404, "NOT_FOUND", "更新文件不存在")
+    return {
+        "file_id": record["file_id"],
+        "filename": record.get("filename"),
+        "target_table": record["target_table"],
+        "mode": record["mode"],
+        "key_columns": json.loads(record.get("key_columns_json") or "[]"),
+        "status": record["status"],
+        "rows": record.get("rows") or 0,
+        "error": record.get("error"),
+    }
+
+
+@ROUTER.post(
+    "/datasets/{dataset_id}/updates/{update_id}/complete",
+    response_model=schemas.DatasetUpdateOut,
+    status_code=202,
+    responses=schemas.ERROR_RESPONSES,
+)
+def complete_dataset_update(
+    dataset_id: str, update_id: str, http_request: Request
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    try:
+        complete_update(owner, dataset_id, update_id)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+    except StorageError as exc:
+        raise ApiError(503, "STORAGE_UNAVAILABLE", "对象存储不可用") from exc
+    try:
+        return update_payload(owner, dataset_id, update_id)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+
+
+@ROUTER.get(
+    "/datasets/{dataset_id}/updates/{update_id}",
+    response_model=schemas.DatasetUpdateOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def get_dataset_update(
+    dataset_id: str, update_id: str, http_request: Request
+) -> dict[str, Any]:
+    try:
+        return update_payload(_owner(http_request), dataset_id, update_id)
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+
+
+@ROUTER.get(
+    "/datasets/{dataset_id}/updates",
+    response_model=schemas.DatasetUpdateListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_dataset_updates(dataset_id: str, http_request: Request) -> dict[str, Any]:
+    try:
+        return {"updates": list_updates(_owner(http_request), dataset_id)}
+    except ProjectError as exc:
+        raise _project_error(exc) from exc
+
+
 def _inspection_payload(record: dict[str, Any] | None) -> dict[str, Any]:
     record = record or {"status": "pending", "findings": []}
     return {
@@ -1324,6 +1488,126 @@ def get_turn(turn_id: str, http_request: Request) -> dict[str, Any]:
     return record
 
 
+def _chart_labels(chart: Any) -> dict[str, str]:
+    if isinstance(chart, dict):
+        labels = chart.get("labels")
+        if isinstance(labels, dict):
+            return {str(key): str(value) for key, value in labels.items()}
+        nested = chart.get("chart")
+        if isinstance(nested, dict) and isinstance(nested.get("labels"), dict):
+            return {str(key): str(value) for key, value in nested["labels"].items()}
+    return {}
+
+
+def _export_turn(turn_id: str, owner: str, fmt: str, step_id: str | None) -> FileResponse:
+    from .project_uploads import ensure_project_folder
+
+    turn = STORE.get_turn(turn_id, owner)
+    if turn is None:
+        raise ApiError(404, "NOT_FOUND", "查询不存在")
+    session = STORE.get_session(str(turn.get("session_id") or ""), owner)
+    if session is None:
+        raise ApiError(404, "NOT_FOUND", "原始会话不存在")
+    spec = turn.get("spec")
+    labels = _chart_labels(turn.get("chart"))
+    if step_id:
+        step = next((item for item in (turn.get("steps") or []) if item.get("step_id") == step_id), None)
+        if step is None:
+            raise ApiError(404, "STEP_NOT_FOUND", "分析步骤不存在")
+        spec = step.get("spec")
+        labels = _chart_labels(step.get("chart"))
+    if not isinstance(spec, dict):
+        raise ApiError(409, "EXPORT_NO_SPEC", "该查询没有可复用的口径")
+    dataset_id = str(session["dataset_id"])
+    if dataset_id.startswith("up_"):
+        ensure_project_folder(dataset_id, owner)
+    with dataset_lock(dataset_id):
+        try:
+            meta, metrics, duck_path, _ = _resolve_dataset(dataset_id, owner)
+            exported = export_spec(
+                meta,
+                metrics,
+                duck_path,
+                QuerySpec(**spec),
+                fmt=fmt,
+                labels=labels,
+                base_name=f"query-{turn_id}",
+            )
+        except ExportError as exc:
+            raise ApiError(exc.status, exc.code, str(exc), exc.details) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(503, "EXPORT_FAILED", f"导出失败：{type(exc).__name__}") from exc
+    STORE.audit(str(turn.get("session_id") or ""), "export_turn", f"{turn_id}:{fmt}:{exported.rows}", owner)
+    return FileResponse(
+        exported.path,
+        media_type=exported.media_type,
+        filename=exported.filename,
+        background=BackgroundTask(shutil.rmtree, exported.path.parent, ignore_errors=True),
+    )
+
+
+def _export_card(card_id: str, owner: str, fmt: str) -> FileResponse:
+    from .project_uploads import ensure_project_folder
+
+    card = STORE.get_card(card_id, owner)
+    if card is None:
+        raise ApiError(404, "NOT_FOUND", "卡片不存在")
+    spec = card.get("spec")
+    if not isinstance(spec, dict):
+        raise ApiError(409, "EXPORT_NO_SPEC", "该卡片没有可复用的口径")
+    dataset_id = str(card.get("dataset_id") or "")
+    if not dataset_id:
+        raise ApiError(409, "EXPORT_NO_SPEC", "卡片缺少数据集")
+    if dataset_id.startswith("up_"):
+        ensure_project_folder(dataset_id, owner)
+    with dataset_lock(dataset_id):
+        try:
+            meta, metrics, duck_path, _ = _resolve_dataset(dataset_id, owner)
+            exported = export_spec(
+                meta,
+                metrics,
+                duck_path,
+                QuerySpec(**spec),
+                fmt=fmt,
+                labels=_chart_labels(card.get("chart")),
+                base_name=f"card-{card_id}",
+            )
+        except ExportError as exc:
+            raise ApiError(exc.status, exc.code, str(exc), exc.details) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(503, "EXPORT_FAILED", f"导出失败：{type(exc).__name__}") from exc
+    STORE.audit("", "export_card", f"{card_id}:{fmt}:{exported.rows}", owner)
+    return FileResponse(
+        exported.path,
+        media_type=exported.media_type,
+        filename=exported.filename,
+        background=BackgroundTask(shutil.rmtree, exported.path.parent, ignore_errors=True),
+    )
+
+
+@ROUTER.get("/turns/{turn_id}/export")
+def export_turn(
+    turn_id: str,
+    http_request: Request,
+    fmt: str = Query(default="csv", alias="format", pattern="^(csv|xlsx)$"),
+    step_id: str | None = Query(default=None, max_length=32),
+) -> FileResponse:
+    return _export_turn(turn_id, _owner(http_request), fmt, step_id)
+
+
+@ROUTER.get("/boards/{card_id}/export")
+def export_card_full(
+    card_id: str,
+    http_request: Request,
+    fmt: str = Query(default="csv", alias="format", pattern="^(csv|xlsx)$"),
+) -> FileResponse:
+    return _export_card(card_id, _owner(http_request), fmt)
+
+
 def _create_example_candidate(turn: dict[str, Any], owner: str) -> str | None:
     """Create a pending Planner example from a successful, approved-up turn.
 
@@ -1537,62 +1821,94 @@ def delete_card(card_id: str, http_request: Request) -> dict[str, str]:
     return {"status": "deleted"}
 
 
+def _refresh_card_snapshot(card_id: str, owner: str) -> dict[str, Any]:
+    card = STORE.get_card(card_id, owner)
+    if card is None:
+        raise HTTPException(404, "卡片不存在")
+    dataset_id = str(card.get("dataset_id") or "")
+    if not dataset_id:
+        raise HTTPException(409, "卡片缺少数据集")
+    with dataset_lock(dataset_id):
+        try:
+            meta, metrics, duck_path, _ = _resolve_dataset(dataset_id, owner)
+            spec = QuerySpec(**card["spec"])
+            resolved = resolve_spec(spec, meta, metrics)
+            compiled = compile_spec(resolved, meta, metrics)
+            guard = guard_sql(compiled.sql, allowed_tables_for(meta))
+            if not guard.ok:
+                raise HTTPException(400, guard.reason)
+            duck = DuckSession(duck_path, read_only=True)
+            try:
+                result = duck.query(compiled.sql)
+            finally:
+                duck.close()
+        except HTTPException:
+            raise
+        except SpecError as exc:
+            raise HTTPException(409, f"卡片口径在当前数据上无法执行：{exc}") from exc
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise HTTPException(422, "卡片口径无效，请重新固定该图表") from exc
+        except duckdb.Error as exc:
+            raise HTTPException(503, "查询执行失败，请稍后重试") from exc
+
+        refs = [metrics[metric_id] for metric_id in resolved.metrics if metric_id in metrics]
+        issues = validate_result(resolved, refs, result, meta)
+        errors = [issue for issue in issues if issue.level == "error"]
+        if errors:
+            raise HTTPException(422, errors[0].message)
+        chart = build_chart(resolved, meta, refs, result)
+        STORE.update_card(
+            card_id,
+            spec=resolved.model_dump(mode="json"),
+            sql=compiled.sql,
+            chart=chart.model_dump(mode="json"),
+            result={"columns": result.columns, "rows": result.rows},
+            insight=None,
+        )
+        return {
+            "card_id": card_id,
+            "sql": compiled.sql,
+            "columns": result.columns,
+            "rows": result.rows,
+            "row_count": result.row_count,
+            "chart": chart.model_dump(mode="json"),
+            "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        }
+
+
 @ROUTER.post(
     "/boards/{card_id}/refresh",
     response_model=schemas.RefreshOut,
     responses=schemas.ERROR_RESPONSES,
 )
 def refresh_card(card_id: str, http_request: Request) -> dict[str, Any]:
+    return _refresh_card_snapshot(card_id, _owner(http_request))
+
+
+@ROUTER.post(
+    "/boards/refresh-all",
+    response_model=schemas.RefreshAllOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def refresh_all_cards(
+    request: schemas.RefreshAllRequest, http_request: Request
+) -> dict[str, Any]:
     owner = _owner(http_request)
-    card = STORE.get_card(card_id, owner)
-    if card is None:
-        raise HTTPException(404, "卡片不存在")
-    try:
-        meta, metrics, duck_path, _ = _resolve_dataset(card["dataset_id"], owner)
-        spec = QuerySpec(**card["spec"])
-        resolved = resolve_spec(spec, meta, metrics)
-        compiled = compile_spec(resolved, meta, metrics)
-        guard = guard_sql(compiled.sql, allowed_tables_for(meta))
-        if not guard.ok:
-            raise HTTPException(400, guard.reason)
-        duck = DuckSession(duck_path, read_only=True)
+    cards = STORE.list_cards(owner)
+    by_id = {card["card_id"]: card for card in cards}
+    ordered = [card_id for card_id in request.card_ids if card_id in by_id]
+    if not request.card_ids:
+        ordered = [card["card_id"] for card in cards[:50]]
+    refreshed = []
+    failures = []
+    for card_id in ordered:
         try:
-            result = duck.query(compiled.sql)
-        finally:
-            duck.close()
-    except HTTPException:
-        raise
-    except SpecError as exc:
-        raise HTTPException(409, f"卡片口径在当前数据上无法执行：{exc}") from exc
-    except (ValidationError, TypeError, ValueError) as exc:
-        raise HTTPException(422, "卡片口径无效，请重新固定该图表") from exc
-    except duckdb.Error as exc:
-        raise HTTPException(503, "查询执行失败，请稍后重试") from exc
-
-    refs = [metrics[metric_id] for metric_id in resolved.metrics if metric_id in metrics]
-    issues = validate_result(resolved, refs, result, meta)
-    errors = [issue for issue in issues if issue.level == "error"]
-    if errors:
-        raise HTTPException(422, errors[0].message)
-
-    chart = build_chart(resolved, meta, refs, result)
-    STORE.update_card(
-        card_id,
-        spec=resolved.model_dump(mode="json"),
-        sql=compiled.sql,
-        chart=chart.model_dump(mode="json"),
-        result={"columns": result.columns, "rows": result.rows},
-        insight=None,
-    )
-    return {
-        "card_id": card_id,
-        "sql": compiled.sql,
-        "columns": result.columns,
-        "rows": result.rows,
-        "row_count": result.row_count,
-        "chart": chart.model_dump(mode="json"),
-        "generated_at": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
-    }
+            refreshed.append(_refresh_card_snapshot(card_id, owner))
+        except HTTPException as exc:
+            failures.append({"card_id": card_id, "error": str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 - one bad card must not block the rest
+            failures.append({"card_id": card_id, "error": f"刷新失败：{type(exc).__name__}"})
+    return {"cards": refreshed, "failures": failures}
 
 
 def _md_cell(value: Any) -> str:

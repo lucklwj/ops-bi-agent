@@ -110,11 +110,15 @@ SENTRY_DSN=<可选>
 LOG_JSON=true
 ```
 
-P2 使用 schema v9；首次启动会在旧 SQLite 上写 `.pre-v9.bak`，然后做加法迁移
-（新增 `upload_files` / `upload_relations` 和 `uploads` 关联字段）。数据库快照由
-现有 TOS 备份自动覆盖。若升级了 `DATA_BUNDLE_KEY` 指向的数据包，需要同步更新
+P3 使用 schema v10；首次启动会在旧 SQLite 上写 `.pre-v10.bak`，然后做加法迁移
+（数据更新历史表、`uploads.data_version` 等）。数据库快照由现有 TOS 备份自动
+覆盖。若升级了 `DATA_BUNDLE_KEY` 指向的数据包，需要同步更新
 `DATA_BUNDLE_SHA256`；当前 `prepared-data-v1` 的 RFM 分位在 v8 中增加了稳定
 tie-breaker，避免随机分组。
+
+导出接口默认上限：`MAX_EXPORT_ROWS=100000`、`MAX_EXPORT_BYTES=50000000`、
+`EXPORT_TIMEOUT_SECONDS=60`。数据更新与看板刷新使用同一 dataset 锁；上线前请在
+环境变量中显式配置这些上限和 `PROJECT_VIEW_TIMEOUT_SECONDS`。
 
 多文件项目在 TOS 模式下会为每个文件生成独立预签名地址，上传完成后项目归档仍为
 `uploads/{owner}/{project_id}.zip`；API Gateway 只接收小 JSON，不接收文件本体。

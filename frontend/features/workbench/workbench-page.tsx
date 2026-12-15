@@ -14,6 +14,7 @@ import { ChatTurn } from "@/features/workbench/components/chat-turn";
 import { Composer } from "@/features/workbench/components/composer";
 import { DatasetPicker } from "@/features/workbench/components/dataset-picker";
 import { DatasetSummary, ProfilePanel } from "@/features/workbench/components/dataset-summary";
+import { DatasetUpdateDialog } from "@/features/workbench/components/dataset-update-dialog";
 import { ExamplesDialog } from "@/features/workbench/components/examples-dialog";
 import { InspectionPanel } from "@/features/workbench/components/inspection-panel";
 import { PendingProjects } from "@/features/workbench/components/pending-projects";
@@ -39,6 +40,7 @@ import { isAppError, normalizeError } from "@/lib/api/errors";
 import type {
   ChartPayload,
   Dataset,
+  DatasetUpdate,
   LlmMode,
   SessionPayload,
   UploadProject,
@@ -91,6 +93,7 @@ export default function WorkbenchPage() {
   const [toast, setToast] = useState("");
   const [uploading, setUploading] = useState(false);
   const [project, setProject] = useState<UploadProject | null>(null);
+  const [updateDataset, setUpdateDataset] = useState<Dataset | null>(null);
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [pendingProjects, setPendingProjects] = useState<UploadProjectSummary[]>([]);
   const [pendingBusyId, setPendingBusyId] = useState<string | null>(null);
@@ -250,6 +253,12 @@ export default function WorkbenchPage() {
     } catch (error) {
       setToast(`创建会话失败：${normalizeError(error).userMessage}`);
     }
+  }
+
+  function onDatasetUpdated(update: DatasetUpdate) {
+    setToast(`数据已更新到 v${update.data_version ?? "?"}；看板卡片可在看板页一键刷新`);
+    void loadDatasets();
+    if (sessionId) void reloadSession();
   }
 
   async function resumeProject(projectId: string) {
@@ -427,6 +436,7 @@ export default function WorkbenchPage() {
           onRetry={() => void loadDatasets()}
           onSelect={(dataset) => void startDataset(dataset)}
           onUpload={(files) => void handleUploadFiles(files)}
+          onUpdate={(dataset) => setUpdateDataset(dataset)}
           pending={
             <PendingProjects
               projects={pendingProjects}
@@ -441,6 +451,12 @@ export default function WorkbenchPage() {
           project={project}
           onClose={() => setProjectDialogOpen(false)}
           onConfirmed={(projectId) => void startProject(projectId)}
+        />
+        <DatasetUpdateDialog
+          dataset={updateDataset}
+          open={Boolean(updateDataset)}
+          onClose={() => setUpdateDataset(null)}
+          onUpdated={onDatasetUpdated}
         />
         <Dialog
           open={Boolean(discardTarget)}
@@ -525,6 +541,9 @@ export default function WorkbenchPage() {
           <div className="flex flex-wrap gap-1.5 border-t border-line px-4 py-3">
             <Button onClick={() => setSemanticsOpen(true)}>业务术语与口径</Button>
             <Button onClick={() => setExamplesOpen(true)}>示例库</Button>
+            {dataset.id.startsWith("up_") ? (
+              <Button onClick={() => setUpdateDataset(dataset)}>更新数据</Button>
+            ) : null}
           </div>
         </Card>
 
@@ -675,6 +694,12 @@ export default function WorkbenchPage() {
         open={examplesOpen}
         datasetId={dataset.id}
         onClose={() => setExamplesOpen(false)}
+      />
+      <DatasetUpdateDialog
+        dataset={updateDataset}
+        open={Boolean(updateDataset)}
+        onClose={() => setUpdateDataset(null)}
+        onUpdated={onDatasetUpdated}
       />
 
       <Toast message={toast} />

@@ -97,9 +97,21 @@ def _render_table(
     *,
     limit: int = 30,
     table_class: str = "report-table",
+    analysis_kind: str | None = None,
+    model_summary: dict[str, Any] | None = None,
 ) -> str:
     if not columns or not rows:
         return ""
+    if analysis_kind == "pareto":
+        truncated = []
+        share_index = columns.index("cumulative_share") if "cumulative_share" in columns else -1
+        for row in rows:
+            truncated.append(row)
+            if share_index >= 0 and len(row) > share_index:
+                share = row[share_index]
+                if isinstance(share, (int, float)) and share >= 0.8:
+                    break
+        rows = truncated
     ths = "".join(f"<th>{_esc(labels.get(col, col))}</th>" for col in columns)
     body_rows: list[str] = []
     for row in rows[:limit]:
@@ -107,14 +119,29 @@ def _render_table(
         for idx, cell in enumerate(row):
             col = columns[idx] if idx < len(columns) else ""
             is_num = isinstance(cell, (int, float)) and not isinstance(cell, bool)
-            cls = ' class="num"' if is_num else ""
-            tds.append(f"<td{cls}>{_esc(_format_cell(cell, formats.get(col)))}</td>")
+            classes = ["num"] if is_num else []
+            rendered = _format_cell(cell, formats.get(col))
+            if analysis_kind == "cohort" and col.startswith("retention_") and isinstance(cell, (int, float)):
+                bucket = min(4, max(0, int(float(cell) * 5)))
+                classes.append(f"heat-{bucket}")
+            if analysis_kind == "period_compare" and col in {"qoq", "yoy"} and isinstance(cell, (int, float)):
+                classes.append("delta-up" if cell > 0 else "delta-down" if cell < 0 else "delta-flat")
+                rendered = ("▲ " if cell > 0 else "▼ " if cell < 0 else "") + rendered
+            cls = f' class="{" ".join(classes)}"' if classes else ""
+            tds.append(f"<td{cls}>{_esc(rendered)}</td>")
         body_rows.append(f"<tr>{''.join(tds)}</tr>")
+    note = ""
+    if analysis_kind == "pareto" and model_summary and model_summary.get("cr80_value_share") is not None:
+        note = (
+            '<p class="table-note">集中度：前 '
+            f"{_esc(str(round((model_summary.get('cr80_item_share') or 0) * 100, 1)))}% "
+            f"对象贡献 {_esc(str(round(model_summary.get('cr80_value_share') * 100, 1)))}%</p>"
+        )
     return (
         f'<div class="table-wrap"><table class="{table_class}">'
         f"<thead><tr>{ths}</tr></thead>"
         f"<tbody>{''.join(body_rows)}</tbody>"
-        "</table></div>"
+        f"</table>{note}</div>"
     )
 
 
@@ -163,6 +190,50 @@ def _extract_overview_metrics(cards: list[dict[str, Any]]) -> list[tuple[str, st
         formats = chart.get("number_format") or {}
         dataset = str(card.get("dataset_name") or card.get("dataset_id") or "—")
         note = str(chart.get("note") or "最新口径结果")
+        kind = chart.get("analysis_kind")
+        summary = chart.get("model_summary") or {}
+        if kind in {"cohort", "funnel", "pareto", "period_compare"} and summary:
+            title = f"{card.get('title') or kind}"
+            if kind == "funnel":
+                total = summary.get("total_conversion")
+                parts = []
+                if isinstance(total, (int, float)):
+                    parts.append(f"总转化 {format_value(total, 'percent')}")
+                if summary.get("biggest_drop_step") and isinstance(summary.get("biggest_drop_rate"), (int, float)):
+                    parts.append(
+                        f"最大流失 {summary['biggest_drop_step']} "
+                        f"{format_value(-abs(summary['biggest_drop_rate']), 'percent')}"
+                    )
+                value = "；".join(parts) or "—"
+            elif kind == "cohort":
+                parts = []
+                if isinstance(summary.get("avg_retention_1"), (int, float)):
+                    parts.append(f"首期平均留存 {format_value(summary['avg_retention_1'], 'percent')}")
+                if summary.get("latest_complete_cohort"):
+                    parts.append(f"最近完整队列 {summary['latest_complete_cohort']}")
+                value = "；".join(parts) or "—"
+            elif kind == "pareto":
+                item_share = summary.get("cr80_item_share")
+                value_share = summary.get("cr80_value_share")
+                value = (
+                    f"CR80：前 {format_value(item_share, 'percent')} 对象贡献 "
+                    f"{format_value(value_share, 'percent')}"
+                    if isinstance(item_share, (int, float)) and isinstance(value_share, (int, float))
+                    else "—"
+                )
+            else:
+                current_value = summary.get("current")
+                current_format = (chart.get("number_format") or {}).get("current", "number")
+                parts = []
+                if isinstance(current_value, (int, float)):
+                    parts.append(f"本期 {format_value(current_value, current_format)}")
+                if isinstance(summary.get("qoq"), (int, float)):
+                    parts.append(f"环比 {format_value(summary['qoq'], 'percent')}")
+                if isinstance(summary.get("yoy"), (int, float)):
+                    parts.append(f"同比 {format_value(summary['yoy'], 'percent')}")
+                value = "（" + "，".join(parts) + "）" if parts else "—"
+            rows_out.append((title, value, dataset, note))
+            continue
         y_cols = [col for col in (chart.get("y") or []) if col in columns]
         if not y_cols:
             y_cols = [col for col in columns if isinstance(rows[0][columns.index(col)], (int, float))]
@@ -266,7 +337,11 @@ def render_card_brief_html(card: dict[str, Any], image: str | None = None) -> st
 
     table_html = ""
     if columns and rows:
-        rendered = _render_table(columns, rows, labels, formats, limit=50, table_class="brief-table")
+        rendered = _render_table(
+            columns, rows, labels, formats, limit=50, table_class="brief-table",
+            analysis_kind=chart.get("analysis_kind"),
+            model_summary=chart.get("model_summary") or {},
+        )
         table_html = f'<section class="card-block"><h2>数据明细（前 {min(len(rows), 50)} 行）</h2>{rendered}</section>'
 
     sql_html = ""
@@ -313,6 +388,15 @@ def render_card_brief_html(card: dict[str, Any], image: str | None = None) -> st
     .brief-table th {{ background: #f8fafc; color: #475569; text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }}
     .brief-table td {{ padding: 7px 10px; border-bottom: 1px solid #f1f5f9; }}
     .brief-table td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    .brief-table td.heat-0 {{ background: #f8fafc; }}
+    .brief-table td.heat-1 {{ background: #e0f2fe; }}
+    .brief-table td.heat-2 {{ background: #bae6fd; }}
+    .brief-table td.heat-3 {{ background: #7dd3fc; }}
+    .brief-table td.heat-4 {{ background: #38bdf8; color: #0c4a6e; font-weight: 700; }}
+    .delta-up {{ color: #047857; font-weight: 700; }}
+    .delta-down {{ color: #b91c1c; font-weight: 700; }}
+    .delta-flat {{ color: #64748b; }}
+    .table-note {{ margin: 6px 0 0; font-size: 12px; color: #475569; }}
     pre {{ margin: 0; background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.6; }}
     .footer {{ text-align: center; font-size: 12px; color: #94a3b8; margin-top: 16px; }}
     @media print {{
@@ -406,7 +490,11 @@ def render_board_report_html(
             insight = card.get("insight") or {}
             narrative = str(insight.get("headline") or f"以下展示「{card_title}」的核心数据结果与分布表现。")
 
-        table_html = _render_table(columns, rows, labels, formats, limit=25, table_class="report-table")
+        table_html = _render_table(
+            columns, rows, labels, formats, limit=25, table_class="report-table",
+            analysis_kind=chart.get("analysis_kind"),
+            model_summary=chart.get("model_summary") or {},
+        )
 
         clean_img = validate_png_data_url(images.get(card_id))
         figure_html = ""
@@ -638,6 +726,15 @@ def render_board_report_html(
     .report-table td.num {{
       font-variant-numeric: tabular-nums;
     }}
+    .report-table td.heat-0 {{ background: #f8fafc; }}
+    .report-table td.heat-1 {{ background: #e0f2fe; }}
+    .report-table td.heat-2 {{ background: #bae6fd; }}
+    .report-table td.heat-3 {{ background: #7dd3fc; }}
+    .report-table td.heat-4 {{ background: #38bdf8; color: #0c4a6e; font-weight: 700; }}
+    .delta-up {{ color: #047857; font-weight: 700; }}
+    .delta-down {{ color: #b91c1c; font-weight: 700; }}
+    .delta-flat {{ color: #64748b; }}
+    .table-note {{ margin: 6px 0 0; font-size: 12px; color: #475569; }}
     .report-figure {{
       margin: 18px auto 20px;
       text-align: center;

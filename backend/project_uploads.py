@@ -527,6 +527,168 @@ def _file_labels(project_id: str, file: dict[str, Any]) -> dict[str, str]:
         return {}
 
 
+def build_project_snapshot(
+    project_id: str,
+    owner_id: str,
+    staging_db: Path,
+    tables: dict[str, Path],
+    primary_table: str,
+    relations: list[dict[str, Any]],
+    project_name: str,
+    labels_by_table: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Build a project DB + meta payload from existing base Parquet files.
+
+    Used by data updates, which must rebuild the final VIEW without mutating the
+    currently published project folder. The caller commits the resulting DB/meta.
+    """
+    if staging_db.exists():
+        staging_db.unlink()
+    create_project_database(staging_db, tables)
+    conn = duckdb.connect(str(staging_db))
+    timeout_timer = threading.Timer(
+        max(1, SETTINGS.project_view_timeout_seconds), conn.interrupt
+    )
+    timeout_timer.daemon = True
+    timeout_timer.start()
+    try:
+        base = {table_name: _columns(conn, table_name) for table_name in tables}
+        for relation in relations:
+            right_table = str(relation["right_table"])
+            left_col = str(relation.get("left_column") or relation.get("left_key") or "")
+            right_col = str(relation["right_column"])
+            left_cols = dict(base[primary_table])
+            right_cols = dict(base[right_table])
+            if left_col not in left_cols:
+                raise ProjectError(f"左侧字段不存在：{left_col}", "RELATION_COLUMN_MISSING")
+            if right_col not in right_cols:
+                raise ProjectError(f"右侧字段不存在：{right_col}", "RELATION_COLUMN_MISSING")
+            left_family = _type_family(left_cols[left_col])
+            right_family = _type_family(right_cols[right_col])
+            if left_family is None or right_family is None or left_family != right_family:
+                raise ProjectError(
+                    "关联键类型不兼容",
+                    "RELATION_TYPE_MISMATCH",
+                    details={
+                        "left_column": left_col,
+                        "left_type": left_cols[left_col],
+                        "right_column": right_col,
+                        "right_type": right_cols[right_col],
+                    },
+                )
+            diagnostic = _diagnose_key(conn, right_table, right_col)
+            eligible, reason = _relation_eligible(diagnostic)
+            if not eligible:
+                raise ProjectError(
+                    f"{right_table}.{right_col} 不能作为关联键：{reason}",
+                    "RELATION_KEY_INVALID",
+                    409,
+                    {"right_table": right_table, "right_column": right_col, **diagnostic},
+                )
+        select_parts = [f'p."{name}" AS "{name}"' for name, _ in base[primary_table]]
+        used = {name for name, _ in base[primary_table]}
+        label_map: dict[str, str] = {}
+        primary_labels = labels_by_table.get(primary_table, {})
+        for name, _ in base[primary_table]:
+            label_map[name] = primary_labels.get(name, name)
+        for index, relation in enumerate(relations):
+            table = str(relation["right_table"])
+            alias = f"j{index + 1}"
+            labels = labels_by_table.get(table, {})
+            for name, _ in base[table]:
+                candidate = f"{table}_{name}"
+                suffix = 2
+                while candidate in used:
+                    candidate = f"{table}_{name}_{suffix}"
+                    suffix += 1
+                used.add(candidate)
+                select_parts.append(f'{alias}."{name}" AS "{candidate}"')
+                label_map[candidate] = f"{table} · {labels.get(name, name)}"
+        join_sql = []
+        for index, relation in enumerate(relations):
+            alias = f"j{index + 1}"
+            join_type = "LEFT" if relation.get("join_type", "left") == "left" else "INNER"
+            left_col = relation.get("left_column") or relation.get("left_key")
+            join_sql.append(
+                f'{join_type} JOIN "{relation["right_table"]}" {alias} '
+                f'ON p."{left_col}" = {alias}."{relation["right_column"]}"'
+            )
+        view_sql = (
+            f"CREATE VIEW \"upload\" AS SELECT {', '.join(select_parts)} "
+            f'FROM "{primary_table}" p ' + " ".join(join_sql)
+        )
+        temporal = [
+            name for name, type_name in base[primary_table]
+            if "DATE" in type_name.upper() or "TIMESTAMP" in type_name.upper()
+        ]
+        primary_time = temporal[0] if temporal else ""
+        traps = []
+        if relations:
+            traps.append(
+                f"当前分析视图 upload 由主表 {primary_table} 关联 "
+                f"{', '.join(str(item['right_table']) for item in relations)} 构成"
+            )
+        for relation in relations:
+            unmatched = _unmatched_count(conn, primary_table, relation)
+            if unmatched:
+                total = int(conn.execute(f'SELECT COUNT(*) FROM "{primary_table}"').fetchone()[0] or 0)
+                pct = (unmatched / total * 100) if total else 0.0
+                if relation.get("join_type", "left") == "left":
+                    traps.append(
+                        f"LEFT JOIN 有 {unmatched}/{total}（{pct:.1f}%）主表行未匹配到 "
+                        f"{relation['right_table']}，{relation['right_table']}_* 字段为空"
+                    )
+                else:
+                    traps.append(
+                        f"INNER JOIN 丢弃了 {unmatched}/{total}（{pct:.1f}%）未匹配到 "
+                        f"{relation['right_table']} 的主表行"
+                    )
+        conn.execute(view_sql)
+        row_count = int(conn.execute('SELECT COUNT(*) FROM "upload"').fetchone()[0] or 0)
+        timeout_timer.cancel()
+        conn.close()
+        conn = None
+        profile = duckdb.connect(str(staging_db))
+        try:
+            meta, metrics = _generic_meta(
+                project_id,
+                project_name,
+                "upload",
+                profile,
+                row_count,
+                time_field=primary_time,
+                labels=label_map,
+            )
+        finally:
+            profile.close()
+        meta.traps = [*meta.traps, *traps]
+        meta.subtitle = f"多表项目 · {len(tables)} 个文件 · {row_count:,} 行 × {len(meta.columns)} 列"
+        return {
+            "owner_id": owner_id,
+            "meta": meta.model_dump(mode="json"),
+            "metrics": [metric.model_dump() for metric in metrics.values()],
+            "project": {
+                "kind": "project",
+                "name": project_name,
+                "primary_table": primary_table,
+                "relations": [
+                    {
+                        "left_table": primary_table,
+                        "left_column": item.get("left_column") or item.get("left_key", ""),
+                        "right_table": item["right_table"],
+                        "right_column": item["right_column"],
+                        "join_type": item.get("join_type", "left"),
+                    }
+                    for item in relations
+                ],
+            },
+        }
+    finally:
+        if conn is not None:
+            timeout_timer.cancel()
+            conn.close()
+
+
 def _unmatched_count(
     conn: duckdb.DuckDBPyConnection,
     primary: str,

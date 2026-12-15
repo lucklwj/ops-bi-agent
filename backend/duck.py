@@ -20,6 +20,10 @@ from .config import SETTINGS
 from .models import ResultSet
 
 
+class ExportLimitError(RuntimeError):
+    """The export query produced more rows than the configured safe cap."""
+
+
 def jsonable(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -88,6 +92,45 @@ class DuckSession:
             truncated=truncated,
             elapsed_ms=elapsed_ms,
         )
+
+    def export_batches(
+        self,
+        sql: str,
+        max_rows: int,
+        *,
+        batch_size: int = 2000,
+        timeout_seconds: float | None = None,
+    ):
+        """Yield ``(columns, rows)`` batches without materializing the full result.
+
+        The first yield carries the column header and an empty row batch. The
+        lock and timeout are held for the lifetime of the iterator.
+        """
+        limit = max(1, max_rows)
+        with self._lock:
+            if self._conn is None:
+                self.open()
+            assert self._conn is not None
+            timer = threading.Timer(
+                timeout_seconds or SETTINGS.export_timeout_seconds, self._conn.interrupt
+            )
+            timer.daemon = True
+            timer.start()
+            try:
+                cursor = self._conn.execute(sql)
+                columns = [description[0] for description in cursor.description or []]
+                yield columns, []
+                total = 0
+                while True:
+                    rows = cursor.fetchmany(batch_size)
+                    if not rows:
+                        break
+                    total += len(rows)
+                    if total > limit:
+                        raise ExportLimitError(f"export exceeds {limit} rows")
+                    yield [], rows
+            finally:
+                timer.cancel()
 
     def scalar(self, sql: str) -> Any:
         with self._lock:

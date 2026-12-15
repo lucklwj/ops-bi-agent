@@ -1,0 +1,20 @@
+import { expect, test } from "@playwright/test";
+import path from "node:path";
+
+test("上传数据集可从工作台原地更新并保留看板入口", async ({ page }) => {
+  await page.goto("/workbench");
+  await page.locator("#csv-upload").setInputFiles(path.join(__dirname, "fixtures", "orders.csv"));
+  await expect(page).toHaveURL(/session=/, { timeout: 60_000 });
+  await expect(page.getByRole("button", { name: "更新数据" })).toBeVisible({ timeout: 60_000 });
+
+  await page.getByRole("button", { name: "更新数据" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("heading", { name: "更新数据集" })).toBeVisible({ timeout: 30_000 });
+  await dialog.locator("#update-files").setInputFiles(path.join(__dirname, "fixtures", "orders_update.csv"));
+  await dialog.getByRole("button", { name: "开始更新" }).click();
+  await expect(dialog).toBeHidden({ timeout: 60_000 });
+  await expect(page.getByText(/数据已更新到 v2/)).toBeVisible({ timeout: 30_000 });
+
+  await page.reload();
+  await expect(page.getByText("orders.csv").first()).toBeVisible({ timeout: 30_000 });
+});

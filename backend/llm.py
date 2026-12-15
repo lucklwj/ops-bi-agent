@@ -610,6 +610,37 @@ def _summarize_card_offline(card: dict[str, Any]) -> str:
     chart = card.get("chart") or {}
     labels = chart.get("labels") or {}
     formats = chart.get("number_format") or {}
+    summary = chart.get("model_summary") or {}
+    kind = chart.get("analysis_kind")
+    if kind == "funnel":
+        total = summary.get("total_conversion")
+        message = f"端到端转化率 {format_value(total, 'percent')}" if isinstance(total, (int, float)) else ""
+        if summary.get("biggest_drop_step"):
+            message += f"，最大流失环节 {summary['biggest_drop_step']}"
+        return message.strip("，") or "漏斗分析已生成"
+    if kind == "cohort":
+        parts = []
+        if isinstance(summary.get("avg_retention_1"), (int, float)):
+            parts.append(f"首期平均留存 {format_value(summary['avg_retention_1'], 'percent')}")
+        if summary.get("latest_complete_cohort"):
+            parts.append(f"最近完整队列 {summary['latest_complete_cohort']}")
+        return "，".join(parts) or "留存分析已生成"
+    if kind == "pareto":
+        if summary.get("cr80_item_share") is not None and summary.get("cr80_value_share") is not None:
+            return (
+                f"前 {format_value(summary['cr80_item_share'], 'percent')} 对象贡献 "
+                f"{format_value(summary['cr80_value_share'], 'percent')}"
+            )
+        return "帕累托分析已生成"
+    if kind == "period_compare":
+        parts = []
+        if isinstance(summary.get("current"), (int, float)):
+            parts.append(f"本期 {format_value(summary['current'], formats.get('current', 'number'))}")
+        if isinstance(summary.get("qoq"), (int, float)):
+            parts.append(f"环比 {format_value(summary['qoq'], 'percent')}")
+        if isinstance(summary.get("yoy"), (int, float)):
+            parts.append(f"同比 {format_value(summary['yoy'], 'percent')}")
+        return "，".join(parts) or "同环比表已生成"
     if not columns or not rows:
         return ""
     y_cols = [col for col in (chart.get("y") or []) if col in columns]
@@ -672,6 +703,8 @@ def report_payload(
                 "title": card.get("title", ""),
                 "dataset": card.get("dataset_name") or card.get("dataset_id") or "",
                 "chart_type": (card.get("chart") or {}).get("type"),
+                "analysis_kind": (card.get("chart") or {}).get("analysis_kind"),
+                "model_summary": (card.get("chart") or {}).get("model_summary") or {} if include_rows else {},
                 "note": (card.get("chart") or {}).get("note"),
                 "labels": (card.get("chart") or {}).get("labels") or {},
                 "number_format": (card.get("chart") or {}).get("number_format") or {},

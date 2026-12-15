@@ -6,6 +6,8 @@ import type {
   BoardReportRequest,
   ConfirmProjectRelationsPayload,
   DatasetListPayload,
+  DatasetUpdate,
+  UpdateTargets,
   ExampleListPayload,
   HealthPayload,
   InspectionPayload,
@@ -357,6 +359,121 @@ export function deleteUploadProject(projectId: string): Promise<{ status: string
   return request<{ status: string }>(`/upload-projects/${encodeURIComponent(projectId)}`, {
     method: "DELETE",
   });
+}
+
+export function getUpdateTargets(datasetId: string): Promise<UpdateTargets> {
+  return request<UpdateTargets>(`/datasets/${encodeURIComponent(datasetId)}/update-targets`);
+}
+
+async function uploadUpdateFile(
+  target: DatasetUpdate["files"][number],
+  file: File,
+): Promise<void> {
+  if (!target.upload_url) {
+    throw new AppError({
+      code: "UPLOAD_TARGET_MISSING",
+      message: "update upload target missing",
+      userMessage: "更新上传目标缺失，请重新创建更新任务",
+    });
+  }
+  if (target.direct) {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const response = await fetch(target.upload_url, {
+      method: "POST",
+      body: form,
+      credentials: "same-origin",
+    });
+    if (!response.ok) throw await errorFromResponse(response);
+    return;
+  }
+  await putToPresigned(
+    target.upload_url,
+    file,
+    target.headers ?? { "Content-Type": "application/octet-stream" },
+  );
+}
+
+export async function uploadDatasetUpdate(
+  datasetId: string,
+  files: Array<{
+    file: File;
+    target_table: string;
+    mode: "overwrite" | "append" | "upsert";
+    key_columns: string[];
+  }>,
+): Promise<DatasetUpdate> {
+  const created = await request<DatasetUpdate>(`/datasets/${encodeURIComponent(datasetId)}/updates`, {
+    method: "POST",
+    body: {
+      files: files.map((item) => ({
+        filename: item.file.name,
+        size: item.file.size,
+        target_table: item.target_table,
+        mode: item.mode,
+        key_columns: item.key_columns,
+      })),
+    },
+  });
+  for (let index = 0; index < files.length; index += 1) {
+    await uploadUpdateFile(created.files[index], files[index].file);
+  }
+  await request<DatasetUpdate>(
+    `/datasets/${encodeURIComponent(datasetId)}/updates/${encodeURIComponent(created.update_id)}/complete`,
+    { method: "POST" },
+  );
+  for (let attempt = 0; attempt < 240; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const current = await request<DatasetUpdate>(
+      `/datasets/${encodeURIComponent(datasetId)}/updates/${encodeURIComponent(created.update_id)}`,
+    );
+    if (current.status === "ok") return current;
+    if (current.status === "error") {
+      throw new AppError({
+        code: "DATASET_UPDATE_FAILED",
+        message: current.error ?? "dataset update failed",
+        userMessage: current.error ?? "数据更新失败",
+        retryable: false,
+      });
+    }
+  }
+  throw new AppError({
+    code: "DATASET_UPDATE_TIMEOUT",
+    message: "dataset update timed out",
+    userMessage: "数据更新超时，请稍后刷新数据集状态",
+    retryable: true,
+  });
+}
+
+export function downloadTurnExport(
+  turnId: string,
+  format: "csv" | "xlsx",
+  stepId?: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const query = `format=${format}${stepId ? `&step_id=${encodeURIComponent(stepId)}` : ""}`;
+  return requestBlob(
+    `/turns/${encodeURIComponent(turnId)}/export?${query}`,
+    { method: "GET", timeoutMs: 120_000 },
+    `query-${turnId}.${format}`,
+  );
+}
+
+export function downloadCardExport(
+  cardId: string,
+  format: "csv" | "xlsx",
+): Promise<{ blob: Blob; filename: string }> {
+  return requestBlob(
+    `/boards/${encodeURIComponent(cardId)}/export?format=${format}`,
+    { method: "GET", timeoutMs: 120_000 },
+    `card-${cardId}.${format}`,
+  );
+}
+
+export function refreshAllCards(cardIds: string[]): Promise<{
+  cards: RefreshPayload[];
+  failures: Array<{ card_id: string; error: string }>;
+}> {
+  return request("/boards/refresh-all", { method: "POST", body: { card_ids: cardIds } });
 }
 
 export function pinTurn(

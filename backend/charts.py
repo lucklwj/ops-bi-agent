@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from statistics import mean
 
+from .analysis_summary import summarize
 from .models import ChartSpec, DatasetMeta, MetricRef, QuerySpec, ResultSet
 
 
@@ -45,6 +46,111 @@ def _labels(meta: DatasetMeta, metrics: list[MetricRef], columns: list[str]) -> 
     for column in columns:
         labels.setdefault(column, column)
     return labels
+
+
+def _analysis_chart(
+    spec: QuerySpec,
+    meta: DatasetMeta,
+    metrics: list[MetricRef],
+    result: ResultSet,
+    *,
+    note_parts: list[str],
+) -> ChartSpec | None:
+    columns = result.columns
+    labels = _labels(meta, metrics, columns)
+    kind = spec.intent
+    if kind == "cohort":
+        retention = [column for column in columns if column.startswith("retention_")]
+        labels.update({"cohort": "首购周期", "cohort_size": "队列规模"})
+        for index, column in enumerate(retention, start=1):
+            labels[column] = f"第 {index} 期留存"
+        return ChartSpec(
+            type="heatmap",
+            x="cohort",
+            y=retention,
+            title=spec.title or "同期群留存",
+            labels=labels,
+            number_format={column: "percent" for column in retention},
+            note="；".join(note_parts) or None,
+            analysis_kind="cohort",
+            model_summary=summarize("cohort", columns, result.rows),
+        )
+    if kind == "funnel":
+        labels.update(
+            {
+                "step": "环节",
+                "entities": "人数",
+                "step_conversion": "环节转化率",
+                "overall_conversion": "累计转化率",
+                "dropoff": "流失率",
+            }
+        )
+        return ChartSpec(
+            type="funnel",
+            x="step",
+            y=["entities"],
+            title=spec.title or "转化漏斗",
+            labels=labels,
+            number_format={
+                "entities": "integer",
+                "step_conversion": "percent",
+                "overall_conversion": "percent",
+                "dropoff": "percent",
+            },
+            note="；".join(note_parts) or None,
+            analysis_kind="funnel",
+            model_summary=summarize("funnel", columns, result.rows),
+        )
+    if kind == "pareto":
+        labels.update(
+            {
+                "dimension": labels.get(spec.dimensions[0] if spec.dimensions else "dimension", "维度"),
+                "metric": metrics[0].name if metrics else "指标",
+                "cumulative_share": "累计占比",
+            }
+        )
+        metric_format = metrics[0].format if metrics else "number"
+        return ChartSpec(
+            type="pareto",
+            x="dimension",
+            y=["metric"],
+            title=spec.title or "帕累托分析",
+            labels=labels,
+            number_format={"metric": metric_format, "cumulative_share": "percent"},
+            note="；".join(note_parts) or None,
+            analysis_kind="pareto",
+            model_summary=summarize("pareto", columns, result.rows),
+        )
+    if kind == "period_compare":
+        metric_format = metrics[0].format if metrics else "number"
+        labels.update(
+            {
+                "dimension": labels.get(spec.dimensions[0] if spec.dimensions else "dimension", "维度"),
+                "current": "本期",
+                "previous": "上期",
+                "qoq": "环比",
+                "last_year": "去年同期",
+                "yoy": "同比",
+            }
+        )
+        return ChartSpec(
+            type="table",
+            x="dimension" if "dimension" in columns else None,
+            y=["current", "previous", "qoq", "last_year", "yoy"],
+            title=spec.title or "标准同环比表",
+            labels=labels,
+            number_format={
+                "current": metric_format,
+                "previous": metric_format,
+                "last_year": metric_format,
+                "qoq": "percent",
+                "yoy": "percent",
+            },
+            note="；".join(note_parts) or None,
+            analysis_kind="period_compare",
+            model_summary=summarize("period_compare", columns, result.rows),
+        )
+    return None
 
 
 def build_chart(
@@ -92,6 +198,12 @@ def build_chart(
         note_parts.append(f"区间 {spec.time.range.start} ~ {spec.time.range.end}")
     if result.truncated:
         note_parts.append(f"结果已截断为前 {result.row_count} 行")
+
+    analysis_chart = _analysis_chart(
+        spec, meta, metrics, result, note_parts=note_parts
+    )
+    if analysis_chart is not None:
+        return analysis_chart
 
     if is_compare and dims and has_period:
         x_field: str | None = dims[0]

@@ -263,6 +263,50 @@ export interface ReportImagePresignPayload {
   images: ReportImageTarget[];
 }
 
+export interface UpdateTargetColumn {
+  name: string;
+  label: string;
+  type: string;
+}
+
+export interface UpdateTarget {
+  table: string;
+  label: string;
+  rows: number;
+  columns: UpdateTargetColumn[];
+  key_candidates: string[];
+}
+
+export interface UpdateTargets {
+  dataset_id: string;
+  kind: "single" | "project";
+  data_version: number;
+  targets: UpdateTarget[];
+}
+
+export interface DatasetUpdateFile {
+  file_id: string;
+  filename: string | null;
+  target_table: string;
+  mode: "overwrite" | "append" | "upsert";
+  key_columns: string[];
+  status: "pending" | "processing" | "ready" | "error";
+  rows: number;
+  error: string | null;
+  upload_url?: string | null;
+  headers?: Record<string, string> | null;
+  direct?: boolean | null;
+}
+
+export interface DatasetUpdate {
+  update_id: string;
+  dataset_id: string;
+  status: "pending" | "processing" | "ok" | "error";
+  error: string | null;
+  data_version: number | null;
+  files: DatasetUpdateFile[];
+}
+
 export interface DatasetListPayload {
   mode: LlmMode;
   datasets: Dataset[];
@@ -312,7 +356,7 @@ export interface StageEvent {
 export type TimeGrain = "day" | "week" | "month" | "quarter" | "year";
 
 export interface ChartSpec {
-  type: "line" | "bar" | "pie" | "kpi" | "table";
+  type: "line" | "bar" | "pie" | "kpi" | "table" | "funnel" | "heatmap" | "pareto";
   x: string | null;
   y: string[];
   series: string | null;
@@ -323,6 +367,8 @@ export interface ChartSpec {
   unit: string | null;
   note: string | null;
   annotations?: Array<{ kind: string; value: number }>;
+  analysis_kind?: "cohort" | "funnel" | "pareto" | "period_compare" | null;
+  model_summary?: Record<string, unknown>;
 }
 
 export interface TurnStep {

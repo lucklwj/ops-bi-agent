@@ -28,6 +28,33 @@ describe("buildChartOption", () => {
     expect((option!.xAxis as any).data).toEqual(["抖音", "搜索"]);
   });
 
+  it("renders funnel, heatmap and pareto primitives", () => {
+    const funnel = buildChartOption(
+      { ...base, type: "funnel", x: "step", y: ["entities"], number_format: { entities: "integer" } },
+      ["step_order", "step", "entities"],
+      [[1, "visit", 3], [2, "cart", 2]],
+    );
+    expect((funnel!.series as any[])[0].type).toBe("funnel");
+    const heatmap = buildChartOption(
+      {
+        ...base,
+        type: "heatmap",
+        x: "cohort",
+        y: ["retention_1", "retention_2"],
+        labels: { cohort: "队列", retention_1: "第 1 期", retention_2: "第 2 期" },
+      },
+      ["cohort", "retention_1", "retention_2"],
+      [["2026-01-01", 0.5, 0.3]],
+    );
+    expect((heatmap!.series as any[])[0].type).toBe("heatmap");
+    const pareto = buildChartOption(
+      { ...base, type: "pareto", x: "dimension", y: ["metric"], labels: { metric: "金额", cumulative_share: "累计" } },
+      ["dimension", "metric", "cumulative_share"],
+      [["a", 80, 0.8], ["b", 20, 1]],
+    );
+    expect((pareto!.series as any[]).map((item) => item.type)).toEqual(["bar", "line"]);
+  });
+
   it("returns null for kpi and table charts", () => {
     expect(buildChartOption({ ...base, type: "kpi" }, ["channel", "orders"], [["抖音", 1]])).toBeNull();
     expect(buildChartOption({ ...base, type: "table" }, ["channel", "orders"], [["抖音", 1]])).toBeNull();

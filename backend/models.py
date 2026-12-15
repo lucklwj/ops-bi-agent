@@ -9,9 +9,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .formula import compile_formula
 
-Intent = Literal["trend", "compare", "breakdown", "kpi", "detail", "segment"]
+Intent = Literal[
+    "trend", "compare", "breakdown", "kpi", "detail", "segment",
+    "cohort", "funnel", "pareto", "period_compare",
+]
 Grain = Literal["day", "week", "month", "quarter", "year"]
-ChartType = Literal["line", "bar", "pie", "kpi", "table"]
+ChartType = Literal["line", "bar", "pie", "kpi", "table", "funnel", "heatmap", "pareto"]
 
 INTENT_ALIASES = {
     "time_series": "trend",
@@ -29,6 +32,12 @@ INTENT_ALIASES = {
     "segments": "segment",
     "table": "detail",
     "detail_rows": "detail",
+    "retention": "cohort",
+    "cohort_retention": "cohort",
+    "funnel_analysis": "funnel",
+    "period_table": "period_compare",
+    "yoy": "period_compare",
+    "pareto_analysis": "pareto",
 }
 
 SORT_ALIASES = {
@@ -153,12 +162,23 @@ class FilterSpec(BaseModel):
         return str(value).strip() if value is not None else value
 
 
+class AnalysisSpec(BaseModel):
+    kind: Literal["cohort", "funnel", "pareto", "period_compare"]
+    entity_field: str | None = None
+    time_field: str | None = None
+    step_field: str | None = None
+    steps: list[str] = Field(default_factory=list)
+    cohort_grain: Literal["week", "month"] = "month"
+    cohort_periods: int = Field(default=12, ge=1, le=24)
+    funnel_window_days: int | None = Field(default=None, ge=1, le=365)
+
+
 class QuerySpec(BaseModel):
     version: int = 1
     dataset_id: str
     source: str
     intent: Intent
-    metrics: list[str] = Field(min_length=1)
+    metrics: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=list)
     time: TimeSpec | None = None
     filters: list[FilterSpec] = Field(default_factory=list)
@@ -168,6 +188,7 @@ class QuerySpec(BaseModel):
     chart: ChartType | None = None
     title: str | None = None
     assumptions: list[str] = Field(default_factory=list)
+    analysis: AnalysisSpec | None = None
 
     @field_validator("metrics", "dimensions", mode="before")
     @classmethod
@@ -188,7 +209,10 @@ class QuerySpec(BaseModel):
     def _normalize_intent(cls, value: Any) -> Any:
         if isinstance(value, str):
             key = value.strip().lower()
-            if key in {"trend", "compare", "breakdown", "kpi", "detail", "segment"}:
+            if key in {
+                "trend", "compare", "breakdown", "kpi", "detail", "segment",
+                "cohort", "funnel", "pareto", "period_compare",
+            }:
                 return key
             return INTENT_ALIASES.get(key, "kpi")
         return value
@@ -210,7 +234,7 @@ class QuerySpec(BaseModel):
             return None
         if isinstance(value, str):
             key = value.strip().lower()
-            if key in {"line", "bar", "pie", "kpi", "table"}:
+            if key in {"line", "bar", "pie", "kpi", "table", "funnel", "heatmap", "pareto"}:
                 return key
             return CHART_ALIASES.get(key)
         return None
@@ -279,6 +303,8 @@ class ChartSpec(BaseModel):
     sort: str | None = None
     note: str | None = None
     annotations: list[dict[str, Any]] = Field(default_factory=list)
+    analysis_kind: Literal["cohort", "funnel", "pareto", "period_compare"] | None = None
+    model_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class InsightBullet(BaseModel):

@@ -1,0 +1,3 @@
+order_id,customer_id,stock_code,amount,order_date
+4,40,S3,400,2026-01-04
+5,50,S4,500,2026-01-05

@@ -887,8 +887,8 @@ def test_cohort_question_uses_deterministic_template():
     spec = cohort_spec(meta, metrics)
     assert spec is not None
     assert spec.source == "cohort_retention"
-    assert spec.dimensions == ["cohort_month"]
-    assert len(spec.metrics) == 13
+    assert spec.intent == "cohort"
+    assert spec.analysis is not None and spec.analysis.kind == "cohort"
 
     session_id = STORE.add_session(meta.id, meta.name, "builtin")
     duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
@@ -910,10 +910,11 @@ def test_cohort_question_uses_deterministic_template():
     insight = next(event["data"] for event in events if event["event"] == "insight")
     assert done["status"] == "ok"
     assert chart["spec"]["source"] == "cohort_retention"
-    assert chart["chart"]["type"] == "table"
+    assert chart["chart"]["type"] == "heatmap"
+    assert chart["chart"]["analysis_kind"] == "cohort"
     assert chart["row_count"] == 25
     assert len(chart["columns"]) == 14
-    assert "cohort_size" in chart["columns"] and "retained_m12" in chart["columns"]
+    assert "cohort_size" in chart["columns"] and "retention_12" in chart["columns"]
     assert insight["facts"]
     assert any("首购" in item for item in chart["spec"]["assumptions"])
 

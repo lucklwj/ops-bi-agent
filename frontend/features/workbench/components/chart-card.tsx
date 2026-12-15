@@ -134,14 +134,23 @@ export function DataTable({
               {row.map((cell, cellIndex) => {
                 const column = columns[cellIndex];
                 const isNumber = typeof cell === "number";
+                const isDelta = chart.analysis_kind === "period_compare" && (column === "qoq" || column === "yoy") && isNumber;
+                const deltaClass = isDelta
+                  ? cell > 0
+                    ? "text-emerald-700"
+                    : cell < 0
+                      ? "text-red-700"
+                      : "text-muted"
+                  : "";
+                const prefix = isDelta ? (cell > 0 ? "▲ " : cell < 0 ? "▼ " : "") : "";
                 return (
                   <td
                     key={cellIndex}
                     className={`border-b border-line/60 px-3 py-1.5 whitespace-nowrap ${
                       isNumber ? "text-right tabular-nums" : ""
-                    }`}
+                    } ${deltaClass}`}
                   >
-                    {isNumber ? formatValue(cell, chart.number_format[column]) : (cell ?? "—")}
+                    {isNumber ? `${prefix}${formatValue(cell, chart.number_format[column])}` : (cell ?? "—")}
                   </td>
                 );
               })}

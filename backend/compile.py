@@ -57,6 +57,40 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
     if meta.anchor is None:
         raise SpecError("数据集尚未准备完成，无法执行查询", "DATASET_NOT_READY")
 
+    if resolved.intent in {"cohort", "funnel"}:
+        analysis = resolved.analysis
+        if analysis is None or analysis.kind != resolved.intent:
+            raise SpecError("分析原语缺少匹配的 analysis 配置", "ANALYSIS_CONFIG_MISSING")
+        if resolved.compare:
+            raise SpecError("分析原语不能叠加 compare 参数", "ANALYSIS_COMPARE_CONFLICT")
+        if resolved.intent == "funnel":
+            if not analysis.entity_field or not analysis.time_field or not analysis.step_field:
+                raise SpecError("漏斗需要 entity_field、time_field 和 step_field", "ANALYSIS_FIELDS_MISSING")
+            if len([step for step in analysis.steps if str(step).strip()]) < 2:
+                raise SpecError("漏斗至少需要两个步骤", "ANALYSIS_STEPS_REQUIRED")
+        elif not (resolved.source == "cohort_retention" and meta.capabilities.get("cohort", False)):
+            if not analysis.entity_field or not analysis.time_field:
+                raise SpecError("留存需要 entity_field 和 time_field", "ANALYSIS_FIELDS_MISSING")
+        if resolved.source not in {meta.table, *meta.views}:
+            raise SpecError(f"未知数据源 {resolved.source}", "SOURCE_UNKNOWN")
+        allowed = _allowed_fields(meta, resolved.source)
+        for flt in resolved.filters:
+            if flt.field not in allowed:
+                raise SpecError(f"过滤字段 {flt.field} 不在 {resolved.source} 中", "FIELD_UNKNOWN")
+        required = [analysis.entity_field, analysis.time_field, analysis.step_field]
+        required = [field for field in required if field]
+        missing = [field for field in required if field not in allowed]
+        if missing:
+            raise SpecError("分析字段不存在：" + ", ".join(missing), "ANALYSIS_FIELD_UNKNOWN")
+        if analysis.step_field and analysis.steps:
+            step_values = [str(step) for step in analysis.steps]
+            if len(set(step_values)) != len(step_values):
+                raise SpecError("漏斗步骤不能重复", "ANALYSIS_STEPS_DUPLICATE")
+        resolved.time = _resolve_time(resolved.time, meta, resolved.intent)
+        return resolved
+
+    if not resolved.metrics:
+        raise SpecError("该查询类型需要至少一个指标", "METRIC_REQUIRED")
     refs = []
     for metric_id in resolved.metrics:
         metric = metrics.get(metric_id)
@@ -110,6 +144,14 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
 
     if resolved.intent in {"breakdown", "segment", "compare"} and not resolved.dimensions:
         raise SpecError("对比/拆解需要至少一个维度", "DIMENSION_REQUIRED")
+    if resolved.intent == "pareto":
+        if len(resolved.metrics) != 1 or len(resolved.dimensions) != 1:
+            raise SpecError("帕累托需要单指标 + 单维度", "PARETO_SHAPE_INVALID")
+    if resolved.intent == "period_compare":
+        if len(resolved.metrics) != 1 or len(resolved.dimensions) > 1:
+            raise SpecError("标准同环比表支持单指标、零或一个维度", "PERIOD_COMPARE_SHAPE_INVALID")
+        if not (resolved.time and resolved.time.range):
+            raise SpecError("标准同环比表需要明确时间范围", "PERIOD_COMPARE_NEEDS_TIME")
 
     if resolved.intent == "trend":
         if not meta.time_field:
@@ -197,7 +239,7 @@ def _dim_expressions(spec: QuerySpec, meta: DatasetMeta) -> list[tuple[str, str]
 
 def _where_parts(spec: QuerySpec, metrics: list[MetricRef], meta: DatasetMeta) -> list[str]:
     parts: list[str] = []
-    for predicate in metrics[0].required_where:
+    for predicate in (metrics[0].required_where if metrics else []):
         if predicate not in parts:
             parts.append(predicate)
     for flt in spec.filters:
@@ -244,11 +286,259 @@ def _aggregate_block(
     return "\n".join(sql)
 
 
-def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRef]) -> CompiledQuery:
+def _shift_year(value: date, years: int) -> date:
+    target_year = value.year + years
+    day = value.day
+    while day > 28:
+        try:
+            return date(target_year, value.month, day)
+        except ValueError:
+            day -= 1
+    return date(target_year, value.month, day)
+
+
+def _compile_cohort(resolved: QuerySpec, meta: DatasetMeta, limit: int) -> CompiledQuery:
+    analysis = resolved.analysis
+    assert analysis is not None
+    grain = analysis.cohort_grain
+    periods = analysis.cohort_periods
+    allowed = _allowed_fields(meta, resolved.source)
+    if resolved.source == "cohort_retention" and meta.capabilities.get("cohort", False):
+        retention_cols = []
+        for index in range(1, periods + 1):
+            source_col = f"retained_m{index}"
+            if source_col in allowed:
+                retention_cols.append(
+                    f'"{source_col}" / NULLIF("cohort_size", 0) AS "retention_{index}"'
+                )
+            else:
+                retention_cols.append(f'NULL AS "retention_{index}"')
+        where = [_filter_sql(flt) for flt in resolved.filters]
+        if resolved.time and resolved.time.range:
+            where.append(
+                _time_predicate(meta, "cohort_month", resolved.time.range)
+            )
+        sql = (
+            'SELECT "cohort_month" AS "cohort", "cohort_size", '
+            + ", ".join(retention_cols)
+            + ' FROM "cohort_retention"'
+        )
+        if where:
+            sql += "\nWHERE " + "\n  AND ".join(where)
+        sql += f'\nORDER BY "cohort_month"\nLIMIT {max(1, limit)}'
+        return CompiledQuery(
+            sql=sql,
+            columns=["cohort", "cohort_size", *[f"retention_{i}" for i in range(1, periods + 1)]],
+            metric_names=["cohort_size"],
+            source=resolved.source,
+        )
+
+    entity = _quote(str(analysis.entity_field))
+    time_field = _quote(str(analysis.time_field))
+    filters = [_filter_sql(flt) for flt in resolved.filters]
+    filtered_where = "\n  AND ".join(filters) if filters else "TRUE"
+    filtered = (
+        f'SELECT * FROM {_quote(resolved.source)} WHERE {filtered_where}'
+    )
+    cohort_filter = "TRUE"
+    if resolved.time and resolved.time.range:
+        start = resolved.time.range.start
+        end = resolved.time.range.end
+        cohort_filter = (
+            f"cohort >= date_trunc('{grain}', DATE '{start.isoformat()}') "
+            f"AND cohort <= date_trunc('{grain}', DATE '{end.isoformat()}')"
+        )
+    retention = []
+    for index in range(1, periods + 1):
+        retention.append(
+            f'COUNT(DISTINCT CASE WHEN a.period_offset = {index} THEN a.entity END) '
+            f'/ NULLIF(s.cohort_size, 0) AS "retention_{index}"'
+        )
+    sql = (
+        "WITH filtered AS (\n" + filtered + "\n),\n"
+        "first_events AS (\n"
+        f"  SELECT {entity} AS entity, MIN(date_trunc('{grain}', {time_field})) AS cohort\n"
+        "  FROM filtered WHERE " + f"{entity} IS NOT NULL\n"
+        "  GROUP BY 1\n),\n"
+        "cohorts AS (\n  SELECT entity, cohort FROM first_events\n"
+        f"  WHERE {cohort_filter}\n),\n"
+        "sizes AS (\n  SELECT cohort, COUNT(*) AS cohort_size FROM cohorts GROUP BY 1\n),\n"
+        "activity AS (\n"
+        f"  SELECT c.cohort, c.entity, date_diff('{grain}', c.cohort, date_trunc('{grain}', e.{time_field})) AS period_offset\n"
+        "  FROM filtered e JOIN cohorts c ON e." + _quote(str(analysis.entity_field)) + " = c.entity\n"
+        ")\n"
+        "SELECT s.cohort AS \"cohort\", s.cohort_size, "
+        + ", ".join(retention)
+        + "\nFROM sizes s LEFT JOIN activity a ON a.cohort = s.cohort\n"
+        "GROUP BY s.cohort, s.cohort_size\n"
+        f"ORDER BY s.cohort\nLIMIT {max(1, limit)}"
+    )
+    return CompiledQuery(
+        sql=sql,
+        columns=["cohort", "cohort_size", *[f"retention_{i}" for i in range(1, periods + 1)]],
+        metric_names=["cohort_size"],
+        source=resolved.source,
+    )
+
+
+def _compile_funnel(resolved: QuerySpec, meta: DatasetMeta, limit: int) -> CompiledQuery:
+    analysis = resolved.analysis
+    assert analysis is not None
+    steps = [str(step) for step in analysis.steps if str(step).strip()]
+    entity = _quote(str(analysis.entity_field))
+    time_field = _quote(str(analysis.time_field))
+    step_field = _quote(str(analysis.step_field))
+    filters = [_filter_sql(flt) for flt in resolved.filters]
+    if resolved.time and resolved.time.range:
+        filters.append(_time_predicate(meta, str(analysis.time_field), resolved.time.range))
+    where = [f"{entity} IS NOT NULL", f"{step_field} IN ({', '.join(_literal(step) for step in steps)})", *filters]
+    source_where = " AND ".join(where)
+    t_cols = [f"t{index}" for index in range(1, len(steps) + 1)]
+    pivot_cols = []
+    for index, step in enumerate(steps, start=1):
+        pivot_cols.append(
+            f"MAX(CASE WHEN \"step\" = {_literal(step)} THEN first_at END) AS t{index}"
+        )
+    conditions = []
+    for index in range(1, len(steps) + 1):
+        cond = [f"t{index} IS NOT NULL"]
+        for previous in range(2, index + 1):
+            cond.append(f"t{previous} >= t{previous - 1}")
+        if analysis.funnel_window_days and index > 1:
+            cond.append(f"t{index} <= t1 + INTERVAL '{analysis.funnel_window_days} days'")
+        conditions.append(" AND ".join(cond))
+    counts = []
+    for index, step in enumerate(steps, start=1):
+        counts.append(
+            f"SELECT {index} AS step_order, {_literal(step)} AS step, "
+            f"COUNT(*) FILTER (WHERE {conditions[index - 1]}) AS entities FROM pivoted"
+        )
+    sql = (
+        "WITH filtered AS (\n"
+        f"  SELECT * FROM {_quote(resolved.source)} WHERE {source_where}\n),\n"
+        "first_steps AS (\n"
+        f"  SELECT {entity} AS entity, {step_field} AS step, MIN({time_field}) AS first_at\n"
+        "  FROM filtered GROUP BY 1, 2\n),\n"
+        "pivoted AS (\n"
+        f"  SELECT entity, {', '.join(pivot_cols)} FROM first_steps GROUP BY entity\n),\n"
+        "counts AS (\n  " + "\n  UNION ALL\n  ".join(counts) + "\n)\n"
+        "SELECT step_order, step, entities, "
+        "entities / NULLIF(LAG(entities) OVER (ORDER BY step_order), 0) AS step_conversion, "
+        "entities / NULLIF(FIRST_VALUE(entities) OVER (ORDER BY step_order), 0) AS overall_conversion, "
+        "1 - entities / NULLIF(LAG(entities) OVER (ORDER BY step_order), 0) AS dropoff "
+        f"FROM counts ORDER BY step_order LIMIT {max(1, min(limit, 100))}"
+    )
+    return CompiledQuery(
+        sql=sql,
+        columns=["step_order", "step", "entities", "step_conversion", "overall_conversion", "dropoff"],
+        metric_names=["entities"],
+        source=resolved.source,
+    )
+
+
+def _compile_pareto(resolved: QuerySpec, meta: DatasetMeta, refs: list[MetricRef], where: list[str], limit: int) -> CompiledQuery:
+    metric = refs[0]
+    dim = _quote(resolved.dimensions[0])
+    sql = (
+        "WITH grouped AS (\n"
+        f"  SELECT {dim} AS \"dimension\", {metric.expression()} AS \"metric\"\n"
+        f"  FROM {_quote(resolved.source)}"
+        + ("\n  WHERE " + "\n  AND ".join(where) if where else "")
+        + "\n  GROUP BY 1\n)\n"
+        "SELECT \"dimension\", \"metric\", "
+        "SUM(\"metric\") OVER (ORDER BY \"metric\" DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+        "/ NULLIF(SUM(\"metric\") OVER (), 0) AS \"cumulative_share\"\n"
+        f"FROM grouped ORDER BY \"metric\" DESC LIMIT {max(1, limit)}"
+    )
+    return CompiledQuery(
+        sql=sql,
+        columns=["dimension", "metric", "cumulative_share"],
+        metric_names=[metric.name],
+        source=resolved.source,
+    )
+
+
+def _compile_period_compare(
+    resolved: QuerySpec, meta: DatasetMeta, refs: list[MetricRef], limit: int
+) -> CompiledQuery:
+    metric = refs[0]
+    assert resolved.time and resolved.time.range
+    current = resolved.time.range
+    span = max(0, (current.end - current.start).days)
+    prev_end = current.start - timedelta(days=1)
+    prev_start = prev_end - timedelta(days=span)
+    last_start = _shift_year(current.start, -1)
+    last_end = _shift_year(current.end, -1)
+    labels = ["current", "previous", "last_year"]
+    ranges = [current, TimeRange(start=prev_start, end=prev_end), TimeRange(start=last_start, end=last_end)]
+    dim = _quote(resolved.dimensions[0]) if resolved.dimensions else None
+    ctes = []
+    for label, time_range in zip(labels, ranges):
+        spec = resolved.model_copy(
+            update={"time": resolved.time.model_copy(update={"range": time_range})}
+        )
+        where = _where_parts(spec, refs, meta)
+        dim_select = f"{dim} AS \"dimension\"," if dim else ""
+        group = f"GROUP BY {dim}" if dim else ""
+        ctes.append(
+            f"{label} AS (\n"
+            f"  SELECT {dim_select} {metric.expression()} AS \"{label}\"\n"
+            f"  FROM {_quote(resolved.source)}"
+            + ("\n  WHERE " + "\n  AND ".join(where) if where else "")
+            + f"\n  {group}\n)"
+        )
+    if dim:
+        join_prev = 'p."dimension" IS NOT DISTINCT FROM c."dimension"'
+        join_last = 'y."dimension" IS NOT DISTINCT FROM c."dimension"'
+        select_dim = 'c."dimension", '
+    else:
+        join_prev = "TRUE"
+        join_last = "TRUE"
+        select_dim = ""
+    sql = (
+        "WITH " + ",\n".join(ctes) + "\n"
+        "SELECT " + select_dim
+        + 'c."current", p."previous", '
+        '(c."current" - p."previous") / NULLIF(ABS(p."previous"), 0) AS "qoq", '
+        'y."last_year", (c."current" - y."last_year") / NULLIF(ABS(y."last_year"), 0) AS "yoy"\n'
+        'FROM current c LEFT JOIN previous p ON ' + join_prev
+        + ' LEFT JOIN last_year y ON ' + join_last
+        + ("\nORDER BY c.\"current\" DESC" if dim else "")
+        + f"\nLIMIT {max(1, limit)}"
+    )
+    columns = (["dimension"] if dim else []) + ["current", "previous", "qoq", "last_year", "yoy"]
+    return CompiledQuery(
+        sql=sql,
+        columns=columns,
+        metric_names=[metric.name],
+        source=resolved.source,
+    )
+
+
+def compile_spec(
+    spec: QuerySpec,
+    meta: DatasetMeta,
+    metrics: dict[str, MetricRef],
+    *,
+    limit_override: int | None = None,
+) -> CompiledQuery:
     resolved = resolve_spec(spec, meta, metrics)
+    limit = (
+        max(1, int(limit_override))
+        if limit_override is not None
+        else max(1, min(resolved.limit, MAX_LIMIT))
+    )
+
+    if resolved.intent == "cohort":
+        return _compile_cohort(resolved, meta, limit)
+    if resolved.intent == "funnel":
+        return _compile_funnel(resolved, meta, limit)
     refs = [metrics[metric_id] for metric_id in resolved.metrics]
     where = _where_parts(resolved, refs, meta)
-    limit = max(1, min(resolved.limit, MAX_LIMIT))
+    if resolved.intent == "pareto":
+        return _compile_pareto(resolved, meta, refs, where, limit)
+    if resolved.intent == "period_compare":
+        return _compile_period_compare(resolved, meta, refs, limit)
 
     if resolved.intent == "detail":
         if resolved.dimensions:
@@ -266,7 +556,8 @@ def compile_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         )
         if where:
             sql += "\nWHERE " + "\n  AND ".join(where)
-        sql += f"\nLIMIT {min(DETAIL_LIMIT, limit)}"
+        detail_limit = limit if limit_override is not None else min(DETAIL_LIMIT, limit)
+        sql += f"\nLIMIT {detail_limit}"
         return CompiledQuery(
             sql=sql,
             columns=columns,

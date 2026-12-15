@@ -264,6 +264,74 @@ class RelationsConfirmRequest(BaseModel):
     relations: list[RelationConfirmItem] = Field(default_factory=list)
 
 
+class UpdateTargetColumnOut(BaseModel):
+    name: str
+    label: str
+    type: str
+
+
+class UpdateTargetOut(BaseModel):
+    table: str
+    label: str
+    rows: int
+    columns: list[UpdateTargetColumnOut] = Field(default_factory=list)
+    key_candidates: list[str] = Field(default_factory=list)
+
+
+class UpdateTargetsOut(BaseModel):
+    dataset_id: str
+    kind: str
+    data_version: int
+    targets: list[UpdateTargetOut] = Field(default_factory=list)
+
+
+class UpdateFileCreateRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    size: int = Field(gt=0)
+    target_table: str = Field(min_length=1, max_length=64)
+    mode: Literal["overwrite", "append", "upsert"] = "overwrite"
+    key_columns: list[str] = Field(default_factory=list)
+
+
+class DatasetUpdateCreateRequest(BaseModel):
+    files: list[UpdateFileCreateRequest] = Field(min_length=1)
+
+
+class UpdateFileOut(BaseModel):
+    file_id: str
+    filename: str | None = None
+    target_table: str
+    mode: str
+    key_columns: list[str] = Field(default_factory=list)
+    status: str
+    rows: int = 0
+    error: str | None = None
+    upload_url: str | None = None
+    headers: dict[str, str] | None = None
+    direct: bool | None = None
+
+
+class DatasetUpdateOut(BaseModel):
+    update_id: str
+    dataset_id: str
+    status: str
+    error: str | None = None
+    data_version: int | None = None
+    files: list[UpdateFileOut] = Field(default_factory=list)
+
+
+class DatasetUpdateSummaryOut(BaseModel):
+    update_id: str
+    status: str
+    error: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class DatasetUpdateListOut(BaseModel):
+    updates: list[DatasetUpdateSummaryOut] = Field(default_factory=list)
+
+
 class UploadJobOut(BaseModel):
     upload_id: str
     status: str
@@ -569,6 +637,20 @@ class RefreshOut(BaseModel):
     row_count: int
     chart: ChartSpec
     generated_at: str
+
+
+class RefreshAllRequest(BaseModel):
+    card_ids: list[str] = Field(default_factory=list)
+
+
+class RefreshFailureOut(BaseModel):
+    card_id: str
+    error: str
+
+
+class RefreshAllOut(BaseModel):
+    cards: list[RefreshOut] = Field(default_factory=list)
+    failures: list[RefreshFailureOut] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,9 @@
 - 首购/新客/留存问题走 cohort 视图：按首购月给出首购规模与第 1–12 个月回访人数
 - 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
 - 多文件上传项目：自动探测同名关联键，用户确认主表与 join 后生成只读 VIEW，再进入同一套分析链路
+- 同构数据原地更新：覆盖/追加/按主键 upsert，保留术语、自定义口径、示例、看板和关系；看板支持全部刷新并生成本周周报
+- 完整结果导出：任意 turn 或看板卡片可下载安全受限的 CSV / XLSX，绕开 500 行图表展示上限
+- 运营分析原语：留存热力、事件漏斗、帕累托 CR80、标准同环比表；同一 `ChartSpec` 摘要驱动前端、简报、综合报告和 AI 诊断
 - 内置可观测性面板：耗时 / Token / **自愈率**
 - 36 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
 - 业务术语 / 上传数据自定义口径（受限公式 AST，不存 SQL）；点赞生成待审核 Planner 示例，按 owner + dataset 检索 Top 2
@@ -24,7 +27,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 153 · Vitest + RTL 64 · Playwright 8（系统 Chrome） |
+| 测试 | pytest 161 · Vitest + RTL 65 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -86,6 +89,7 @@ npm run start          # 3000（standalone）
 | [`benchmarks/README.md`](benchmarks/README.md) | 离线评测题库、指标定义、运行方式与诚实性边界 |
 | [`docs/phase1-semantics-benchmark.md`](docs/phase1-semantics-benchmark.md) | P1：Benchmark、业务口径、示例飞轮、澄清协议与数据体检 |
 | [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md) | P2：多文件上传、关系确认、只读 VIEW 与防锁/防冲突设计 |
+| [`docs/p3-updates-exports-primitives.md`](docs/p3-updates-exports-primitives.md) | P3：数据更新、完整结果导出、运营分析原语与报告语义 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -158,6 +162,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | GET | `/api/upload-projects/{id}/relations?primary=...` | 候选关联键、列元数据与右侧键诊断 |
 | POST | `/api/upload-projects/{id}/relations/preview` | 对任意左右列做只读关联预览校验 |
 | POST | `/api/upload-projects/{id}/relations` | 确认主表/关联/join 并构建 VIEW |
+| GET | `/api/datasets/{id}/update-targets` | 查询可原地更新的表与字段 |
+| POST | `/api/datasets/{id}/updates` | 创建同构数据更新任务 |
+| POST | `/api/datasets/{id}/updates/{update_id}/complete` | 异步校验、合并并重建数据库（202） |
+| GET | `/api/datasets/{id}/updates/{update_id}` | 更新状态与数据版本 |
+| POST | `/api/boards/refresh-all` | 刷新选定/全部看板卡片 |
+| GET | `/api/turns/{turn_id}/export?format=csv|xlsx` | 导出完整 turn 结果 |
+| GET | `/api/boards/{card_id}/export?format=csv|xlsx` | 导出完整看板卡片结果 |
 | POST | `/api/boards/reports/images/presign` | 报告图表图片 TOS 直传 |
 | POST | `/api/sessions` | 按 dataset_id 开会话 |
 | GET | `/api/sessions/{id}` | 会话详情（数据集 + 模型模式） |
@@ -188,13 +199,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 153 项
+.venv\Scripts\python -m pytest tests -q      # 161 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，64 项
+npm test            # Vitest + RTL，65 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
@@ -251,7 +262,10 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **数据体检不调用模型**：只识别月度明显突变、高缺失字段、低基数维度头部集中度；不构成因果判断。
 - **Benchmark 是小型工程回归集**：36 题、内置数据集、结果集等价，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
 - **多表 v1 的边界**：最多 5 个文件、主表 + 最多 2 个一跳关联、仅单列关联键、仅 one-to-one / many-to-one、`left`/`inner` join；不做复合键、多对多、自关联、多跳或自动启用关联。确认关联前不能创建会话；关联变更会关闭空闲会话并清空追问上下文，详见 [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md)。
-- **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。
+- **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。
+- **完整导出**：默认最多 100000 行 / 50MB，超过明确返回 413；导出不等于无限制下载，仍受 SQL guard 与只读沙箱约束。
+- **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度。
+- **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。标准四列表请使用 `period_compare`。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。
 - 客户画像是快照数据，不能做「近 N 天复购」这类窗口口径，只能用累计购买次数近似（会显式标注）。

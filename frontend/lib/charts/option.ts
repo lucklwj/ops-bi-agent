@@ -31,6 +31,131 @@ export function buildChartOption(
   if (!columns.length || !rows.length) return null;
   if (chart.type === "kpi" || chart.type === "table") return null;
 
+  if (chart.type === "funnel") {
+    const stepIndex = columns.indexOf("step");
+    const valueIndex = columns.indexOf("entities");
+    if (stepIndex < 0 || valueIndex < 0) return null;
+    const data = rows.map((row) => ({ name: String(row[stepIndex] ?? ""), value: Number(row[valueIndex] ?? 0) }));
+    return {
+      color: PALETTE,
+      tooltip: { trigger: "item", formatter: "{b}: {c}" },
+      series: [
+        {
+          type: "funnel",
+          left: "8%",
+          right: "8%",
+          top: 24,
+          bottom: 24,
+          sort: "none",
+          label: { show: true, position: "inside", formatter: "{b}  {c}" },
+          data,
+        },
+      ],
+    };
+  }
+
+  if (chart.type === "heatmap") {
+    const xIndex = chart.x ? columns.indexOf(chart.x) : 0;
+    const yColumns = chart.y.filter((column) => columns.includes(column));
+    if (xIndex < 0 || !yColumns.length) return null;
+    const cohorts = Array.from(new Set(rows.map((row) => String(row[xIndex] ?? ""))));
+    const data: Array<[number, number, number]> = [];
+    const max = 1;
+    for (const row of rows) {
+      const x = cohorts.indexOf(String(row[xIndex] ?? ""));
+      yColumns.forEach((column, y) => {
+        const value = row[columns.indexOf(column)];
+        if (typeof value === "number") data.push([x, y, value]);
+      });
+    }
+    return {
+      color: PALETTE,
+      tooltip: {
+        formatter: (params: any) =>
+          `${escapeHtml(cohorts[params.value[0]] ?? "")}<br/>${escapeHtml(
+            chart.labels[yColumns[params.value[1]]] ?? yColumns[params.value[1]],
+          )}: ${escapeHtml(formatValue(params.value[2], "percent"))}`,
+      },
+      grid: { left: 12, right: 24, top: 20, bottom: 20, containLabel: true },
+      xAxis: {
+        type: "category",
+        data: cohorts,
+        axisLabel: { color: "#64748b", fontSize: 11, rotate: cohorts.length > 8 ? 30 : 0 },
+      },
+      yAxis: {
+        type: "category",
+        data: yColumns.map((column) => chart.labels[column] ?? column),
+        axisLabel: { color: "#64748b", fontSize: 11 },
+      },
+      visualMap: {
+        min: 0,
+        max,
+        calculable: false,
+        orient: "horizontal",
+        left: "center",
+        bottom: 0,
+        itemWidth: 10,
+        inRange: { color: ["#f8fafc", "#bae6fd", "#38bdf8", "#0369a1"] },
+        text: ["100%", "0%"],
+      },
+      series: [{ type: "heatmap", data, label: { show: rows.length <= 60, formatter: (p: any) => formatValue(p.value[2], "percent") } }],
+    } as EChartsOption;
+  }
+
+  if (chart.type === "pareto") {
+    const dimIndex = chart.x ? columns.indexOf(chart.x) : columns.indexOf("dimension");
+    const metricIndex = columns.indexOf("metric");
+    const cumulativeIndex = columns.indexOf("cumulative_share");
+    if (dimIndex < 0 || metricIndex < 0) return null;
+    const categories = rows.map((row) => String(row[dimIndex] ?? ""));
+    const metricKind = chart.number_format.metric ?? "number";
+    return {
+      color: PALETTE,
+      tooltip: { trigger: "axis" },
+      legend: { bottom: 0, textStyle: { color: "#475569" } },
+      grid: { left: 12, right: 56, top: 28, bottom: 32, containLabel: true },
+      xAxis: {
+        type: "category",
+        data: categories,
+        axisLabel: { color: "#64748b", fontSize: 11, rotate: categories.length > 8 ? 30 : 0 },
+      },
+      yAxis: [
+        {
+          type: "value",
+          axisLabel: { color: "#94a3b8", fontSize: 11, formatter: (value: number) => formatAxis(value, metricKind) },
+          splitLine: { lineStyle: { color: "#f1f5f9" } },
+        },
+        {
+          type: "value",
+          min: 0,
+          max: 1,
+          axisLabel: { color: "#94a3b8", fontSize: 11, formatter: (value: number) => formatAxis(value, "percent") },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: chart.labels.metric ?? "指标",
+          type: "bar",
+          data: rows.map((row) => Number(row[metricIndex] ?? 0)),
+          barMaxWidth: 40,
+          itemStyle: { borderRadius: [4, 4, 0, 0] },
+        },
+        {
+          name: chart.labels.cumulative_share ?? "累计占比",
+          type: "line",
+          yAxisIndex: 1,
+          data: cumulativeIndex >= 0 ? rows.map((row) => Number(row[cumulativeIndex] ?? 0)) : [],
+          symbolSize: 5,
+          lineStyle: { width: 2.2 },
+          markLine: cumulativeIndex >= 0
+            ? { silent: true, symbol: "none", data: [{ yAxis: 0.8 }], label: { formatter: "80%", color: "#64748b" } }
+            : undefined,
+        },
+      ],
+    } as EChartsOption;
+  }
+
   const xIndex = chart.x ? columns.indexOf(chart.x) : -1;
   const yIndexes = chart.y.map((metric) => columns.indexOf(metric)).filter((index) => index >= 0);
   if (xIndex < 0 || !yIndexes.length) return null;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { AlertTriangle, Check, Download, Pin, ThumbsDown, ThumbsUp } from "lucide-react";
 import type { ChartCapture } from "@/components/charts/echart";
 import { Button } from "@/components/ui/button";
@@ -9,7 +9,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ChartCard } from "@/features/workbench/components/chart-card";
 import { InsightBlock } from "@/features/workbench/components/insight-block";
 import { StageTimeline } from "@/features/workbench/components/stage-timeline";
-import { downloadBrief } from "@/features/workbench/export";
+import { downloadBrief, triggerBlobDownload } from "@/features/workbench/export";
+import { downloadTurnExport } from "@/lib/api/client";
+import { normalizeError } from "@/lib/api/errors";
 import type { ClarificationOption } from "@/lib/api/types";
 import type { UiTurn } from "@/lib/state/turn-machine";
 
@@ -52,6 +54,22 @@ export function ChatTurn({
     : Boolean(turn.pinned);
   const mainCaptureRef = useRef<ChartCapture | null>(null);
   const stepCaptureRefs = useRef<Record<string, ChartCapture | null>>({});
+  const [exporting, setExporting] = useState<"csv" | "xlsx" | null>(null);
+  const [exportError, setExportError] = useState("");
+
+  async function handleFullExport(format: "csv" | "xlsx") {
+    if (!turn.chart) return;
+    setExporting(format);
+    setExportError("");
+    try {
+      const { blob, filename } = await downloadTurnExport(turn.chart.turn_id, format);
+      triggerBlobDownload(blob, filename);
+    } catch (error) {
+      setExportError(normalizeError(error).userMessage);
+    } finally {
+      setExporting(null);
+    }
+  }
 
   function handleDownloadBrief() {
     const stepImages: Record<string, string | null> = {};
@@ -237,7 +255,22 @@ export function ChatTurn({
               <Download aria-hidden className="h-3.5 w-3.5" />
               导出简报
             </Button>
+            <Button
+              onClick={() => void handleFullExport("csv")}
+              disabled={!turn.chart || exporting !== null}
+              aria-label="导出完整结果 CSV"
+            >
+              {exporting === "csv" ? "导出中…" : "完整 CSV"}
+            </Button>
+            <Button
+              onClick={() => void handleFullExport("xlsx")}
+              disabled={!turn.chart || exporting !== null}
+              aria-label="导出完整结果 Excel"
+            >
+              {exporting === "xlsx" ? "导出中…" : "完整 Excel"}
+            </Button>
             <span className="flex-1" />
+            {exportError ? <span className="text-[11.5px] text-danger">{exportError}</span> : null}
             <Button variant="ghost" aria-label="结论准确" title="结论准确" onClick={() => onFeedback(turn, "up")}>
               <ThumbsUp aria-hidden className="h-4 w-4" />
             </Button>

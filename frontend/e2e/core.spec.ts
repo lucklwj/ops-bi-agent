@@ -115,17 +115,16 @@ test("两步诊断展示分析路径", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("首购 cohort 留存表可核对", async ({ page }) => {
+test("首购 cohort 留存热力图可核对", async ({ page }) => {
   const errors = collectConsoleErrors(page);
   await openDataset(page);
   const composer = page.getByLabel("输入分析问题");
   await composer.fill("新客户首购后，后续月份还有多少人回来购买？");
   await composer.press("Enter");
-  await expect(page.getByRole("columnheader", { name: "首购月份" })).toBeVisible();
-  await expect(page.getByRole("columnheader", { name: "首购 cohort 规模" })).toBeVisible();
-  await expect(
-    page.getByRole("columnheader", { name: "首购后第 1 个月回访客户数" }),
-  ).toBeVisible();
+  await expect(page.locator('[role="img"][aria-label*="留存热力"]').first()).toBeVisible({
+    timeout: 120_000,
+  });
+  await expect(page.getByText("首期平均留存")).toBeVisible({ timeout: 30_000 });
   await page.getByRole("button", { name: "查看 SQL 与数据明细" }).click();
   await expect(page.locator("pre")).toContainText("cohort_retention");
   await page.getByRole("button", { name: "关闭", exact: true }).click();

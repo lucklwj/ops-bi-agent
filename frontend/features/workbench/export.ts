@@ -31,6 +31,53 @@ function appendTable(
   });
 }
 
+function analysisSummary(chart: ChartSpec): string[] {
+  const kind = chart.analysis_kind;
+  const summary = (chart.model_summary ?? {}) as Record<string, unknown>;
+  const number = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+  if (kind === "funnel") {
+    const lines: string[] = [];
+    if (number(summary.total_conversion)) {
+      lines.push(`端到端总转化率：${formatValue(summary.total_conversion, "percent")}`);
+    }
+    if (typeof summary.biggest_drop_step === "string" && number(summary.biggest_drop_rate)) {
+      lines.push(`最大流失环节：${summary.biggest_drop_step}（流失 ${formatValue(summary.biggest_drop_rate, "percent")}）`);
+    }
+    return lines;
+  }
+  if (kind === "cohort") {
+    const lines: string[] = [];
+    if (number(summary.avg_retention_1)) {
+      lines.push(`首期平均留存率：${formatValue(summary.avg_retention_1, "percent")}`);
+    }
+    if (number(summary.avg_retention_3)) {
+      lines.push(`第 3 期平均留存率：${formatValue(summary.avg_retention_3, "percent")}`);
+    }
+    if (typeof summary.latest_complete_cohort === "string") {
+      lines.push(`最近完整队列：${summary.latest_complete_cohort}`);
+    }
+    return lines;
+  }
+  if (kind === "pareto") {
+    const lines: string[] = [];
+    if (number(summary.cr80_item_share) && number(summary.cr80_value_share)) {
+      lines.push(
+        `CR80：前 ${formatValue(summary.cr80_item_share, "percent")} 对象贡献 ${formatValue(summary.cr80_value_share, "percent")}`,
+      );
+    }
+    return lines;
+  }
+  if (kind === "period_compare") {
+    const lines: string[] = [];
+    const format = chart.number_format.current ?? "number";
+    if (number(summary.current)) lines.push(`本期：${formatValue(summary.current, format)}`);
+    if (number(summary.qoq)) lines.push(`环比：${formatValue(summary.qoq, "percent")}`);
+    if (number(summary.yoy)) lines.push(`同比：${formatValue(summary.yoy, "percent")}`);
+    return lines;
+  }
+  return [];
+}
+
 /** Build the Markdown brief; exported separately so it can be unit-tested. */
 export function buildBrief(turn: UiTurn): string | null {
   if (!turn.chart || !turn.insight) return null;
@@ -40,6 +87,12 @@ export function buildBrief(turn: UiTurn): string | null {
   lines.push(`- 口径：${chart.chart.note ?? "见 SQL"}`);
   lines.push("");
   lines.push("## 结论", "", insight.headline, "");
+  const summary = analysisSummary(chart.chart);
+  if (summary.length) {
+    lines.push("## 分析摘要", "");
+    summary.forEach((item) => lines.push(`- ${item}`));
+    lines.push("");
+  }
 
   const facts = insight.facts?.length
     ? insight.facts
@@ -172,6 +225,13 @@ export function buildBriefHtml(turn: UiTurn, images?: BriefImages): string | nul
         .join("")}</ul></section>`
     : "";
 
+  const summary = analysisSummary(chart.chart);
+  const summaryHtml = summary.length
+    ? `<section class="card-block"><h2>分析摘要</h2><ul>${summary
+        .map((item) => `<li>${escapeHtml(item)}</li>`)
+        .join("")}</ul></section>`
+    : "";
+
   const hypothesesHtml = insight.hypotheses?.length
     ? `<section class="card-block"><h2>归因推测（待验证）</h2><ul>${insight.hypotheses
         .map(
@@ -293,6 +353,7 @@ export function buildBriefHtml(turn: UiTurn, images?: BriefImages): string | nul
       <h2>结论</h2>
       <p class="headline">${escapeHtml(insight.headline)}</p>
     </section>
+    ${summaryHtml}
     ${factsHtml}
     ${hypothesesHtml}
     ${caveatsHtml}

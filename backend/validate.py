@@ -289,17 +289,41 @@ def _keep_grounded_sentences(text: str, candidates: set[float]) -> tuple[str, bo
     return "".join(kept), removed
 
 
+def _summary_candidates(value: Any) -> set[float]:
+    """Trusted numeric candidates derived by code for analysis primitives."""
+    numbers: set[float] = set()
+    if isinstance(value, dict):
+        for item in value.values():
+            numbers |= _summary_candidates(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            numbers |= _summary_candidates(item)
+    elif isinstance(value, bool) or value is None:
+        pass
+    elif isinstance(value, (int, float, Decimal)):
+        number = abs(float(value))
+        numbers.add(number)
+        numbers.add(number * 100)
+    return numbers
+
+
 def strip_ungrounded_report(report, cards: list[dict]):
     """Validate synthesized report numbers against the selected cards' result sets."""
     results_by_card: dict[str, ResultSet] = {}
     all_candidates: set[float] = {float(len(cards))}
+    summary_candidates: dict[str, set[float]] = {}
     for card in cards:
         raw_result = card.get("result") or {}
         cols = list(raw_result.get("columns") or [])
         rows = list(raw_result.get("rows") or [])
+        card_key = str(card.get("card_id", ""))
+        summary = (card.get("chart") or {}).get("model_summary") or {}
+        card_summary = _summary_candidates(summary)
+        summary_candidates[card_key] = card_summary
+        all_candidates |= card_summary
         if cols and rows:
             rs = ResultSet(columns=cols, rows=rows, row_count=len(rows))
-            results_by_card[str(card.get("card_id", ""))] = rs
+            results_by_card[card_key] = rs
             all_candidates |= _candidates(rs)
 
     removed_any = False
@@ -321,7 +345,7 @@ def strip_ungrounded_report(report, cards: list[dict]):
     cleaned_narratives = []
     for item in report.card_narratives:
         rs = results_by_card.get(item.card_id)
-        cand = _candidates(rs) if rs else all_candidates
+        cand = (_candidates(rs) if rs else all_candidates) | summary_candidates.get(item.card_id, set())
         text, dropped = _keep_grounded_sentences(item.narrative, cand)
         if dropped:
             removed_any = True

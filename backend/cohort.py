@@ -29,22 +29,21 @@ def cohort_metrics(metrics: dict[str, MetricRef]) -> list[str]:
 
 
 def cohort_spec(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> QuerySpec | None:
-    metric_ids = cohort_metrics(metrics)
-    if len(metric_ids) < 2:
+    if "cohort_retention" not in meta.views or not meta.capabilities.get("cohort", False):
         return None
     return QuerySpec(
         dataset_id=meta.id,
         source="cohort_retention",
-        intent="breakdown",
-        metrics=metric_ids,
-        dimensions=["cohort_month"],
+        intent="cohort",
+        metrics=[],
+        analysis={"kind": "cohort", "cohort_periods": COHORT_MONTHS},
         limit=30,
         sort="dim",
-        chart="table",
-        title="新客首购后的月度回访人数",
+        chart="heatmap",
+        title="新客首购后的月度留存热力",
         assumptions=[
             "首购月 = 客户最早一笔正向商品购买月份",
-            "mN = 首购后第 N 个月仍有购买的去重客户数，不要求连续每个月购买",
+            "mN 留存率 = 首购后第 N 个月仍有购买的去重客户数 / 首购月队列规模，不要求连续每个月购买",
             "整体 cohort，未按国家/品类拆分",
             "2011-12 首购月不完整；尚未到第 N 个月的 cohort 该列为空",
         ],

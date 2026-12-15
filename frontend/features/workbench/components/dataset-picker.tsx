@@ -28,6 +28,7 @@ export function DatasetPicker({
   onRetry,
   onSelect,
   onUpload,
+  onUpdate,
   pending,
 }: {
   datasets: Dataset[];
@@ -38,6 +39,7 @@ export function DatasetPicker({
   onRetry: () => void;
   onSelect: (dataset: Dataset) => void;
   onUpload: (files: File[]) => void;
+  onUpdate?: (dataset: Dataset) => void;
   pending?: ReactNode;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -83,13 +85,13 @@ export function DatasetPicker({
       ) : (
         <div className="grid gap-4 md:grid-cols-3">
           {datasets.map((dataset) => (
-            <button
-              key={dataset.id}
-              type="button"
-              disabled={!dataset.ready || busy}
-              onClick={() => dataset.ready && onSelect(dataset)}
-              className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-5 text-left shadow-[var(--shadow-card)] transition-transform hover:-translate-y-0.5 hover:border-[#c7d7fb] disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
-            >
+            <div key={dataset.id} className="flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={!dataset.ready || busy}
+                onClick={() => dataset.ready && onSelect(dataset)}
+                className="flex h-full flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-5 text-left shadow-[var(--shadow-card)] transition-transform hover:-translate-y-0.5 hover:border-[#c7d7fb] disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:translate-y-0"
+              >
               <div className="flex items-center gap-2">
                 <h2 className="text-[16px] font-semibold">{dataset.name}</h2>
                 {dataset.ready ? <Badge tone="success">就绪</Badge> : <Badge tone="warning">未就绪</Badge>}
@@ -120,7 +122,18 @@ export function DatasetPicker({
               ) : (
                 <p className="text-[12.5px] text-warning">{dataset.missing_reason}</p>
               )}
-            </button>
+              </button>
+              {dataset.id.startsWith("up_") && onUpdate ? (
+                <Button
+                  variant="ghost"
+                  onClick={() => onUpdate(dataset)}
+                  disabled={busy}
+                  aria-label={`更新 ${dataset.name}`}
+                >
+                  更新数据
+                </Button>
+              ) : null}
+            </div>
           ))}
 
           <label

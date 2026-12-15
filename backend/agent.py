@@ -19,6 +19,7 @@ import duckdb
 from pydantic import ValidationError
 
 from .analysis_context import build_context as build_analysis_context
+from .analysis_summary import insight_from_summary
 from .analysis_context import dump_context, is_followup, render_memory
 from .charts import build_chart
 from .cohort import cohort_spec, should_cohort
@@ -591,37 +592,40 @@ def run_turn(
     yield record("present", "产出洞察", "start")
     insight_started = time.perf_counter()
     try:
-        if len(steps) > 1 and drill_resolved is not None and drill_result is not None:
-            step_infos = [
-                {
-                    "step_id": "s1",
-                    "purpose": "整体趋势",
-                    "spec": resolved,
-                    "metrics": refs,
-                    "result": result,
-                    "issues": issues,
-                },
-                {
-                    "step_id": "s2",
-                    "purpose": steps[1]["purpose"],
-                    "spec": drill_resolved,
-                    "metrics": drill_refs,
-                    "result": drill_result,
-                    "issues": drill_issues,
-                },
-            ]
-            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
-            if hasattr(insight_llm, "write_diagnostic_insight"):
-                reply = insight_llm.write_diagnostic_insight(ctx.meta, step_infos)
-            else:
-                reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
+        if resolved.intent in {"cohort", "funnel", "pareto", "period_compare"}:
+            insight = insight_from_summary(chart.model_summary)
         else:
-            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
-            reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
-        tokens_in += reply.tokens_in
-        tokens_out += reply.tokens_out
-        insight = Insight(**normalize_insight_payload(reply.data))
-        insight.generated_by = "local" if SETTINGS.data_egress == "strict" else reply.model
+            if len(steps) > 1 and drill_resolved is not None and drill_result is not None:
+                step_infos = [
+                    {
+                        "step_id": "s1",
+                        "purpose": "整体趋势",
+                        "spec": resolved,
+                        "metrics": refs,
+                        "result": result,
+                        "issues": issues,
+                    },
+                    {
+                        "step_id": "s2",
+                        "purpose": steps[1]["purpose"],
+                        "spec": drill_resolved,
+                        "metrics": drill_refs,
+                        "result": drill_result,
+                        "issues": drill_issues,
+                    },
+                ]
+                insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+                if hasattr(insight_llm, "write_diagnostic_insight"):
+                    reply = insight_llm.write_diagnostic_insight(ctx.meta, step_infos)
+                else:
+                    reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
+            else:
+                insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+                reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
+            tokens_in += reply.tokens_in
+            tokens_out += reply.tokens_out
+            insight = Insight(**normalize_insight_payload(reply.data))
+            insight.generated_by = "local" if SETTINGS.data_egress == "strict" else reply.model
     except Exception as exc:  # noqa: BLE001 - insight is best effort
         insight = Insight(
             headline="图表已生成，洞察生成失败",
@@ -629,7 +633,8 @@ def run_turn(
             generated_by="fallback",
         )
     grounding = {"s1": result, "s2": drill_result} if drill_result is not None else result
-    insight = strip_ungrounded(insight, grounding)
+    if resolved.intent not in {"cohort", "funnel", "pareto", "period_compare"}:
+        insight = strip_ungrounded(insight, grounding)
     if diagnostic_note:
         insight.caveats.append(diagnostic_note)
     for issue in warnings:

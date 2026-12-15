@@ -15,9 +15,10 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
+UPDATE_MODES = ("overwrite", "append", "upsert")
 REPORT_STATUSES = ("queued", "running", "ok", "error", "cancelled", "interrupted")
 UPLOAD_STATUSES = ("pending", "processing", "ok", "error")
 UPLOAD_FILE_STATUSES = ("pending", "processing", "ready", "error")
@@ -127,6 +128,8 @@ CREATE TABLE IF NOT EXISTS uploads (
     kind TEXT NOT NULL DEFAULT 'single',
     primary_table TEXT,
     relations_confirmed INTEGER NOT NULL DEFAULT 0,
+    data_version INTEGER NOT NULL DEFAULT 1,
+    last_update_id TEXT,
     created_at TEXT,
     updated_at TEXT
 );
@@ -155,6 +158,32 @@ CREATE TABLE IF NOT EXISTS upload_relations (
     join_type TEXT NOT NULL CHECK (join_type IN ('left','inner')),
     created_at TEXT,
     UNIQUE(upload_id, right_table)
+);
+CREATE TABLE IF NOT EXISTS dataset_updates (
+    update_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','processing','ok','error')),
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS dataset_update_files (
+    file_id TEXT PRIMARY KEY,
+    update_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    dataset_id TEXT NOT NULL,
+    target_table TEXT NOT NULL,
+    filename TEXT,
+    object_key TEXT,
+    mode TEXT NOT NULL CHECK (mode IN ('overwrite','append','upsert')),
+    key_columns_json TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending','processing','ready','error')),
+    rows INTEGER DEFAULT 0,
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    UNIQUE(update_id, target_table)
 );
 CREATE TABLE IF NOT EXISTS dataset_terms (
     term_id TEXT PRIMARY KEY,
@@ -247,6 +276,10 @@ class Store:
             backup = self.path.with_name(self.path.name + ".pre-v9.bak")
             if not backup.exists():
                 shutil.copy2(self.path, backup)
+        if version < 10:
+            backup = self.path.with_name(self.path.name + ".pre-v10.bak")
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
@@ -278,6 +311,12 @@ class Store:
             self._conn.execute(
                 "ALTER TABLE uploads ADD COLUMN relations_confirmed INTEGER NOT NULL DEFAULT 0"
             )
+        if "data_version" not in upload_columns:
+            self._conn.execute(
+                "ALTER TABLE uploads ADD COLUMN data_version INTEGER NOT NULL DEFAULT 1"
+            )
+        if "last_update_id" not in upload_columns:
+            self._conn.execute("ALTER TABLE uploads ADD COLUMN last_update_id TEXT")
         turn_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(turns)")}
         if "steps" not in turn_columns:
             self._conn.execute("ALTER TABLE turns ADD COLUMN steps TEXT")
@@ -768,6 +807,16 @@ class Store:
             "updated_at = ? WHERE status = 'processing'",
             (_now(),),
         )
+        self.execute(
+            "UPDATE dataset_updates SET status = 'error', error = '服务重启导致数据更新中断', "
+            "updated_at = ? WHERE status IN ('pending','processing')",
+            (_now(),),
+        )
+        self.execute(
+            "UPDATE dataset_update_files SET status = 'error', error = '服务重启导致数据更新中断', "
+            "updated_at = ? WHERE status IN ('pending','processing')",
+            (_now(),),
+        )
         return count
 
     def delete_report(self, report_id: str) -> None:
@@ -955,6 +1004,149 @@ class Store:
         """Historical turns stay, but follow-up specs/anchors must not outlive a view rebuild."""
         return self.execute_rowcount(
             "UPDATE sessions SET last_spec = NULL, analysis_context = NULL, updated_at = ? "
+            "WHERE owner_id = ? AND dataset_id = ?",
+            (_now(), owner_id, dataset_id),
+        )
+
+    # -- dataset updates (same dataset_id, new data) ---------------------
+    def register_dataset_update(
+        self,
+        update_id: str,
+        owner_id: str,
+        dataset_id: str,
+        *,
+        status: str = "pending",
+        error: str | None = None,
+    ) -> None:
+        if status not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid update status: {status!r}")
+        now = _now()
+        self.execute(
+            "INSERT OR REPLACE INTO dataset_updates "
+            "(update_id, owner_id, dataset_id, status, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (update_id, owner_id, dataset_id, status, error, now, now),
+        )
+
+    def update_dataset_update(self, update_id: str, **fields: Any) -> None:
+        if "status" in fields and fields["status"] not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid update status: {fields['status']!r}")
+        if not fields:
+            return
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.execute(
+            f"UPDATE dataset_updates SET {assignments} WHERE update_id = ?",
+            (*fields.values(), update_id),
+        )
+
+    def get_dataset_update(
+        self, update_id: str, owner_id: str, dataset_id: str | None = None
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM dataset_updates WHERE update_id = ? AND owner_id = ?"
+        params: list[Any] = [update_id, owner_id]
+        if dataset_id:
+            sql += " AND dataset_id = ?"
+            params.append(dataset_id)
+        rows = self.execute(sql, tuple(params))
+        return dict(rows[0]) if rows else None
+
+    def list_dataset_updates(
+        self, owner_id: str, dataset_id: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM dataset_updates WHERE owner_id = ? AND dataset_id = ? "
+            "ORDER BY rowid DESC LIMIT ?",
+            (owner_id, dataset_id, limit),
+        )
+        return [dict(row) for row in rows]
+
+    def register_dataset_update_file(
+        self,
+        update_id: str,
+        owner_id: str,
+        dataset_id: str,
+        file_id: str,
+        target_table: str,
+        filename: str,
+        object_key: str,
+        *,
+        mode: str = "overwrite",
+        key_columns: list[str] | None = None,
+        status: str = "pending",
+    ) -> None:
+        if mode not in UPDATE_MODES:
+            raise ValueError(f"invalid update mode: {mode!r}")
+        if status not in UPLOAD_FILE_STATUSES:
+            raise ValueError(f"invalid update file status: {status!r}")
+        now = _now()
+        self.execute(
+            "INSERT INTO dataset_update_files "
+            "(file_id, update_id, owner_id, dataset_id, target_table, filename, object_key, "
+            "mode, key_columns_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                update_id,
+                owner_id,
+                dataset_id,
+                target_table,
+                filename,
+                object_key,
+                mode,
+                json.dumps(key_columns or [], ensure_ascii=False),
+                status,
+                now,
+                now,
+            ),
+        )
+
+    def update_dataset_update_file(self, file_id: str, **fields: Any) -> None:
+        if "status" in fields and fields["status"] not in UPLOAD_FILE_STATUSES:
+            raise ValueError(f"invalid update file status: {fields['status']!r}")
+        if not fields:
+            return
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.execute(
+            f"UPDATE dataset_update_files SET {assignments} WHERE file_id = ?",
+            (*fields.values(), file_id),
+        )
+
+    def get_dataset_update_file(
+        self, update_id: str, file_id: str, owner_id: str
+    ) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM dataset_update_files WHERE update_id = ? AND file_id = ? AND owner_id = ?",
+            (update_id, file_id, owner_id),
+        )
+        return dict(rows[0]) if rows else None
+
+    def list_dataset_update_files(self, update_id: str, owner_id: str) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM dataset_update_files WHERE update_id = ? AND owner_id = ? ORDER BY rowid",
+            (update_id, owner_id),
+        )
+        return [dict(row) for row in rows]
+
+    def increment_data_version(self, upload_id: str, owner_id: str, update_id: str) -> int:
+        rows = self.execute(
+            "SELECT data_version FROM uploads WHERE upload_id = ? AND owner_id = ?",
+            (upload_id, owner_id),
+        )
+        if not rows:
+            raise ValueError("dataset not found")
+        version = int(rows[0]["data_version"] or 1) + 1
+        self.execute(
+            "UPDATE uploads SET data_version = ?, last_update_id = ?, updated_at = ? "
+            "WHERE upload_id = ? AND owner_id = ?",
+            (version, update_id, _now(), upload_id, owner_id),
+        )
+        return version
+
+    def clear_analysis_contexts_for_dataset(self, owner_id: str, dataset_id: str) -> int:
+        return self.execute_rowcount(
+            "UPDATE sessions SET analysis_context = NULL, updated_at = ? "
             "WHERE owner_id = ? AND dataset_id = ?",
             (_now(), owner_id, dataset_id),
         )
