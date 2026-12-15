@@ -680,6 +680,16 @@ export default function WorkbenchPage() {
             >
               示例库
             </Button>
+            {dataset.id.startsWith("up_") ? (
+              <Button
+                onClick={() => {
+                  setInfoOpen(false);
+                  setUpdateDataset(dataset);
+                }}
+              >
+                更新数据
+              </Button>
+            ) : null}
           </div>
         </div>
       </Dialog>

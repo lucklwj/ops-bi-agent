@@ -81,6 +81,7 @@ from .uploads import (
     UploadError,
     is_upload_id,
     load_upload,
+    local_upload_has_meta,
     local_upload_ids,
     save_upload_file,
 )
@@ -531,7 +532,39 @@ def _upload_dataset_cards(owner: str) -> list[dict[str, Any]]:
         kind = record.get("kind") or "single"
         if kind == "project" and not record.get("relations_confirmed"):
             continue
-        add(str(record.get("dataset_id") or record.get("upload_id") or ""))
+        dataset_id = str(record.get("dataset_id") or record.get("upload_id") or "")
+        if not is_upload_id(dataset_id) or dataset_id in seen:
+            continue
+        if local_upload_has_meta(dataset_id, owner):
+            add(dataset_id)
+            continue
+        if not storage_enabled(SETTINGS):
+            continue
+        seen.add(dataset_id)
+        cards.append(
+            {
+                "id": dataset_id,
+                "name": str(record.get("filename") or dataset_id),
+                "subtitle": "上传数据集 · 本地缓存已清理，打开后按需恢复",
+                "table": "upload",
+                "views": [],
+                "rows": 0,
+                "anchor": None,
+                "capabilities": {"upload": True},
+                "time_field": "",
+                "time_label": "",
+                "grain": "",
+                "unit": "",
+                "source": "",
+                "license": "",
+                "ready": True,
+                "missing_reason": None,
+                "traps": [],
+                "columns": [],
+                "questions": [],
+                "metrics": [],
+            }
+        )
 
     for upload_id in local_upload_ids(owner):
         if upload_id in seen:

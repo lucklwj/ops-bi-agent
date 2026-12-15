@@ -629,6 +629,20 @@ def local_upload_ids(owner_id: str = "local") -> list[str]:
     return [upload_id for _, upload_id in found]
 
 
+def local_upload_has_meta(upload_id: str, owner_id: str = "local") -> bool:
+    """Cheap local check; never restores from object storage."""
+    if not is_upload_id(upload_id):
+        return False
+    meta_path = UPLOAD_ROOT / upload_id / "meta.json"
+    if not meta_path.exists():
+        return False
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return str(payload.get("owner_id") or "local") == owner_id
+
+
 def load_upload(upload_id: str, owner_id: str = "local") -> dict[str, Any] | None:
     if not is_upload_id(upload_id):
         return None

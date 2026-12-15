@@ -6,11 +6,13 @@ import csv
 import io
 import json
 import time
+import uuid
 import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import api as api_module
 from backend import report as report_module
 from backend import uploads as uploads_module
 from backend.analysis_summary import summarize
@@ -514,6 +516,13 @@ def test_planner_prompt_and_mock_primitive_rules():
     assert cohort["intent"] == "cohort"
     assert cohort["analysis"]["entity_field"] == "user_id"
 
+    trend = llm.plan_spec(meta, metrics, "近12个月amount趋势及环比下跌").data["spec"]
+    assert trend["intent"] == "trend"
+    absolute = llm.plan_spec(meta, metrics, "2011-04 amount环比怎么样").data["spec"]
+    assert absolute["intent"] != "period_compare"
+    dimensioned = llm.plan_spec(meta, metrics, "按channel的amount环比下降").data["spec"]
+    assert dimensioned["intent"] == "breakdown"
+
 
 def test_period_compare_includes_dropped_dimension_and_zero_current():
     client = TestClient(app)
@@ -666,6 +675,36 @@ def test_single_update_preserves_object_key_and_removes_raw():
     assert result["status"] == "ok"
     assert STORE.get_upload(dataset_id, "local")["object_key"] == "original-key"
     assert not raw_path.exists()
+
+
+def test_dataset_list_does_not_restore_uncached_remote_upload(monkeypatch):
+    client = TestClient(app)
+    dataset_id = "up_" + uuid.uuid4().hex[:8]
+    STORE.register_upload(
+        dataset_id,
+        "local",
+        "remote.csv",
+        "tos/remote.zip",
+        status="ok",
+        dataset_id=dataset_id,
+        kind="single",
+    )
+    original = api_module.load_upload
+
+    def guarded(upload_id: str, owner_id: str = "local"):
+        if upload_id == dataset_id:
+            raise AssertionError("dataset list must not restore a remote upload")
+        return original(upload_id, owner_id)
+
+    monkeypatch.setattr(api_module, "storage_enabled", lambda settings: True)
+    monkeypatch.setattr(api_module, "load_upload", guarded)
+    response = client.get("/api/datasets")
+    assert response.status_code == 200
+    card = next(item for item in response.json()["datasets"] if item["id"] == dataset_id)
+    assert "本地缓存已清理" in card["subtitle"]
+    assert card["ready"] is True
+    assert card["rows"] == 0
+    STORE.execute("DELETE FROM uploads WHERE upload_id = ?", (dataset_id,))
 
 
 def test_archive_can_exclude_raw_source(monkeypatch, tmp_path):

@@ -419,6 +419,12 @@ class MockLLM:
             if self._patch(spec, text, meta, metrics):
                 return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：在上一轮查询上做增量修改"])
 
+        relative = detect_relative(question)
+        wanted_range = _memory_time_range(memory, question) if not relative else None
+        wants_trend = bool(re.search(r"趋势|走势|月度|每月|按天|按周|变化", text))
+        period_word = bool(re.search(r"同环比|同比|环比|本期.*上期|标准对比表|period_compare", text, re.I))
+        period_table_signal = bool(re.search(r"同环比|标准对比表|标准同环比表|本期.*上期|去年同期", text, re.I))
+
         primitive_kind: str | None = None
         if re.search(r"留存|首购|回访|同期群|cohort", text, re.I):
             primitive_kind = "cohort"
@@ -426,7 +432,11 @@ class MockLLM:
             primitive_kind = "funnel"
         elif re.search(r"帕累托|二八|cr80|累计贡献|80/20|pareto", text, re.I):
             primitive_kind = "pareto"
-        elif re.search(r"同环比|同比|环比|本期.*上期|标准对比表|period_compare", text, re.I):
+        elif (
+            period_word
+            and not wants_trend
+            and (period_table_signal or relative or wanted_range)
+        ):
             primitive_kind = "period_compare"
         if primitive_kind:
             primitive = self._primitive_spec(
@@ -444,10 +454,13 @@ class MockLLM:
                     model="mock",
                     notes=[f"离线规则模式：识别为 {primitive_kind} 分析原语"],
                 )
-            raise ModelError(
-                f"{primitive_kind} 分析缺少当前数据集中可验证的字段/指标/时间范围，无法编造口径；请补充问题或切换可用数据",
-                "UNSUPPORTED_QUESTION",
-            )
+            if primitive_kind != "period_compare":
+                raise ModelError(
+                    f"{primitive_kind} 分析缺少当前数据集中可验证的字段/指标/时间范围，无法编造口径；请补充问题或切换可用数据",
+                    "UNSUPPORTED_QUESTION",
+                )
+            # A period keyword without a usable time/metric window is not a
+            # reason to reject the question: fall through to ordinary planning.
 
         if not metric_ids:
             raise ModelError(self._unsupported_message(meta, text), "UNSUPPORTED_QUESTION")
@@ -455,9 +468,6 @@ class MockLLM:
         source = metrics[metric_ids[0]].source
         dims = [dimension for dimension in dims if dimension in _allowed(meta, source)]
 
-        relative = detect_relative(question)
-        wanted_range = _memory_time_range(memory, question) if not relative else None
-        wants_trend = bool(re.search(r"趋势|走势|月度|每月|按天|按周|变化", text))
         intent = "kpi"
         if wants_trend and meta.time_field:
             # A trend without an explicit phrase still gets the compiler's default

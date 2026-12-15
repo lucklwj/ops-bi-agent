@@ -120,13 +120,13 @@ export function DatasetPicker({
                 {dataset.rows.toLocaleString("zh-CN")} 行
                 {dataset.anchor ? ` · 数据截至 ${dataset.anchor}` : ""}
               </p>
-              {dataset.ready ? (
+              {!dataset.ready ? (
+                <p className="text-[12.5px] text-warning">{dataset.missing_reason}</p>
+              ) : dataset.questions.length > 0 ? (
                 <p className="text-[12.5px] text-muted">
                   推荐问题：{dataset.questions.slice(0, 2).map((question) => question.text).join(" · ")}
                 </p>
-              ) : (
-                <p className="text-[12.5px] text-warning">{dataset.missing_reason}</p>
-              )}
+              ) : null}
               </button>
               {dataset.id.startsWith("up_") && onUpdate ? (
                 <Button

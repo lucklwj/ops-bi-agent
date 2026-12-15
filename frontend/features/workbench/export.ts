@@ -65,8 +65,11 @@ function appendTable(
       "| " +
         row
           .map((cell, index) => {
-            let rendered = markdownCell(cell);
             const column = columns[index];
+            let rendered =
+              chart && typeof cell === "number"
+                ? formatValue(cell, chart.number_format[column])
+                : markdownCell(cell);
             if (
               chart?.analysis_kind === "period_compare" &&
               (column === "qoq" || column === "yoy") &&

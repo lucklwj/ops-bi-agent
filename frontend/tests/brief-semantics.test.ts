@@ -54,7 +54,8 @@ describe("workbench brief semantics", () => {
     const markdown = buildBrief(turn) ?? "";
     expect(markdown).toContain("## 分析摘要");
     expect(markdown).toContain("环比：25.0%");
-    expect(markdown).toContain("▲ 0.25");
+    expect(markdown).toContain("▲ 25.0%");
+    expect(markdown).not.toContain("▲ 0.25");
     const html = buildBriefHtml(turn) ?? "";
     expect(html).toContain("delta-up");
     expect(html).toContain("▲ 25.0%");
@@ -78,7 +79,10 @@ describe("workbench brief semantics", () => {
       ["cohort", "retention_1"],
       [["2026-01", 0.8]],
     );
-    expect(buildBrief(turn)).toContain("首期平均留存率：80.0%");
+    const markdown = buildBrief(turn) ?? "";
+    expect(markdown).toContain("首期平均留存率：80.0%");
+    expect(markdown).toContain("80.0%");
+    expect(markdown).not.toContain("| 0.8 |");
     const html = buildBriefHtml(turn) ?? "";
     expect(html).toContain("heat-4");
     expect(html).toContain("80.0%");

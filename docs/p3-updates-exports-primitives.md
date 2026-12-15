@@ -15,6 +15,7 @@
 - 更新在临时目录完成解析、合并、重建最终 VIEW 和关系校验，通过数据更新锁与原子替换提交；旧库不会被半成品覆盖。
 - 业务术语、自定义口径、示例库、看板卡片和项目关系不删除；更新后保留同一地址。
 - 选择页的数据集目录（`GET /api/datasets`）同时返回内置数据集与当前 owner 的可用上传；历史本地上传会扫描 `UPLOAD_ROOT` 并懒登记，未确认项目仍在待确认区，不混入可用列表。
+- TOS 模式下如果本地 `meta.json` 已被清理，列表返回轻量占位卡而不是下载解压每个归档；用户进入会话或更新弹框时再按需恢复，恢复后列表自动显示完整元数据。
 - 单表更新成功后保留 `uploads.object_key` 作为初始来源记录，不再被本次更新文件覆盖；归档排除 `raw.*` 并清理已被替换的本地原始源文件，更新文件仍保留在 `dataset_update_files` 历史中。
 - 更新接口：
   - `GET /api/datasets/{id}/update-targets`
@@ -78,12 +79,14 @@
 - Planner prompt 升级到 v9，删除旧的 `cohort_retention + breakdown` 留存口径，改为完整说明四种原语、`analysis` 字段、自然语言触发词及反例。
 - MockLLM 增加漏斗/帕累托/同环比/通用 cohort 关键词规则；仅在元数据能验证指标、维度、实体/时间/事件字段和有序步骤时生成，否则明确回到能力不足/澄清，不编造字段。
 - `prompt_loader.py` 当前加载 `planner.v9`；`planner.v8` 保留为历史版本。
+- Mock 的“环比/同比”不再优先于趋势词；只有标准表信号或可解析时间才选 `period_compare`，构造失败时回落普通查询分支，避免离线模式拒绝普通提问或把趋势问题变成汇总表。
 
 ### 3.4 报告与 AI
 
 - `_extract_overview_metrics` 按 `analysis_kind` 从 `model_summary` 提取总转化/最大流失、首月留存、CR80、本期/环比/同比。
 - 单卡 HTML 和多卡 HTML 共用 `_render_table` 的语义样式。
-- 工作台 `buildBrief` 保留 `model_summary` 分析摘要；`buildBriefHtml` 的表格同步 cohort 热力、周期红绿箭头和 CR80 截断，Markdown brief 使用文本箭头和 CR80 截断。
+- 工作台 `buildBrief` 保留 `model_summary` 分析摘要；`buildBriefHtml` 的表格同步 cohort 热力、周期红绿箭头和 CR80 截断，Markdown brief 使用同一 `number_format` 格式化数值，并保留文本箭头和 CR80 截断。
+- 移动端“数据集与推荐问题”弹框对上传数据集提供“更新数据”入口，点击后关闭信息弹框并打开更新对话框。
 - `report_payload` 传入 `analysis_kind`、`model_summary`；report prompt 升级到 v3。
 - `strip_ungrounded_report` 的候选数字加入代码计算的 `model_summary`；模型编造数字仍会被过滤。
 - 原语 turn 的洞察由 `model_summary` 生成确定性结论；不依赖额外模型调用。
