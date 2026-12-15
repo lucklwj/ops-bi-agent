@@ -29,6 +29,7 @@ from backend.store import STORE
 from backend.uploads import UPLOAD_ROOT, load_upload, save_upload
 from backend.duck import DuckSession
 from backend.validate import strip_ungrounded, strip_ungrounded_report, summary_candidates
+from backend.value_link import build_value_clarification
 
 
 def _single(client: TestClient, text: str, name: str = "data.csv") -> str:
@@ -499,6 +500,7 @@ def test_planner_prompt_and_mock_primitive_rules():
     assert "retained_m1" not in prompt
     assert "context_policy" in prompt
     assert "model_summary" in load_prompt("insight")
+    assert "top1_dimension" in load_prompt("insight")
 
     client = TestClient(app)
     dataset_id = _single(
@@ -559,6 +561,8 @@ def test_period_compare_includes_dropped_dimension_and_zero_current():
     assert by_dimension["A"][1] == 0
     assert by_dimension["A"][2] == 10
     assert by_dimension["A"][3] == -1
+    summary = summarize("period_compare", result.columns, result.rows)
+    assert summary["top1_dimension"] == result.rows[0][0]
 
     no_dimension = QuerySpec(
         dataset_id=dataset_id,
@@ -589,6 +593,13 @@ def test_describe_meta_selects_relevant_large_schema_fields_and_terms():
             "samples": ["A", "B"],
         },
         {"name": "invoice_ts", "label": "下单时间", "type": "TIMESTAMP"},
+        {
+            "name": "event_name",
+            "label": "事件",
+            "type": "VARCHAR",
+            "distinct": 5,
+            "samples": ["visit", "cart", "pay", "cancel", "refund"],
+        },
     ]
     columns.extend(
         {
@@ -622,6 +633,7 @@ def test_describe_meta_selects_relevant_large_schema_fields_and_terms():
     )
     assert "country" in text
     assert "invoice_ts" in text
+    assert "event_name" in text
     assert "extra_49" not in text
     assert "销售额" in text
     assert "无关术语" not in text
@@ -683,6 +695,7 @@ def test_pareto_total_items_survives_limit_and_summary():
     assert summary["cr80_item_count"] == 5
     assert summary["cr80_item_share"] == 0.2
     assert summary["cr80_value_share"] == 0.8
+    assert summary["top1_dimension"] == result.rows[0][0]
     card = {
         "card_id": "card_pareto",
         "title": "帕累托",
@@ -1123,3 +1136,124 @@ def test_deepseek_context_policy_passes_previous_even_without_followup_words():
     assert fake.calls[0]["memory"] is not None
     assert "confirmed" in fake.calls[0]["memory"]
     assert "findings" not in fake.calls[0]["memory"]
+
+
+def test_value_link_checks_all_values_of_a_low_cardinality_column():
+    client = TestClient(app)
+    rows = ["category,amount"] + [f"c{index},{index}" for index in range(38)]
+    rows.extend(f"c{index},1" for index in range(20))
+    dataset_id = _single(client, "\n".join(rows) + "\n", "wide_categories.csv")
+    loaded = load_upload(dataset_id, "local")
+    spec = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="kpi",
+        metrics=["sum_amount"],
+        filters=[{"field": "category", "op": "eq", "value": "c37"}],
+    )
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        clarification = build_value_clarification(spec, loaded["meta"], duck, loaded["metrics"])
+    finally:
+        duck.close()
+    assert clarification is None
+
+
+def test_funnel_all_unknown_steps_is_intercepted_without_all_zero_chart():
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "user_id,event_time,event,amount\n"
+        "1,2026-01-01,visit,0\n1,2026-01-02,cart,0\n1,2026-01-03,pay,10\n"
+        "2,2026-01-01,visit,0\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    spec = {
+        "source": "upload",
+        "intent": "funnel",
+        "metrics": [],
+        "analysis": {
+            "kind": "funnel",
+            "entity_field": "user_id",
+            "time_field": "event_time",
+            "step_field": "event",
+            "steps": ["浏览", "加购", "支付"],
+        },
+    }
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=MockLLM(),
+            mode="mock",
+        )
+        events = list(run_turn(context, "看漏斗转化", spec_override=spec))
+    finally:
+        duck.close()
+    assert not any(event["event"] == "chart" for event in events)
+    notice = next(event["data"] for event in events if event["event"] == "notice")
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert done["status"] == "empty"
+    assert "漏斗步骤" in notice["text"]
+    assert "visit" in notice["text"]
+
+
+def test_primitive_insight_supports_legacy_write_insight_signature():
+    class LegacyAdapter:
+        name = "deepseek"
+
+        def write_insight(self, meta, spec, metrics, result, issues):
+            return LLMResult(
+                {
+                    "headline": "漏斗总转化率 33.3%",
+                    "facts": [{"text": "端到端总转化率 33.3%", "step_id": "s1"}],
+                    "hypotheses": [],
+                    "caveats": [],
+                    "next_suggestions": [],
+                },
+                model="legacy",
+            )
+
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "user_id,event_time,event,amount\n"
+        "1,2026-01-01,visit,0\n1,2026-01-02,cart,0\n1,2026-01-03,pay,10\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    spec = {
+        "source": "upload",
+        "intent": "funnel",
+        "metrics": [],
+        "analysis": {
+            "kind": "funnel",
+            "entity_field": "user_id",
+            "time_field": "event_time",
+            "step_field": "event",
+            "steps": ["visit", "cart", "pay"],
+        },
+    }
+    original = SETTINGS.data_egress
+    object.__setattr__(SETTINGS, "data_egress", "relaxed")
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=LegacyAdapter(),
+            mode="deepseek",
+        )
+        events = list(run_turn(context, "看漏斗转化", spec_override=spec))
+    finally:
+        duck.close()
+        object.__setattr__(SETTINGS, "data_egress", original)
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert insight["generated_by"] == "legacy"
+    assert not any("AI 洞察生成失败" in caveat for caveat in insight["caveats"])

@@ -103,6 +103,7 @@ def summarize(
             "cr80_item_share": (crossing + 1) / item_count if crossing is not None and item_count else None,
             "cr80_value_share": cumulative[crossing] if crossing is not None else None,
             "top1_value_share": cumulative[0] if cumulative else None,
+            "top1_dimension": data[0].get("dimension") if data else None,
         }
     if kind == "period_compare":
         data = [_row_dict(columns, row) for row in rows]
@@ -115,6 +116,7 @@ def summarize(
             "qoq": _num(current.get("qoq")),
             "last_year": _num(current.get("last_year")),
             "yoy": _num(current.get("yoy")),
+            "top1_dimension": current.get("dimension"),
         }
     return {"kind": kind}
 
@@ -144,6 +146,8 @@ def insight_from_summary(summary: dict[str, Any]) -> Insight:
         return Insight(headline="漏斗分析已生成", facts=[{"text": fact} for fact in facts], generated_by="local")
     if kind == "pareto":
         facts = []
+        if summary.get("top1_dimension"):
+            facts.append(f"头部对象为 {summary['top1_dimension']}")
         if summary.get("cr80_item_share") is not None and summary.get("cr80_value_share") is not None:
             facts.append(
                 f"前 {summary['cr80_item_share'] * 100:.1f}% 对象贡献 {summary['cr80_value_share'] * 100:.1f}%"
@@ -152,7 +156,8 @@ def insight_from_summary(summary: dict[str, Any]) -> Insight:
     if kind == "period_compare":
         facts = []
         if summary.get("current") is not None:
-            text = f"本期 {summary['current']}"
+            prefix = f"{summary['top1_dimension']} " if summary.get("top1_dimension") else ""
+            text = f"{prefix}本期 {summary['current']}"
             if summary.get("qoq") is not None:
                 text += f"，环比 {summary['qoq'] * 100:.1f}%"
             if summary.get("yoy") is not None:

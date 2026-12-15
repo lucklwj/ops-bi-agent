@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PROMPT_VERSIONS = {"planner": "v11", "insight": "v6", "report": "v3"}
+PROMPT_VERSIONS = {"planner": "v11", "insight": "v7", "report": "v3"}
 DEFAULT_VERSION = "v1"
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 

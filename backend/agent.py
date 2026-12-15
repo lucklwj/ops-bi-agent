@@ -50,7 +50,7 @@ from .models import (
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
 from .validate import Issue, strip_ungrounded, summary_candidates, validate_result
-from .value_link import build_value_clarification
+from .value_link import build_value_clarification, funnel_step_diagnostics
 
 LOG = logging.getLogger("bi.agent")
 
@@ -516,6 +516,54 @@ def run_turn(
                 },
             }
             return
+    if funnel_analysis and clarification is None:
+        missing_steps, available_steps = funnel_step_diagnostics(
+            resolved,
+            ctx.meta,
+            ctx.duck,
+        )
+        if missing_steps:
+            shown_missing = "、".join(missing_steps[:3])
+            shown_available = "、".join(available_steps[:12])
+            more_available = "…" if len(available_steps) > 12 else ""
+            message = (
+                f"漏斗步骤「{shown_missing}」在数据中不存在；"
+                f"数据中实际步骤为：{shown_available}{more_available}。"
+                "请确认步骤名称后重试。"
+            )
+            yield record(
+                "verify",
+                "校验计算",
+                "error",
+                detail=message,
+                error_code="FUNNEL_STEP_NOT_FOUND",
+            )
+            persist(
+                "empty",
+                spec=resolved.model_dump(mode="json"),
+                sql=compiled.sql,
+                error=None,
+            )
+            yield {
+                "event": "notice",
+                "data": {
+                    "level": "warning",
+                    "text": message,
+                    "suggestions": _suggestions(ctx.meta),
+                },
+            }
+            yield {
+                "event": "done",
+                "data": {
+                    "turn_id": turn_id,
+                    "status": "empty",
+                    "repairs": repairs,
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                    "tokens": {"in": tokens_in, "out": tokens_out},
+                    "result_url": f"/api/turns/{turn_id}",
+                },
+            }
+            return
     if errors:
         yield record("verify", "校验计算", "error", detail=errors[0].message, error_code=errors[0].code)
         persist("empty", spec=resolved.model_dump(mode="json"), sql=compiled.sql, error=None)
@@ -653,16 +701,24 @@ def run_turn(
                 insight = insight_from_summary(chart.model_summary)
             else:
                 primitive_ai = True
-                reply = insight_llm.write_insight(
-                    ctx.meta,
-                    resolved,
-                    refs,
-                    result,
-                    issues,
-                    analysis_kind=resolved.intent,
-                    model_summary=chart.model_summary,
-                    include_rows=False,
-                )
+                try:
+                    reply = insight_llm.write_insight(
+                        ctx.meta,
+                        resolved,
+                        refs,
+                        result,
+                        issues,
+                        analysis_kind=resolved.intent,
+                        model_summary=chart.model_summary,
+                        include_rows=False,
+                    )
+                except TypeError as exc:
+                    # Custom/older adapters may predate the primitive summary
+                    # keyword arguments; fall back to the basic signature rather
+                    # than degrading the whole primitive insight to the template.
+                    if "unexpected keyword" not in str(exc):
+                        raise
+                    reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
                 insight = Insight(**normalize_insight_payload(reply.data))

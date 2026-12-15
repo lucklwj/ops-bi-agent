@@ -64,10 +64,20 @@ def _lexical_score(question: str, values: list[Any]) -> int:
     return score
 
 
+def _is_low_cardinality_string(column: dict[str, Any]) -> bool:
+    type_name = str(column.get("type") or "").lower()
+    distinct = int(column.get("distinct") or 0)
+    return (
+        0 < distinct <= 50
+        and any(token in type_name for token in ("char", "text", "string"))
+    )
+
+
 def _select_columns(
     meta: DatasetMeta,
     question: str,
     limit: int = 40,
+    minimum: int = 20,
 ) -> list[dict[str, Any]]:
     columns = [column for column in meta.columns if not column.get("is_constant")]
     if not question or len(columns) <= limit:
@@ -87,10 +97,21 @@ def _select_columns(
             mandatory.append((index, column))
         else:
             ranked.append((score, index, column))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
+    # Positive lexical matches first; among tie/unmatched columns, keep
+    # low-cardinality enum/step columns before arbitrary high-cardinality
+    # strings.  This avoids dropping a funnel step field named e.g. event_name
+    # when the user described the funnel in business words.
+    ranked.sort(
+        key=lambda item: (
+            0 if item[0] > 0 else 1,
+            0 if _is_low_cardinality_string(item[2]) else 1,
+            -item[0],
+            item[1],
+        )
+    )
     selected = [column for _, column in sorted(mandatory, key=lambda item: item[0])]
     for score, _, column in ranked:
-        if score <= 0 and len(selected) >= 8:
+        if score <= 0 and len(selected) >= minimum:
             break
         if column not in selected:
             selected.append(column)

@@ -65,7 +65,7 @@ Rules for live runs:
 ## Latest recorded live run
 
 Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
-`planner v11` / `insight v6` / `report v3`:
+`planner v11` / `insight v7` / `report v3`:
 
 | Metric | Result |
 |---|---:|
@@ -76,18 +76,19 @@ Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
 | Capability-gap handling | **100.0%** (2/2) |
 | Clarification accuracy | **100.0%** (4/4) |
 | False clarification / refusal | **0.0% / 0.0%** |
-| Latency p50 / p95 | **4,163 / 5,811 ms** |
-| Tokens in / out | 246,115 / 19,492 |
-| Estimated cost | **$0.0972** (~$0.00243/case) |
+| Latency p50 / p95 | **4,526 / 7,354 ms** |
+| Tokens in / out | 249,520 / 19,684 |
+| Estimated cost | **$0.0985** (~$0.00246/case) |
 
-Raw artifacts: [`results/2026-12-15-deepseek-flash-v11.json`](results/2026-12-15-deepseek-flash-v11.json)
+Raw artifacts: [`results/2026-12-15-deepseek-flash-v11-insight-v7.json`](results/2026-12-15-deepseek-flash-v11-insight-v7.json)
 and its Markdown companion. The 40-case corpus includes one two-turn follow-up;
 turn tokens and latency are cumulative. This is one model run, not a population
 estimate; see the limitations above. A repeated run can move clarification
 behaviour, so always compare runs with the same prompt/model/date context.
 
 Previous baseline:
-[`results/2026-12-15-deepseek-flash.json`](results/2026-12-15-deepseek-flash.json)
+[`results/2026-12-15-deepseek-flash-v11.json`](results/2026-12-15-deepseek-flash-v11.json)
+— planner v11, insight v6, 40 cases; [`results/2026-12-15-deepseek-flash.json`](results/2026-12-15-deepseek-flash.json)
 — planner v10, 39 cases; and the older
 [`results/2026-12-14-deepseek-flash.json`](results/2026-12-14-deepseek-flash.json)
 — planner v7, 36 cases.

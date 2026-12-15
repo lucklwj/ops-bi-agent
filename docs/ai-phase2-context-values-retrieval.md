@@ -35,11 +35,20 @@
 - `scripts/benchmark.py --live` 支持 `turns` 列表，同会话顺序执行并传递上一轮 spec；token 和延迟按所有轮次累计。
 - Golden 语料新增一条两轮 follow-up case（各国 GMV 对比 → 只看英国，仍按国家拆解），共 40 题。
 - 报告新增 `false_clarification_rate`、`false_refusal_rate`；仍保留首轮/最终准确率、能力缺口、澄清准确率、延迟与成本。
-- 当前基线：40 题、34 可回答，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 4/4；p50/p95 4,163/5,811 ms，估算成本 $0.0972。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v11.json`](../benchmarks/results/2026-12-15-deepseek-flash-v11.json)。
+- 当前基线：40 题、34 可回答，planner v11 / insight v7，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 4/4；p50/p95 4,526/7,354 ms，估算成本 $0.0985。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v11-insight-v7.json`](../benchmarks/results/2026-12-15-deepseek-flash-v11-insight-v7.json)。
 
-## 5. 已知边界 / 下一批
+## 5. 评审修复（2026-12-15）
+
+- **值域抽样完整性**：`value_link` 的候选查询上限与低基数阈值对齐为 50，并按频次降序取全量候选，避免 21–50 个枚举列把合法值误判为未知值；新增 38 个枚举值的回归测试。
+- **多步骤错误漏斗**：漏斗同时存在多个未知步骤时不再渲染全 0 图，而是返回包含数据实际步骤的 `empty` 提示；单步骤错误仍给出 2–3 个可选值。
+- **原语洞察第一名**：`analysis_summary` 的 Pareto 与带维度 `period_compare` 摘要新增 `top1_dimension`，`insight.v7` 要求模型点名第一位对象，不再只给模型比例/变化数字。
+- **旧适配器兼容**：原语 `write_insight` 对新关键字参数增加 `TypeError` 回退，旧测试/嵌入适配器不再额外产出“AI 洞察生成失败”提示。
+- **宽表保底列**：宽 schema 至少保留 20 列，且无字面匹配时优先保留低基数分类/步骤列（如 `event_name`），避免通用漏斗问题看不见步骤字段。
+- **内置样本**：已执行 `scripts/prepare_datasets.py --force`，`distinct <= 30` 的内置字段样本重新生成 Top 10（例如客户画像 `num_*` 字段），`country`（43 个枚举）仍按 Phase 1 约定不进入样本阈值，但 `value_link` 会检查其全部枚举。
+
+## 6. 已知边界 / 下一批
 
 - 尚未实现负向记忆（低分/修复过的问题、审核后注入）；目前只有现有 fewshot 的正向审核流。
 - 评测 runner 还没有上传数据、多表关联和漏斗 fixture；当前新增的是多轮内置数据集 case。
 - 尚未接入 Embedding/BM25 复核或自适应 Step-2 路由。
-- 当前内置 prepared manifest 的取值样本仍是旧版 3 个；重新运行 `scripts/prepare_datasets.py --force` 可生成 Top 10。
+- 已重建内置 prepared manifest；`distinct <= 30` 的字段样本已更新为 Top 10 口径。上传数据每次预处理都会按同一画像逻辑生成样本。

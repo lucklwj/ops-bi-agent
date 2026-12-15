@@ -24,7 +24,10 @@ from .models import (
 from .sqlguard import allowed_tables_for, guard_sql
 
 MAX_CARDINALITY = 50
-MAX_CANDIDATES = 20
+# Must cover every value of a column we call low-cardinality.  Using a smaller
+# sample was a correctness bug: a valid value absent from the arbitrary first
+# 20 scan rows looked "unknown".
+MAX_CANDIDATES = MAX_CARDINALITY
 
 
 @dataclass
@@ -57,8 +60,9 @@ def _is_low_cardinality(meta: DatasetMeta, field: str) -> bool:
 
 def _values(duck: DuckSession, meta: DatasetMeta, source: str, field: str) -> list[str]:
     sql = (
-        f"SELECT DISTINCT {_quote(field)} FROM {_quote(source)} "
-        f"WHERE {_quote(field)} IS NOT NULL LIMIT {MAX_CANDIDATES}"
+        f"SELECT {_quote(field)} FROM {_quote(source)} "
+        f"WHERE {_quote(field)} IS NOT NULL GROUP BY 1 "
+        f"ORDER BY count(*) DESC, {_quote(field)} LIMIT {MAX_CANDIDATES}"
     )
     guard = guard_sql(sql, allowed_tables_for(meta))
     if not guard.ok:
@@ -120,6 +124,26 @@ def _missing_filter(
                 filter_list_index=missing_index,
             )
     return None
+
+
+def funnel_step_diagnostics(
+    spec: QuerySpec,
+    meta: DatasetMeta,
+    duck: DuckSession,
+) -> tuple[list[str], list[str]]:
+    """Return (requested steps absent from data, actual available step values)."""
+    analysis = spec.analysis
+    if analysis is None or analysis.kind != "funnel" or not analysis.step_field:
+        return [], []
+    if not _is_low_cardinality(meta, analysis.step_field):
+        return [], []
+    available = _values(duck, meta, spec.source, analysis.step_field)
+    if not available:
+        return [], []
+    available_set = set(available)
+    requested = [str(step) for step in analysis.steps]
+    missing = [step for step in requested if step not in available_set]
+    return missing, available
 
 
 def _missing_funnel_step(
