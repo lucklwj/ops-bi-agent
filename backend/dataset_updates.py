@@ -606,22 +606,24 @@ def process_update_job(dataset_id: str, update_id: str, owner_id: str) -> None:
                     )
             else:
                 for file in files:
-                    STORE.update_upload(
-                        dataset_id,
-                        object_key=file.get("object_key"),
-                        status="ok",
-                        error=None,
-                    )
+                    STORE.update_upload(dataset_id, status="ok", error=None)
             version = STORE.increment_data_version(dataset_id, owner_id, update_id)
             STORE.clear_analysis_contexts_for_dataset(owner_id, dataset_id)
             # The staged sources/DB are no longer needed; removing them also
             # keeps project archives free of duplicate staging artifacts.
             shutil.rmtree(staging_root, ignore_errors=True)
+            if kind == "single":
+                for raw in _folder(dataset_id).glob("raw.*"):
+                    try:
+                        raw.unlink(missing_ok=True)
+                    except OSError:
+                        LOG.warning("could not remove superseded raw upload: %s", raw)
             _archive_upload(
                 dataset_id,
                 _folder(dataset_id),
                 owner_id,
                 exclude_sources=(kind == "project"),
+                exclude_raw=(kind == "single"),
             )
             STORE.update_dataset_update(update_id, status="ok", error=None)
             STORE.audit(

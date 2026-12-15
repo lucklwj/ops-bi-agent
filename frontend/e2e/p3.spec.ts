@@ -17,4 +17,8 @@ test("上传数据集可从工作台原地更新并保留看板入口", async ({
 
   await page.reload();
   await expect(page.getByText("orders.csv").first()).toBeVisible({ timeout: 30_000 });
+
+  await page.goto("/workbench");
+  await expect(page.getByRole("heading", { name: "我的上传" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: /更新数据/ }).first()).toBeVisible();
 });

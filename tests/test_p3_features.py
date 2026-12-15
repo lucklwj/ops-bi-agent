@@ -6,16 +6,21 @@ import csv
 import io
 import json
 import time
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import report as report_module
+from backend import uploads as uploads_module
+from backend.analysis_summary import summarize
 from backend.app import app
 from backend.compile import compile_spec
+from backend.llm import MockLLM
 from backend.models import QuerySpec, ReportSynthesis
+from backend.prompt_loader import load_prompt
 from backend.store import STORE
-from backend.uploads import load_upload
+from backend.uploads import UPLOAD_ROOT, load_upload, save_upload
 from backend.duck import DuckSession
 from backend.validate import strip_ungrounded_report
 
@@ -354,7 +359,7 @@ def test_primitives_compile_and_summarize():
         result_pareto = duck.query(compiled_pareto.sql)
     finally:
         duck.close()
-    assert result_pareto.columns == ["dimension", "metric", "cumulative_share"]
+    assert result_pareto.columns == ["dimension", "metric", "cumulative_share", "total_items"]
 
     period = QuerySpec(
         dataset_id=dataset_id,
@@ -478,3 +483,209 @@ def test_analysis_summary_and_report_grounding():
     )
     cleaned = strip_ungrounded_report(fabricated, [card])
     assert all("987.6" not in item.detail for item in cleaned.diagnoses)
+
+
+def test_planner_prompt_and_mock_primitive_rules():
+    prompt = load_prompt("planner")
+    assert "period_compare" in prompt
+    assert "funnel" in prompt
+    assert "CR80" in prompt
+    assert "retained_m1" not in prompt
+
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "user_id,event_time,event,amount,channel\n"
+        "1,2026-01-01,visit,0,a\n1,2026-01-02,cart,0,a\n1,2026-01-03,pay,10,a\n"
+        "2,2026-01-01,visit,0,b\n2,2026-01-02,cart,0,b\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    meta, metrics = loaded["meta"], loaded["metrics"]
+    llm = MockLLM()
+    funnel = llm.plan_spec(meta, metrics, "看漏斗转化").data["spec"]
+    assert funnel["intent"] == "funnel"
+    assert len(funnel["analysis"]["steps"]) >= 2
+    pareto = llm.plan_spec(meta, metrics, "按channel的amount帕累托").data["spec"]
+    assert pareto["intent"] == "pareto"
+    assert pareto["dimensions"] == ["channel"]
+    period = llm.plan_spec(meta, metrics, "近1个月按channel的amount同环比").data["spec"]
+    assert period["intent"] == "period_compare"
+    cohort = llm.plan_spec(meta, metrics, "用户留存").data["spec"]
+    assert cohort["intent"] == "cohort"
+    assert cohort["analysis"]["entity_field"] == "user_id"
+
+
+def test_period_compare_includes_dropped_dimension_and_zero_current():
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "date,category,amount\n2026-01-10,A,10\n2026-02-05,B,20\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    meta, metrics = loaded["meta"], loaded["metrics"]
+
+    dimensioned = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="period_compare",
+        metrics=["sum_amount"],
+        dimensions=["category"],
+        time={"range": {"start": "2026-02-01", "end": "2026-02-28"}},
+        limit=20,
+    )
+    compiled = compile_spec(dimensioned, meta, metrics)
+    duck = DuckSession(loaded["duck_path"])
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    by_dimension = {row[0]: row for row in result.rows}
+    assert "A" in by_dimension
+    assert by_dimension["A"][1] == 0
+    assert by_dimension["A"][2] == 10
+    assert by_dimension["A"][3] == -1
+
+    no_dimension = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="period_compare",
+        metrics=["sum_amount"],
+        dimensions=[],
+        time={"range": {"start": "2026-03-01", "end": "2026-03-31"}},
+        limit=20,
+    )
+    compiled = compile_spec(no_dimension, meta, metrics)
+    duck = DuckSession(loaded["duck_path"])
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    assert result.rows == [[0.0, 20.0, -1.0, 0.0, None]]
+
+
+def test_pareto_total_items_survives_limit_and_summary():
+    client = TestClient(app)
+    rows = ["category,amount"]
+    for index in range(25):
+        rows.append(f"c{index},{16 if index < 5 else 1}")
+    dataset_id = _single(client, "\n".join(rows) + "\n", "pareto.csv")
+    loaded = load_upload(dataset_id, "local")
+    meta, metrics = loaded["meta"], loaded["metrics"]
+    spec = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="pareto",
+        metrics=["sum_amount"],
+        dimensions=["category"],
+        limit=5,
+    )
+    compiled = compile_spec(spec, meta, metrics)
+    duck = DuckSession(loaded["duck_path"])
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    assert result.columns[-1] == "total_items"
+    assert result.rows[0][-1] == 25
+    summary = summarize("pareto", result.columns, result.rows)
+    assert summary["item_count"] == 25
+    assert summary["returned_items"] == 5
+    assert summary["cr80_item_count"] == 5
+    assert summary["cr80_item_share"] == 0.2
+    assert summary["cr80_value_share"] == 0.8
+    card = {
+        "card_id": "card_pareto",
+        "title": "帕累托",
+        "dataset_id": dataset_id,
+        "dataset_name": "pareto.csv",
+        "chart": {
+            "type": "pareto",
+            "x": "dimension",
+            "y": ["metric"],
+            "labels": {"dimension": "对象", "metric": "金额", "cumulative_share": "累计占比", "total_items": "全量对象数"},
+            "number_format": {"metric": "number", "cumulative_share": "percent", "total_items": "integer"},
+            "analysis_kind": "pareto",
+            "model_summary": summary,
+        },
+        "result": {"columns": result.columns, "rows": result.rows},
+    }
+    overview = report_module._extract_overview_metrics([card])
+    assert "前 20.0%" in overview[0][1]
+    rendered = report_module._render_table(
+        result.columns,
+        result.rows,
+        card["chart"]["labels"],
+        card["chart"]["number_format"],
+        analysis_kind="pareto",
+        model_summary=summary,
+    )
+    assert "前 20.0%" in rendered
+
+
+def test_pareto_null_metric_sorts_last():
+    client = TestClient(app)
+    dataset_id = _single(client, "category,amount\nA,10\nC,\nB,20\n")
+    loaded = load_upload(dataset_id, "local")
+    meta, metrics = loaded["meta"], loaded["metrics"]
+    spec = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="pareto",
+        metrics=["sum_amount"],
+        dimensions=["category"],
+        limit=20,
+    )
+    compiled = compile_spec(spec, meta, metrics)
+    duck = DuckSession(loaded["duck_path"])
+    try:
+        result = duck.query(compiled.sql)
+    finally:
+        duck.close()
+    assert result.rows[-1][0] == "C"
+    assert result.rows[-1][1] is None
+
+
+def test_datasets_list_includes_ready_and_legacy_uploads():
+    client = TestClient(app)
+    dataset_id = _single(client, "id,amount\n1,10\n")
+    ids = {item["id"] for item in client.get("/api/datasets").json()["datasets"]}
+    assert dataset_id in ids
+    legacy = save_upload("legacy.csv", b"id,amount\n2,20\n", owner_id="local")
+    legacy_id = str(legacy["upload_id"])
+    ids = {item["id"] for item in client.get("/api/datasets").json()["datasets"]}
+    assert legacy_id in ids
+
+
+def test_single_update_preserves_object_key_and_removes_raw():
+    client = TestClient(app)
+    dataset_id = _single(client, "id,amount\n1,10\n")
+    STORE.update_upload(dataset_id, object_key="original-key")
+    raw_path = UPLOAD_ROOT / dataset_id / "raw.csv"
+    assert raw_path.exists()
+    result = _update(client, dataset_id, "data_w2.csv", b"id,amount\n1,20\n", target="upload")
+    assert result["status"] == "ok"
+    assert STORE.get_upload(dataset_id, "local")["object_key"] == "original-key"
+    assert not raw_path.exists()
+
+
+def test_archive_can_exclude_raw_source(monkeypatch, tmp_path):
+    class FakeStorage:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+
+        def upload_file(self, local_path, key: str, *, content_type: str | None = None) -> None:
+            self.objects[key] = local_path.read_bytes()
+
+    folder = tmp_path / "up_deadbeef"
+    folder.mkdir()
+    (folder / "raw.csv").write_text("old raw", encoding="utf-8")
+    (folder / "meta.json").write_text("{}", encoding="utf-8")
+    storage = FakeStorage()
+    monkeypatch.setattr(uploads_module, "storage_enabled", lambda settings: True)
+    monkeypatch.setattr(uploads_module, "get_storage", lambda: storage)
+    uploads_module._archive_upload("up_deadbeef", folder, "owner", exclude_raw=True)
+    payload = storage.objects["uploads/owner/up_deadbeef.zip"]
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        names = archive.namelist()
+    assert "meta.json" in names
+    assert "raw.csv" not in names

@@ -874,6 +874,14 @@ class Store:
             (*fields.values(), upload_id),
         )
 
+    def list_uploads(self, owner_id: str, *, status: str = "ok") -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM uploads WHERE owner_id = ? AND status = ? "
+            "ORDER BY updated_at DESC, upload_id DESC",
+            (owner_id, status),
+        )
+        return [dict(row) for row in rows]
+
     def get_upload(self, upload_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
         if owner_id is None:
             rows = self.execute("SELECT * FROM uploads WHERE upload_id = ?", (upload_id,))

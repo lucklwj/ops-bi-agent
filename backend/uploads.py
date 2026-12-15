@@ -560,7 +560,12 @@ def save_upload_file(
 
 
 def _archive_upload(
-    upload_id: str, folder: Path, owner_id: str, *, exclude_sources: bool = False
+    upload_id: str,
+    folder: Path,
+    owner_id: str,
+    *,
+    exclude_sources: bool = False,
+    exclude_raw: bool = False,
 ) -> None:
     if not storage_enabled(SETTINGS):
         return
@@ -574,6 +579,8 @@ def _archive_upload(
                 # Multi-file projects keep raw sources as independent TOS
                 # objects; avoid duplicating them in the project archive.
                 if exclude_sources and path.name.startswith("source."):
+                    continue
+                if exclude_raw and path.name.startswith("raw."):
                     continue
                 bundle.write(path, path.relative_to(folder))
         get_storage().upload_file(archive, key, content_type="application/zip")
@@ -598,6 +605,28 @@ def _restore_upload(upload_id: str, owner_id: str) -> Path | None:
                     raise UploadError("上传归档包含非法路径")
             bundle.extractall(folder)
     return folder
+
+
+def local_upload_ids(owner_id: str = "local") -> list[str]:
+    """Discover locally present uploads that predate the uploads table index."""
+    if not UPLOAD_ROOT.exists():
+        return []
+    found: list[tuple[float, str]] = []
+    for folder in UPLOAD_ROOT.iterdir():
+        if not folder.is_dir() or not UPLOAD_ID_RE.fullmatch(folder.name):
+            continue
+        meta_path = folder / "meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(payload.get("owner_id") or "local") != owner_id:
+            continue
+        found.append((meta_path.stat().st_mtime, folder.name))
+    found.sort(reverse=True)
+    return [upload_id for _, upload_id in found]
 
 
 def load_upload(upload_id: str, owner_id: str = "local") -> dict[str, Any] | None:

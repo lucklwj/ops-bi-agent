@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import { Database, FileUp, RefreshCw, Sparkles, UploadCloud } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,6 +44,7 @@ export function DatasetPicker({
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const uploadStart = datasets.findIndex((dataset) => dataset.id.startsWith("up_"));
 
   function handleFiles(files: FileList | null) {
     const list = files ? Array.from(files) : [];
@@ -84,8 +85,12 @@ export function DatasetPicker({
         />
       ) : (
         <div className="grid gap-4 md:grid-cols-3">
-          {datasets.map((dataset) => (
-            <div key={dataset.id} className="flex flex-col gap-2">
+          {datasets.map((dataset, index) => (
+            <Fragment key={dataset.id}>
+              {index === uploadStart ? (
+                <h2 className="col-span-full text-[13px] font-semibold text-muted">我的上传</h2>
+              ) : null}
+              <div className="flex flex-col gap-2">
               <button
                 type="button"
                 disabled={!dataset.ready || busy}
@@ -128,12 +133,13 @@ export function DatasetPicker({
                   variant="ghost"
                   onClick={() => onUpdate(dataset)}
                   disabled={busy}
-                  aria-label={`更新 ${dataset.name}`}
+                  aria-label={`更新数据：${dataset.name}`}
                 >
                   更新数据
                 </Button>
               ) : null}
-            </div>
+              </div>
+            </Fragment>
           ))}
 
           <label

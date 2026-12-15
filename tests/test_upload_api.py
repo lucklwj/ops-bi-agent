@@ -52,7 +52,7 @@ def test_health_and_datasets(client: TestClient):
     assert health["status"] == "ok"
     assert health["llm"]["mode"] in {"mock", "deepseek"}
     datasets = client.get("/api/datasets").json()["datasets"]
-    assert {item["id"] for item in datasets} == {"customer_personality", "online_retail_ii"}
+    assert {"customer_personality", "online_retail_ii"} <= {item["id"] for item in datasets}
 
 
 def test_session_and_streamed_turn(client: TestClient):

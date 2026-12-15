@@ -27,7 +27,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 161 · Vitest + RTL 65 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 168 · Vitest + RTL 68 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -145,7 +145,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 + 模型模式 + 数据集就绪状态 |
-| GET | `/api/datasets` | 数据集卡片、字段概览、指标口径、推荐问题 |
+| GET | `/api/datasets` | 内置数据集 + 当前 owner 的可用上传（含历史本地注册）卡片、字段概览、指标口径、推荐问题 |
 | POST | `/api/auth/login` | 邀请码换短期 HttpOnly Cookie；生产 `/api/*` 需登录 |
 | POST | `/api/auth/logout` | 清除登录 Cookie |
 | GET | `/api/auth/me` | 当前用户 |
@@ -199,13 +199,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 161 项
+.venv\Scripts\python -m pytest tests -q      # 168 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，65 项
+npm test            # Vitest + RTL，68 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
@@ -262,9 +262,9 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **数据体检不调用模型**：只识别月度明显突变、高缺失字段、低基数维度头部集中度；不构成因果判断。
 - **Benchmark 是小型工程回归集**：36 题、内置数据集、结果集等价，不是统计意义上的学术评测，也不与 Dataherald/WrenAI 直接比较。
 - **多表 v1 的边界**：最多 5 个文件、主表 + 最多 2 个一跳关联、仅单列关联键、仅 one-to-one / many-to-one、`left`/`inner` join；不做复合键、多对多、自关联、多跳或自动启用关联。确认关联前不能创建会话；关联变更会关闭空闲会话并清空追问上下文，详见 [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md)。
-- **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。
+- **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。单表更新会保留初始 `uploads.object_key`，归档排除并清理被替换的 `raw.*` 源文件。
 - **完整导出**：默认最多 100000 行 / 50MB，超过明确返回 413；导出不等于无限制下载，仍受 SQL guard 与只读沙箱约束。
-- **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度。
+- **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度；某周期缺失维度按 0 显示，Pareto CR80 对象占比使用全量对象数。Planner 当前为 v9。
 - **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。标准四列表请使用 `period_compare`。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。

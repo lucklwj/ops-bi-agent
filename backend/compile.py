@@ -444,15 +444,19 @@ def _compile_pareto(resolved: QuerySpec, meta: DatasetMeta, refs: list[MetricRef
         f"  SELECT {dim} AS \"dimension\", {metric.expression()} AS \"metric\"\n"
         f"  FROM {_quote(resolved.source)}"
         + ("\n  WHERE " + "\n  AND ".join(where) if where else "")
-        + "\n  GROUP BY 1\n)\n"
-        "SELECT \"dimension\", \"metric\", "
-        "SUM(\"metric\") OVER (ORDER BY \"metric\" DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
-        "/ NULLIF(SUM(\"metric\") OVER (), 0) AS \"cumulative_share\"\n"
-        f"FROM grouped ORDER BY \"metric\" DESC LIMIT {max(1, limit)}"
+        + "\n  GROUP BY 1\n),\n"
+        "ranked AS (\n"
+        "  SELECT \"dimension\", \"metric\", "
+        "SUM(\"metric\") OVER (ORDER BY \"metric\" DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+        "/ NULLIF(SUM(\"metric\") OVER (), 0) AS \"cumulative_share\", "
+        "COUNT(*) OVER () AS \"total_items\"\n"
+        "  FROM grouped\n)\n"
+        "SELECT \"dimension\", \"metric\", \"cumulative_share\", \"total_items\"\n"
+        f"FROM ranked ORDER BY \"metric\" DESC NULLS LAST LIMIT {max(1, limit)}"
     )
     return CompiledQuery(
         sql=sql,
-        columns=["dimension", "metric", "cumulative_share"],
+        columns=["dimension", "metric", "cumulative_share", "total_items"],
         metric_names=[metric.name],
         source=resolved.source,
     )
@@ -488,23 +492,46 @@ def _compile_period_compare(
             + f"\n  {group}\n)"
         )
     if dim:
-        join_prev = 'p."dimension" IS NOT DISTINCT FROM c."dimension"'
-        join_last = 'y."dimension" IS NOT DISTINCT FROM c."dimension"'
-        select_dim = 'c."dimension", '
+        ctes.append(
+            "dimension_keys AS (\n"
+            '  SELECT "dimension" FROM current\n'
+            "  UNION\n"
+            '  SELECT "dimension" FROM previous\n'
+            "  UNION\n"
+            '  SELECT "dimension" FROM last_year\n)'
+        )
+        ctes.append(
+            "joined AS (\n"
+            '  SELECT k."dimension",\n'
+            '         COALESCE(c."current", 0) AS "current",\n'
+            '         COALESCE(p."previous", 0) AS "previous",\n'
+            '         COALESCE(y."last_year", 0) AS "last_year"\n'
+            "  FROM dimension_keys k\n"
+            '  LEFT JOIN current c ON c."dimension" IS NOT DISTINCT FROM k."dimension"\n'
+            '  LEFT JOIN previous p ON p."dimension" IS NOT DISTINCT FROM k."dimension"\n'
+            '  LEFT JOIN last_year y ON y."dimension" IS NOT DISTINCT FROM k."dimension"\n)'
+        )
+        select_dim = '"dimension", '
+        order = '\nORDER BY "current" DESC NULLS LAST, "previous" DESC NULLS LAST, "dimension" ASC NULLS LAST'
     else:
-        join_prev = "TRUE"
-        join_last = "TRUE"
+        ctes.append(
+            "joined AS (\n"
+            '  SELECT COALESCE(c."current", 0) AS "current",\n'
+            '         COALESCE(p."previous", 0) AS "previous",\n'
+            '         COALESCE(y."last_year", 0) AS "last_year"\n'
+            "  FROM current c\n"
+            "  LEFT JOIN previous p ON TRUE\n"
+            "  LEFT JOIN last_year y ON TRUE\n)"
+        )
         select_dim = ""
+        order = ""
     sql = (
         "WITH " + ",\n".join(ctes) + "\n"
         "SELECT " + select_dim
-        + 'c."current", p."previous", '
-        '(c."current" - p."previous") / NULLIF(ABS(p."previous"), 0) AS "qoq", '
-        'y."last_year", (c."current" - y."last_year") / NULLIF(ABS(y."last_year"), 0) AS "yoy"\n'
-        'FROM current c LEFT JOIN previous p ON ' + join_prev
-        + ' LEFT JOIN last_year y ON ' + join_last
-        + ("\nORDER BY c.\"current\" DESC" if dim else "")
-        + f"\nLIMIT {max(1, limit)}"
+        + '"current", "previous", '
+        '("current" - "previous") / NULLIF(ABS("previous"), 0) AS "qoq", '
+        '"last_year", ("current" - "last_year") / NULLIF(ABS("last_year"), 0) AS "yoy"\n'
+        "FROM joined" + order + f"\nLIMIT {max(1, limit)}"
     )
     columns = (["dimension"] if dim else []) + ["current", "previous", "qoq", "last_year", "yoy"]
     return CompiledQuery(

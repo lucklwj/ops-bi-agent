@@ -17,18 +17,72 @@ export function markdownCell(value: unknown): string {
     .replace(/\r/g, " ");
 }
 
+function briefNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function paretoNote(chart: ChartSpec): string | null {
+  const summary = (chart.model_summary ?? {}) as Record<string, unknown>;
+  if (
+    chart.analysis_kind === "pareto" &&
+    briefNumber(summary.cr80_item_share) &&
+    briefNumber(summary.cr80_value_share)
+  ) {
+    return `集中度：前 ${formatValue(summary.cr80_item_share, "percent")} 对象贡献 ${formatValue(summary.cr80_value_share, "percent")}`;
+  }
+  return null;
+}
+
+function displayRows(
+  chart: ChartSpec | undefined,
+  columns: string[],
+  rows: Array<Array<string | number | null>>,
+): Array<Array<string | number | null>> {
+  if (chart?.analysis_kind !== "pareto" || !columns.includes("cumulative_share")) return rows;
+  const shareIndex = columns.indexOf("cumulative_share");
+  const selected: Array<Array<string | number | null>> = [];
+  for (const row of rows) {
+    selected.push(row);
+    const share = row[shareIndex];
+    if (typeof share === "number" && share >= 0.8) break;
+  }
+  return selected;
+}
+
 function appendTable(
   lines: string[],
   labels: Record<string, string>,
   columns: string[],
   rows: Array<Array<string | number | null>>,
   limit: number,
+  chart?: ChartSpec,
 ) {
+  const selected = displayRows(chart, columns, rows);
   lines.push("| " + columns.map((column) => markdownCell(labels[column] ?? column)).join(" | ") + " |");
   lines.push("|" + columns.map(() => "---").join("|") + "|");
-  rows.slice(0, limit).forEach((row) => {
-    lines.push("| " + row.map((cell) => markdownCell(cell)).join(" | ") + " |");
+  selected.slice(0, limit).forEach((row) => {
+    lines.push(
+      "| " +
+        row
+          .map((cell, index) => {
+            let rendered = markdownCell(cell);
+            const column = columns[index];
+            if (
+              chart?.analysis_kind === "period_compare" &&
+              (column === "qoq" || column === "yoy") &&
+              typeof cell === "number" &&
+              cell !== 0
+            ) {
+              rendered = `${cell > 0 ? "▲" : "▼"} ${rendered}`;
+            }
+            return rendered;
+          })
+          .join(" | ") +
+        " |",
+    );
   });
+  const note = chart ? paretoNote(chart) : null;
+  if (note) lines.push("", note);
 }
 
 function analysisSummary(chart: ChartSpec): string[] {
@@ -121,12 +175,12 @@ export function buildBrief(turn: UiTurn): string | null {
     steps.forEach((step) => {
       lines.push(`### 步骤 ${step.index}：${step.title}`, "");
       if (step.purpose) lines.push(step.purpose, "");
-      appendTable(lines, step.chart.labels, step.columns, step.rows, 20);
+      appendTable(lines, step.chart.labels, step.columns, step.rows, 20, step.chart);
       lines.push("", "```sql", step.sql, "```", "");
     });
   } else {
     lines.push("## 数据", "");
-    appendTable(lines, chart.chart.labels, chart.columns, chart.rows, 50);
+    appendTable(lines, chart.chart.labels, chart.columns, chart.rows, 50, chart.chart);
     lines.push("", "## SQL（只读）", "", "```sql", chart.sql, "```", "");
   }
   lines.push("> 由「运营对话式自助 BI 助手」导出；数字与 SQL 可复核。");
@@ -149,21 +203,38 @@ function renderHtmlTable(
   const ths = columns
     .map((column) => `<th>${escapeHtml(chart.labels[column] ?? column)}</th>`)
     .join("");
-  const trs = rows
+  const trs = displayRows(chart, columns, rows)
     .slice(0, limit)
     .map((row) => {
       const tds = row
         .map((cell, index) => {
           const column = columns[index];
           const isNum = typeof cell === "number";
-          const text = isNum ? formatValue(cell, chart.number_format[column]) : (cell ?? "—");
-          return `<td${isNum ? ' class="num"' : ""}>${escapeHtml(text)}</td>`;
+          const classes: string[] = [];
+          if (isNum) classes.push("num");
+          let text = isNum ? formatValue(cell, chart.number_format[column]) : (cell ?? "—");
+          if (chart.analysis_kind === "cohort" && column.startsWith("retention_") && isNum) {
+            classes.push(`heat-${Math.min(4, Math.max(0, Math.floor(cell * 5)))}`);
+          }
+          if (
+            chart.analysis_kind === "period_compare" &&
+            (column === "qoq" || column === "yoy") &&
+            isNum
+          ) {
+            classes.push(cell > 0 ? "delta-up" : cell < 0 ? "delta-down" : "delta-flat");
+            if (cell !== 0) text = `${cell > 0 ? "▲" : "▼"} ${text}`;
+          }
+          const cls = classes.length ? ` class="${classes.join(" ")}"` : "";
+          return `<td${cls}>${escapeHtml(text)}</td>`;
         })
         .join("");
       return `<tr>${tds}</tr>`;
     })
     .join("");
-  return `<div class="table-wrap"><table class="brief-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+  const note = paretoNote(chart);
+  return `<div class="table-wrap"><table class="brief-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>${
+    note ? `<p class="table-note">${escapeHtml(note)}</p>` : ""
+  }</div>`;
 }
 
 function renderKpiHtml(
@@ -332,6 +403,15 @@ export function buildBriefHtml(turn: UiTurn, images?: BriefImages): string | nul
     .brief-table th { background: #f8fafc; color: #475569; text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }
     .brief-table td { padding: 7px 10px; border-bottom: 1px solid #f1f5f9; }
     .brief-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .brief-table td.heat-0 { background: #f8fafc; }
+    .brief-table td.heat-1 { background: #e0f2fe; }
+    .brief-table td.heat-2 { background: #bae6fd; }
+    .brief-table td.heat-3 { background: #7dd3fc; }
+    .brief-table td.heat-4 { background: #38bdf8; color: #0c4a6e; font-weight: 700; }
+    .delta-up { color: #047857; font-weight: 700; }
+    .delta-down { color: #b91c1c; font-weight: 700; }
+    .delta-flat { color: #64748b; }
+    .table-note { margin: 6px 0 0; font-size: 12px; color: #475569; }
     pre { margin: 0; background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.6; }
     .footer { text-align: center; font-size: 12px; color: #94a3b8; margin-top: 16px; }
     @media print {

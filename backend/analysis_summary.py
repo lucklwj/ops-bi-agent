@@ -89,14 +89,18 @@ def summarize(
         }
     if kind == "pareto":
         data = [_row_dict(columns, row) for row in rows]
-        total_rows = len(data)
+        total_items = _num(data[0].get("total_items")) if data else None
+        if total_items is None or total_items <= 0:
+            total_items = float(len(data))
+        item_count = int(total_items)
         cumulative = [_num(item.get("cumulative_share")) for item in data]
         crossing = next((index for index, value in enumerate(cumulative) if value is not None and value >= 0.8), None)
         return {
             "kind": "pareto",
-            "item_count": total_rows,
+            "item_count": item_count,
+            "returned_items": len(data),
             "cr80_item_count": crossing + 1 if crossing is not None else None,
-            "cr80_item_share": (crossing + 1) / total_rows if crossing is not None and total_rows else None,
+            "cr80_item_share": (crossing + 1) / item_count if crossing is not None and item_count else None,
             "cr80_value_share": cumulative[crossing] if crossing is not None else None,
             "top1_value_share": cumulative[0] if cumulative else None,
         }

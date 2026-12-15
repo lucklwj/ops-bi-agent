@@ -76,7 +76,14 @@ from .sqlguard import allowed_tables_for, guard_sql
 from .storage import StorageError, get_storage, storage_enabled
 from .store import STORE
 from .upload_service import presign_upload, submit_upload
-from .uploads import ALLOWED_SUFFIXES, UploadError, is_upload_id, load_upload, save_upload_file
+from .uploads import (
+    ALLOWED_SUFFIXES,
+    UploadError,
+    is_upload_id,
+    load_upload,
+    local_upload_ids,
+    save_upload_file,
+)
 from .validate import validate_result
 
 ROUTER = APIRouter(prefix="/api")
@@ -500,13 +507,64 @@ def health() -> dict[str, Any]:
     }
 
 
+def _upload_dataset_cards(owner: str) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def add(dataset_id: str) -> None:
+        if dataset_id in seen or not is_upload_id(dataset_id):
+            return
+        try:
+            loaded = load_upload(dataset_id, owner)
+        except (UploadError, StorageError) as exc:
+            LOG.warning("skip unavailable upload %s: %s", dataset_id, type(exc).__name__)
+            return
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("skip broken upload %s: %s", dataset_id, type(exc).__name__)
+            return
+        if loaded is None:
+            return
+        seen.add(dataset_id)
+        cards.append(dataset_payload(loaded["meta"], loaded["metrics"]))
+
+    for record in STORE.list_uploads(owner):
+        kind = record.get("kind") or "single"
+        if kind == "project" and not record.get("relations_confirmed"):
+            continue
+        add(str(record.get("dataset_id") or record.get("upload_id") or ""))
+
+    for upload_id in local_upload_ids(owner):
+        if upload_id in seen:
+            continue
+        if STORE.get_upload(upload_id, owner) is None:
+            try:
+                loaded = load_upload(upload_id, owner)
+            except (UploadError, StorageError):
+                continue
+            if loaded is None:
+                continue
+            STORE.register_upload(
+                upload_id,
+                owner,
+                loaded["meta"].name,
+                "",
+                status="ok",
+                dataset_id=upload_id,
+                kind="single",
+            )
+        add(upload_id)
+    return cards
+
+
 @ROUTER.get("/datasets", response_model=schemas.DatasetListOut, responses=schemas.ERROR_RESPONSES)
-def list_datasets() -> dict[str, Any]:
+def list_datasets(http_request: Request) -> dict[str, Any]:
     state = get_state()
+    owner = _owner(http_request)
     return {
         "mode": _mode(state),
         "datasets": [
-            dataset_payload(meta, state.registry.metrics(meta.id)) for meta in state.registry.list()
+            *(dataset_payload(meta, state.registry.metrics(meta.id)) for meta in state.registry.list()),
+            *_upload_dataset_cards(owner),
         ],
     }
 
@@ -684,6 +742,16 @@ async def upload(http_request: Request, file: UploadFile = File(...)) -> dict[st
 
     meta: DatasetMeta = result["meta"]
     metrics: dict[str, MetricRef] = result["metrics"]
+    if STORE.get_upload(result["upload_id"], owner) is None:
+        STORE.register_upload(
+            result["upload_id"],
+            owner,
+            filename,
+            "",
+            status="ok",
+            dataset_id=result["upload_id"],
+            kind="single",
+        )
     return {"upload_id": result["upload_id"], "dataset": dataset_payload(meta, metrics)}
 
 

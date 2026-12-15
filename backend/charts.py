@@ -107,6 +107,7 @@ def _analysis_chart(
                 "dimension": labels.get(spec.dimensions[0] if spec.dimensions else "dimension", "维度"),
                 "metric": metrics[0].name if metrics else "指标",
                 "cumulative_share": "累计占比",
+                "total_items": "全量对象数",
             }
         )
         metric_format = metrics[0].format if metrics else "number"
@@ -116,7 +117,11 @@ def _analysis_chart(
             y=["metric"],
             title=spec.title or "帕累托分析",
             labels=labels,
-            number_format={"metric": metric_format, "cumulative_share": "percent"},
+            number_format={
+                "metric": metric_format,
+                "cumulative_share": "percent",
+                "total_items": "integer",
+            },
             note="；".join(note_parts) or None,
             analysis_kind="pareto",
             model_summary=summarize("pareto", columns, result.rows),

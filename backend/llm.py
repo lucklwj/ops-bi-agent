@@ -216,6 +216,190 @@ class MockLLM:
             return "kpi"
         return None
 
+    @staticmethod
+    def _source_for(meta: DatasetMeta, metrics: dict[str, MetricRef], metric_ids: list[str]) -> str:
+        source = metrics[metric_ids[0]].source if metric_ids else meta.table
+        if source not in {meta.table, *meta.views}:
+            source = "upload" if "upload" in meta.views else meta.table
+        return source
+
+    @staticmethod
+    def _available_fields(meta: DatasetMeta, source: str) -> set[str]:
+        return meta.column_names() if source == meta.table else meta.view_columns(source)
+
+    def _pick_field(
+        self,
+        meta: DatasetMeta,
+        source: str,
+        candidates: tuple[str, ...],
+        text: str,
+    ) -> str | None:
+        fields = self._available_fields(meta, source)
+        for name in candidates:
+            if name in fields:
+                return name
+        for column in meta.columns:
+            name = str(column.get("name") or "")
+            if name not in fields:
+                continue
+            labels = [str(column.get("label") or ""), *[str(item) for item in column.get("synonyms") or []]]
+            if any(label and label in text for label in labels):
+                return name
+        return None
+
+    @staticmethod
+    def _funnel_steps(meta: DatasetMeta, step_field: str, question: str) -> list[str]:
+        column = next((item for item in meta.columns if item.get("name") == step_field), {})
+        samples = [str(item) for item in column.get("samples") or [] if str(item).strip()]
+        chain = [
+            token.strip(" \t\"'“”‘’")
+            for token in re.split(r"→|->|=>|＞|>", question)
+            if token.strip(" \t\"'“”‘’")
+        ]
+        if len(chain) >= 2 and all(token in samples for token in chain):
+            return chain
+        if len(samples) >= 2 and int(column.get("distinct") or 0) == len(samples):
+            return samples
+        return []
+
+    def _primitive_spec(
+        self,
+        meta: DatasetMeta,
+        metrics: dict[str, MetricRef],
+        question: str,
+        *,
+        kind: str,
+        metric_ids: list[str],
+        dims: list[str],
+        memory: str | None,
+    ) -> QuerySpec | None:
+        text = _norm(question)
+        source = self._source_for(meta, metrics, metric_ids)
+        relative = detect_relative(question)
+        wanted_range = _memory_time_range(memory, question) if not relative else None
+
+        if kind == "cohort":
+            if "cohort_retention" in meta.views and meta.capabilities.get("cohort"):
+                return QuerySpec(
+                    dataset_id=meta.id,
+                    source="cohort_retention",
+                    intent="cohort",
+                    metrics=[],
+                    analysis={"kind": "cohort", "cohort_periods": 12},
+                    limit=30,
+                    sort="dim",
+                    chart="heatmap",
+                    title=question.strip()[:40],
+                )
+            entity = self._pick_field(meta, source, (
+                "customer_id", "user_id", "member_id", "client_id", "account_id",
+                "buyer_id", "visitor_id", "session_id", "person_id", "entity_id", "id",
+            ), text)
+            time_field = self._pick_field(meta, source, (
+                "event_time", "created_at", "order_date", "timestamp", "date", "dt", "time",
+            ), text)
+            if not entity or not time_field:
+                return None
+            return QuerySpec(
+                dataset_id=meta.id,
+                source=source,
+                intent="cohort",
+                metrics=[],
+                analysis={
+                    "kind": "cohort",
+                    "entity_field": entity,
+                    "time_field": time_field,
+                    "cohort_grain": "month",
+                    "cohort_periods": 12,
+                },
+                time={"relative": relative, "grain": "month"} if relative else None,
+                limit=30,
+                sort="dim",
+                chart="heatmap",
+                title=question.strip()[:40],
+            )
+
+        if kind == "funnel":
+            entity = self._pick_field(meta, source, (
+                "customer_id", "user_id", "member_id", "client_id", "account_id",
+                "buyer_id", "visitor_id", "session_id", "person_id", "entity_id", "id",
+            ), text)
+            time_field = self._pick_field(meta, source, (
+                "event_time", "created_at", "order_date", "timestamp", "date", "dt", "time",
+            ), text)
+            step_field = self._pick_field(meta, source, (
+                "event", "event_type", "event_name", "step", "stage", "action",
+                "status", "funnel_step", "behavior", "type",
+            ), text)
+            if not entity or not time_field or not step_field:
+                return None
+            steps = self._funnel_steps(meta, step_field, question)
+            if len(steps) < 2:
+                return None
+            window_match = re.search(r"(\d+)\s*天", question)
+            analysis: dict[str, Any] = {
+                "kind": "funnel",
+                "entity_field": entity,
+                "time_field": time_field,
+                "step_field": step_field,
+                "steps": steps,
+            }
+            if window_match:
+                analysis["funnel_window_days"] = int(window_match.group(1))
+            return QuerySpec(
+                dataset_id=meta.id,
+                source=source,
+                intent="funnel",
+                metrics=[],
+                analysis=analysis,
+                time={"relative": relative, "grain": "month"} if relative else None,
+                limit=20,
+                chart="funnel",
+                title=question.strip()[:40],
+            )
+
+        if kind == "pareto":
+            if not metric_ids or not dims:
+                return None
+            allowed = self._available_fields(meta, source)
+            allowed_dims = [dimension for dimension in dims if dimension in allowed]
+            if not allowed_dims:
+                return None
+            return QuerySpec(
+                dataset_id=meta.id,
+                source=source,
+                intent="pareto",
+                metrics=[metric_ids[0]],
+                dimensions=[allowed_dims[0]],
+                time={"relative": relative, "grain": "month"} if relative else (
+                    {"range": wanted_range, "grain": "month"} if wanted_range else None
+                ),
+                limit=20,
+                chart="pareto",
+                title=question.strip()[:40],
+            )
+
+        if kind == "period_compare":
+            if not metric_ids or (not relative and not wanted_range):
+                return None
+            allowed = self._available_fields(meta, source)
+            allowed_dims = [dimension for dimension in dims if dimension in allowed]
+            use_dim = allowed_dims[:1] if re.search(r"各|按|分|每|维度", text) else []
+            return QuerySpec(
+                dataset_id=meta.id,
+                source=source,
+                intent="period_compare",
+                metrics=[metric_ids[0]],
+                dimensions=use_dim,
+                time={"relative": relative, "grain": "month"} if relative else {
+                    "range": wanted_range, "grain": "month"
+                },
+                limit=20,
+                chart="table",
+                title=question.strip()[:40],
+            )
+        return None
+
     def plan_spec(
         self,
         meta: DatasetMeta,
@@ -234,6 +418,36 @@ class MockLLM:
             spec = previous.model_copy(deep=True)
             if self._patch(spec, text, meta, metrics):
                 return LLMResult({"spec": spec.model_dump(mode="json")}, model="mock", notes=["离线规则模式：在上一轮查询上做增量修改"])
+
+        primitive_kind: str | None = None
+        if re.search(r"留存|首购|回访|同期群|cohort", text, re.I):
+            primitive_kind = "cohort"
+        elif re.search(r"漏斗|转化环节|环节转化|流失环节|funnel", text, re.I):
+            primitive_kind = "funnel"
+        elif re.search(r"帕累托|二八|cr80|累计贡献|80/20|pareto", text, re.I):
+            primitive_kind = "pareto"
+        elif re.search(r"同环比|同比|环比|本期.*上期|标准对比表|period_compare", text, re.I):
+            primitive_kind = "period_compare"
+        if primitive_kind:
+            primitive = self._primitive_spec(
+                meta,
+                metrics,
+                question,
+                kind=primitive_kind,
+                metric_ids=metric_ids,
+                dims=dims,
+                memory=memory,
+            )
+            if primitive is not None:
+                return LLMResult(
+                    {"spec": primitive.model_dump(mode="json")},
+                    model="mock",
+                    notes=[f"离线规则模式：识别为 {primitive_kind} 分析原语"],
+                )
+            raise ModelError(
+                f"{primitive_kind} 分析缺少当前数据集中可验证的字段/指标/时间范围，无法编造口径；请补充问题或切换可用数据",
+                "UNSUPPORTED_QUESTION",
+            )
 
         if not metric_ids:
             raise ModelError(self._unsupported_message(meta, text), "UNSUPPORTED_QUESTION")
