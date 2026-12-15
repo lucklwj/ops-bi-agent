@@ -19,7 +19,8 @@
 - 上下文策略：Planner 显式输出 `inherit/override/reset`；省略主语的追问也能承接，`reset` 会丢弃旧历史；严格模式不新增历史数据出境
 - 空结果取值纠偏：未知字符串过滤/漏斗步骤转为本地 2–3 个真实值选项；合法空结果保持不变；宽 schema 按词法保留高相关字段/术语
 - 负向 Planner 记忆：低分反馈与自动修复问题生成待审核提醒；只有批准后才在相似问题中注入，按 owner/dataset 隔离，严格出境模式不注入
-- 评测覆盖：Benchmark 支持上传单表、多表项目、funnel 与 Value Linking fixture；报告输出 false clarify/refusal 与幻觉接地违规率
+- 评测覆盖：Benchmark 支持上传单表、多表项目、funnel、负向记忆与 Value Linking fixture；报告输出 false clarify/refusal 与幻觉接地违规率
+- 可选混合检索：`RETRIEVAL_SCORER=hybrid` 使用 OpenAI-compatible embedding 与词法分数混合，批量缓存、失败/未配置自动回退；strict 模式强制本地词法
 - 内置可观测性面板：耗时 / Token / **自愈率**
 - 36 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
 - 业务术语 / 上传数据自定义口径（受限公式 AST，不存 SQL）；点赞生成待审核 Planner 示例，按 owner + dataset 检索 Top 2
@@ -32,7 +33,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 185 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 190 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -97,6 +98,7 @@ npm run start          # 3000（standalone）
 | [`docs/p3-updates-exports-primitives.md`](docs/p3-updates-exports-primitives.md) | P3：数据更新、完整结果导出、运营分析原语与报告语义 |
 | [`docs/ai-phase1-insight-values-eval.md`](docs/ai-phase1-insight-values-eval.md) | AI Phase 1：原语 AI 洞察、值域样本与评测基线 |
 | [`docs/ai-phase2-context-values-retrieval.md`](docs/ai-phase2-context-values-retrieval.md) | AI Phase 2：上下文策略、空结果纠偏、负向记忆与评测覆盖 |
+| [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding / 混合检索 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -206,7 +208,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 185 项
+.venv\Scripts\python -m pytest tests -q      # 190 项
 
 # 前端
 cd frontend

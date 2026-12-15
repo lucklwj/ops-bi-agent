@@ -152,6 +152,28 @@ class Settings:
     retrieval_scorer: str = field(
         default_factory=lambda: _env("RETRIEVAL_SCORER", "lexical")
     )
+    embedding_provider: str = field(
+        default_factory=lambda: _env("EMBEDDING_PROVIDER", "disabled").lower()
+    )
+    embedding_api_key: str = field(default_factory=lambda: _env("EMBEDDING_API_KEY"))
+    embedding_base_url: str = field(
+        default_factory=lambda: _env("EMBEDDING_BASE_URL", "https://api.openai.com/v1")
+    )
+    embedding_model: str = field(
+        default_factory=lambda: _env("EMBEDDING_MODEL", "text-embedding-3-small")
+    )
+    embedding_timeout_seconds: float = field(
+        default_factory=lambda: _float("EMBEDDING_TIMEOUT_SECONDS", 15.0)
+    )
+    embedding_cache_size: int = field(
+        default_factory=lambda: _int("EMBEDDING_CACHE_SIZE", 512)
+    )
+    embedding_batch_size: int = field(
+        default_factory=lambda: _int("EMBEDDING_BATCH_SIZE", 64)
+    )
+    hybrid_vector_weight: float = field(
+        default_factory=lambda: _float("HYBRID_VECTOR_WEIGHT", 0.5)
+    )
     clarify_enabled: bool = field(default_factory=lambda: _bool("CLARIFY_ENABLED", True))
     inspection_enabled: bool = field(default_factory=lambda: _bool("INSPECTION_ENABLED", True))
 

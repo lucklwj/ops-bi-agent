@@ -1,9 +1,9 @@
 """Deterministic retrieval for owner-approved planner examples.
 
-P1 deliberately avoids an embedding service: with tens of reviewed examples,
-character bigram overlap over the owner's own questions is explainable, cheap
-and has no data-egress dependency. The interface is isolated so a vector
-retriever can replace it later.
+With tens of reviewed examples, character bigram overlap over the owner's own
+questions is explainable and cheap.  The scorer seam also accepts the optional
+hybrid lexical + embedding scorer from ``retrieval.py``; strict egress mode
+forces the local lexical path.
 """
 
 from __future__ import annotations
@@ -45,6 +45,21 @@ def score(question: str, candidate: str, terms: list[dict[str, Any]] | None = No
     return base
 
 
+def _score_many(
+    scorer: RetrievalScorer,
+    question: str,
+    candidates: list[str],
+    terms: list[dict[str, Any]] | None,
+) -> list[float]:
+    batched = getattr(scorer, "score_many", None)
+    if callable(batched):
+        values = batched(question, candidates, terms)
+        if len(values) != len(candidates):
+            raise ValueError("retrieval scorer returned the wrong number of scores")
+        return [float(value) for value in values]
+    return [float(scorer(question, candidate, terms)) for candidate in candidates]
+
+
 def retrieve_examples(
     store: Store,
     owner_id: str,
@@ -59,7 +74,7 @@ def retrieve_examples(
     # ``scorer`` is the pluggable seam for a future lexical+vector hybrid; the
     # default remains deterministic character-bigram scoring.
     scorer = scorer or score
-    scored: list[tuple[float, str, dict[str, Any]]] = []
+    candidates: list[tuple[str, dict[str, Any]]] = []
     for item in store.list_examples(owner_id, dataset_id, "approved"):
         spec = item.get("spec")
         if not isinstance(spec, dict):
@@ -68,7 +83,12 @@ def retrieve_examples(
             ids = spec.get("metrics") or []
             if not isinstance(ids, list) or any(metric_id not in metrics for metric_id in ids):
                 continue
-        value = scorer(question, str(item.get("question") or ""), terms)
+        candidates.append((str(item.get("question") or ""), item))
+    if not candidates:
+        return []
+    values = _score_many(scorer, question, [text for text, _ in candidates], terms)
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for value, (_, item) in zip(values, candidates):
         if value < MIN_SCORE:
             continue
         scored.append((value, str(item.get("example_id") or ""), item))
@@ -95,9 +115,17 @@ def retrieve_planner_notes(
 ) -> list[dict[str, Any]]:
     """Return only owner-approved negative-memory reminders for this dataset."""
     scorer = scorer or score
+    items = store.list_planner_notes(owner_id, dataset_id, "approved")
+    if not items:
+        return []
+    values = _score_many(
+        scorer,
+        question,
+        [str(item.get("question") or "") for item in items],
+        terms,
+    )
     scored: list[tuple[float, str, dict[str, Any]]] = []
-    for item in store.list_planner_notes(owner_id, dataset_id, "approved"):
-        value = scorer(question, str(item.get("question") or ""), terms)
+    for value, item in zip(values, items):
         if value < MIN_SCORE:
             continue
         scored.append((value, str(item.get("note_id") or ""), item))

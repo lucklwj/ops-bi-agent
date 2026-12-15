@@ -2,7 +2,7 @@
 
 本页记录 Phase 2 的完整实现：显式上下文策略、未知枚举值纠偏、宽表字段/术语筛选、
 负向 Planner 记忆、可插拔检索 scorer，以及上传/多表/漏斗/Value Linking 评测 fixture。
-Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
+Embedding/混合检索已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.md`](ai-phase3-embedding-hybrid.md)；自适应 Step-2 路由仍待后续。
 
 ## 1. 显式上下文策略（`planner.v11`）
 
@@ -76,6 +76,6 @@ Embedding 检索和自适应 Step-2 路由仍属于 Phase 3。
 
 ## 9. 已知边界 / 下一批
 
-- 尚未接入 Embedding/BM25 复核或自适应 Step-2 路由；当前 `scorer` 已是可插拔接口。
+- Embedding/混合检索已由 Phase 3 接入（可选、默认 disabled）；自适应 Step-2 路由仍未实现。
 - 评测仍是 44 题的小型工程回归集；`hallucination_violation_rate` 是基于接地移除 caveat 的保守代理，需要人工复核最终事实。
 - 已重建内置 prepared manifest；`distinct <= 30` 的字段样本已更新为 Top 10 口径。上传数据每次预处理都会按同一画像逻辑生成样本。

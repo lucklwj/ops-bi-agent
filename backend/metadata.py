@@ -49,6 +49,25 @@ def _score_values(question: str, values: list[Any], scorer: Any = None) -> float
     return float(scorer(question, candidate, None))
 
 
+def _score_values_many(
+    question: str,
+    candidates: list[list[Any]],
+    scorer: Any = None,
+) -> list[float]:
+    if not candidates:
+        return []
+    if scorer is None:
+        return [float(_lexical_score(question, values)) for values in candidates]
+    texts = [" ".join(str(value) for value in values if value) for values in candidates]
+    batched = getattr(scorer, "score_many", None)
+    if callable(batched):
+        values = batched(question, texts, None)
+        if len(values) != len(candidates):
+            raise ValueError("retrieval scorer returned the wrong number of scores")
+        return [float(value) for value in values]
+    return [float(scorer(question, text, None)) for text in texts]
+
+
 def _lexical_score(question: str, values: list[Any]) -> int:
     text = question.lower()
     score = 0
@@ -92,15 +111,20 @@ def _select_columns(
         return columns
     mandatory = []
     ranked = []
-    for index, column in enumerate(columns):
+    candidates: list[list[Any]] = []
+    keys: list[bool] = []
+    for column in columns:
         name = str(column.get("name") or "")
-        values = [
-            name,
-            column.get("label"),
-            *(column.get("synonyms") or []),
-        ]
-        is_key = name == "id" or name.endswith("_id") or name == meta.time_field
-        score = _score_values(question, values, scorer)
+        candidates.append(
+            [
+                name,
+                column.get("label"),
+                *(column.get("synonyms") or []),
+            ]
+        )
+        keys.append(name == "id" or name.endswith("_id") or name == meta.time_field)
+    scores = _score_values_many(question, candidates, scorer)
+    for index, (column, score, is_key) in enumerate(zip(columns, scores, keys)):
         if is_key:
             mandatory.append((index, column))
         else:
@@ -143,18 +167,16 @@ def _select_metrics(
     items = list(metrics.values())
     if not question or len(items) <= limit:
         return items
-    ranked = sorted(
-        enumerate(items),
-        key=lambda item: (
-            -_score_values(
-                question,
-                [item[1].id, item[1].name, *(item[1].synonyms or [])],
-                scorer,
-            ),
-            item[0],
-        ),
+    scores = _score_values_many(
+        question,
+        [[metric.id, metric.name, *(metric.synonyms or [])] for metric in items],
+        scorer,
     )
-    return [metric for _, metric in ranked[:limit]]
+    ranked = sorted(
+        zip(scores, range(len(items)), items),
+        key=lambda item: (-item[0], item[1]),
+    )
+    return [metric for _, _, metric in ranked[:limit]]
 
 
 def _select_glossary(
@@ -165,18 +187,19 @@ def _select_glossary(
 ) -> list[dict[str, Any]]:
     if not question or len(meta.glossary) <= limit:
         return meta.glossary[:60]
-    ranked = sorted(
-        enumerate(meta.glossary),
-        key=lambda item: (
-            -_score_values(
-                question,
-                [item[1].get("term"), item[1].get("definition")],
-                scorer,
-            ),
-            item[0],
-        ),
+    scores = _score_values_many(
+        question,
+        [
+            [item.get("term"), item.get("definition")]
+            for item in meta.glossary
+        ],
+        scorer,
     )
-    return [item for _, item in ranked[:limit]]
+    ranked = sorted(
+        zip(scores, range(len(meta.glossary)), meta.glossary),
+        key=lambda item: (-item[0], item[1]),
+    )
+    return [item for _, _, item in ranked[:limit]]
 
 
 def describe_meta(
@@ -191,9 +214,9 @@ def describe_meta(
     Takes the meta object directly so uploaded datasets (not in the registry)
     and built-ins share one description path without re-reading YAML.
     When a question is supplied, large schemas keep the relevant top-K columns,
-    metrics and business terms plus keys and the time field.  This is lexical
-    retrieval rather than embeddings: deterministic, local, and safe for strict
-    egress.
+    metrics and business terms plus keys and the time field.  The default is
+    deterministic local lexical retrieval; a configured hybrid scorer is used
+    when supplied, except in strict egress mode.
     """
     lines = [
         f"数据集：{meta.name}（{meta.id}）",
