@@ -38,6 +38,7 @@ from backend.config import SETTINGS  # noqa: E402
 from backend.duck import DuckSession  # noqa: E402
 from backend.llm import build_llm  # noqa: E402
 from backend.metadata import DatasetRegistry  # noqa: E402
+from backend.models import QuerySpec  # noqa: E402
 from backend.prompt_loader import PROMPT_VERSIONS  # noqa: E402
 from backend.sqlguard import allowed_tables_for, guard_sql  # noqa: E402
 from backend.store import Store  # noqa: E402
@@ -206,14 +207,41 @@ def live(
                     llm=llm,
                     mode="deepseek",
                 )
+                questions = case.get("turns") or [case.get("question", "")]
+                previous_spec = None
+                all_turn_events: list[list[dict[str, Any]]] = []
+                events: list[dict[str, Any]] = []
                 try:
-                    events = list(run_turn(ctx, case["question"]))
+                    for turn in questions:
+                        question = turn.get("question", "") if isinstance(turn, dict) else str(turn)
+                        events = list(run_turn(ctx, question, previous=previous_spec))
+                        all_turn_events.append(events)
+                        chart_turn = next(
+                            (event["data"] for event in events if event["event"] == "chart"),
+                            None,
+                        )
+                        previous_spec = None
+                        if chart_turn and chart_turn.get("spec"):
+                            try:
+                                previous_spec = QuerySpec(**chart_turn["spec"])
+                            except Exception:  # noqa: BLE001 - a malformed chart spec falls back to no history
+                                previous_spec = None
                 finally:
                     duck.close()
             finally:
                 store.close()
         elapsed_ms = int((time.perf_counter() - case_started) * 1000)
         done = next((event["data"] for event in events if event["event"] == "done"), {}) or {}
+        total_tokens_in = 0
+        total_tokens_out = 0
+        for turn_events in all_turn_events:
+            turn_done = next(
+                (event["data"] for event in turn_events if event["event"] == "done"),
+                {},
+            ) or {}
+            turn_tokens = turn_done.get("tokens") or {}
+            total_tokens_in += int(turn_tokens.get("in") or 0)
+            total_tokens_out += int(turn_tokens.get("out") or 0)
         error = next((event["data"] for event in events if event["event"] == "error"), None)
         clarify = next((event["data"] for event in events if event["event"] == "clarify"), None)
         chart = next((event["data"] for event in events if event["event"] == "chart"), None)
@@ -226,9 +254,10 @@ def live(
             "expected": expected,
             "status": done.get("status") or "error",
             "repairs": int(done.get("repairs") or 0),
+            "turns": len(questions),
             "latency_ms": elapsed_ms,
-            "tokens_in": int((done.get("tokens") or {}).get("in") or 0),
-            "tokens_out": int((done.get("tokens") or {}).get("out") or 0),
+            "tokens_in": total_tokens_in,
+            "tokens_out": total_tokens_out,
             "sql": (chart or {}).get("sql"),
             "assumptions": ((chart or {}).get("spec") or {}).get("assumptions") or [],
             "caveats": (insight or {}).get("caveats") or [],
@@ -273,6 +302,10 @@ def live(
     healed = [item for item in repaired if item.get("correct")]
     capability = [item for item in results if item.get("expected") == "capability"]
     ambiguous = [item for item in results if item.get("expected") == "clarify"]
+    false_clarify = [item for item in answer if item.get("status") == "needs_clarification"]
+    false_refusal = [
+        item for item in answer if item.get("status") in {"error", "empty"}
+    ]
     latencies = sorted(item.get("latency_ms", 0) for item in results)
 
     def percentile(values: list[int], fraction: float) -> int:
@@ -294,6 +327,8 @@ def live(
         "self_heal_rate": round(len(healed) / len(repaired), 4) if repaired else 0.0,
         "capability_accuracy": round(sum(1 for item in capability if item.get("correct")) / len(capability), 4) if capability else 0.0,
         "clarification_accuracy": round(sum(1 for item in ambiguous if item.get("correct")) / len(ambiguous), 4) if ambiguous else 0.0,
+        "false_clarification_rate": round(len(false_clarify) / len(answer), 4) if answer else 0.0,
+        "false_refusal_rate": round(len(false_refusal) / len(answer), 4) if answer else 0.0,
         "latency_ms": {
             "p50": percentile(latencies, 0.5),
             "p95": percentile(latencies, 0.95),
@@ -331,6 +366,8 @@ def markdown(report: dict[str, Any]) -> str:
         f"- Self-heal rate: {summary['self_heal_rate']:.1%}",
         f"- Capability-gap handling: {summary['capability_accuracy']:.1%}",
         f"- Clarification accuracy: {summary['clarification_accuracy']:.1%}",
+        f"- False clarification rate: {summary.get('false_clarification_rate', 0):.1%}",
+        f"- False refusal rate: {summary.get('false_refusal_rate', 0):.1%}",
         f"- Latency p50/p95: {summary['latency_ms']['p50']} / {summary['latency_ms']['p95']} ms",
         f"- Estimated cost: ${summary['estimated_cost_usd']:.6f} (${summary['per_case_cost_usd']:.6f}/case)",
         "",

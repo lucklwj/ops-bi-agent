@@ -1056,11 +1056,17 @@ class DeepSeekLLM:
         memory: str | None = None,
         examples: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
-        schema = describe_meta(meta, metrics, getattr(self, "settings", SETTINGS))
+        schema = describe_meta(
+            meta,
+            metrics,
+            getattr(self, "settings", SETTINGS),
+            question=question,
+        )
         history = ""
         if previous is not None:
             history = (
-                "\n上一轮查询计划（若本轮是追问，请在此基础上只改用户明确提到的部分）：\n"
+                "\n上一轮查询计划（仅当 context_policy 为 inherit 或 override 时作为基线；"
+                "reset 时必须忽略）：\n"
                 + json.dumps(previous.model_dump(mode="json"), ensure_ascii=False)
             )
         memory_block = ""
@@ -1079,7 +1085,7 @@ class DeepSeekLLM:
             )
         user = (
             f"{schema}\n\n数据锚点：{meta.anchor}{memory_block}{example_block}\n\n用户问题：{question}{history}\n\n"
-            "请输出 JSON：{\"spec\": {...}, \"assumptions\": [...]}；"
+            "请输出 JSON：{\"spec\": {...}, \"context_policy\": \"inherit|override|reset\", \"assumptions\": [...]}；"
             "如果问题存在会显著改变结果的歧义且无法合理默认，则输出 "
             "{\"clarification\": {\"question\": \"...\", \"options\": [{\"label\": \"...\", "
             "\"description\": \"...\", \"spec\": {...}, \"assumptions\": [...]}]}}，"

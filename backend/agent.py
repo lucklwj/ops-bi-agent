@@ -50,6 +50,7 @@ from .models import (
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
 from .validate import Issue, strip_ungrounded, summary_candidates, validate_result
+from .value_link import build_value_clarification
 
 LOG = logging.getLogger("bi.agent")
 
@@ -196,8 +197,16 @@ def run_turn(
     last_error = ""
     assumptions: list[str] = []
     followup = is_followup(question)
-    memory = render_memory(ctx.analysis_context, ctx.meta.id, followup=followup)
-    history = previous if followup else None
+    use_context_policy = (
+        SETTINGS.data_egress != "strict"
+        and getattr(ctx.llm, "name", "mock") == "deepseek"
+    )
+    if use_context_policy:
+        memory = render_memory(ctx.analysis_context, ctx.meta.id, followup=True, compact=True)
+        history = previous
+    else:
+        memory = render_memory(ctx.analysis_context, ctx.meta.id, followup=followup)
+        history = previous if followup else None
     cohort = should_cohort(question, ctx.meta)
     diagnostic = should_diagnose(question, ctx.meta) and not cohort
     diagnostic_active = False
@@ -252,6 +261,11 @@ def run_turn(
                 tokens_in += reply.tokens_in
                 tokens_out += reply.tokens_out
                 raw_payload = reply.data if isinstance(reply.data, dict) else {}
+                if str(raw_payload.get("context_policy") or "").lower() == "reset":
+                    # If the planner explicitly resets context, subsequent repair
+                    # attempts must not keep feeding the discarded prior intent.
+                    history = None
+                    memory = None
                 if attempts == 0 and SETTINGS.clarify_enabled and raw_payload.get("clarification"):
                     clarification = Clarification(**raw_payload["clarification"])
                     valid_options = []
@@ -463,6 +477,45 @@ def run_turn(
     issues: list[Issue] = validate_result(resolved, refs, result, ctx.meta)
     verify_elapsed = int((time.perf_counter() - verify_started) * 1000)
     errors = [issue for issue in issues if issue.level == "error"]
+    funnel_analysis = resolved.analysis is not None and resolved.analysis.kind == "funnel"
+    if (
+        (errors and errors[0].code == "EMPTY_RESULT")
+        or any(issue.code == "ALL_NULL" for issue in issues)
+        or funnel_analysis
+    ):
+        clarification = build_value_clarification(
+            resolved,
+            ctx.meta,
+            ctx.duck,
+            ctx.metrics,
+        )
+        if clarification is not None:
+            persist("needs_clarification", clarification=clarification.model_dump(mode="json"))
+            yield record(
+                "verify",
+                "校验计算",
+                "done",
+                detail="空结果，需要确认数据中的实际枚举值",
+            )
+            yield {
+                "event": "clarify",
+                "data": {
+                    **clarification.model_dump(mode="json"),
+                    "turn_id": turn_id,
+                },
+            }
+            yield {
+                "event": "done",
+                "data": {
+                    "turn_id": turn_id,
+                    "status": "needs_clarification",
+                    "repairs": repairs,
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                    "tokens": {"in": tokens_in, "out": tokens_out},
+                    "result_url": f"/api/turns/{turn_id}",
+                },
+            }
+            return
     if errors:
         yield record("verify", "校验计算", "error", detail=errors[0].message, error_code=errors[0].code)
         persist("empty", spec=resolved.model_dump(mode="json"), sql=compiled.sql, error=None)

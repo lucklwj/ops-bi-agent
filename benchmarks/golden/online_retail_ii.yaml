@@ -46,6 +46,19 @@ cases:
       WHERE quantity > 0 AND NOT is_cancelled AND is_product AND description IS NOT NULL
       GROUP BY description ORDER BY gmv DESC LIMIT 10
 
+  - id: retail_followup_uk
+    category: followup
+    turns:
+      - question: 各国的 GMV 对比
+      - question: 只看英国，仍按国家拆解 GMV
+    expected: answer
+    reference_sql: |
+      SELECT country, SUM(line_revenue) AS gmv
+      FROM order_items
+      WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        AND country = 'United Kingdom'
+      GROUP BY country ORDER BY gmv DESC LIMIT 10
+
   - id: retail_pareto_gmv_country
     category: pareto
     question: 各国 GMV 的帕累托分布（CR80）

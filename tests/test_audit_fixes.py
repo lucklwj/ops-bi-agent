@@ -324,13 +324,13 @@ def test_empty_turn_persists_without_error_code():
         events = list(
             run_turn(
                 context,
-                "亚特兰蒂斯的 GMV",
+                "2020 年英国的 GMV",
                 spec_override={
                     "intent": "detail",
                     "source": "order_items",
                     "metrics": ["gmv"],
-                    "filters": [{"field": "country", "op": "eq", "value": "Atlantis"}],
-                    "time": {"relative": "近12个月"},
+                    "filters": [{"field": "country", "op": "eq", "value": "United Kingdom"}],
+                    "time": {"range": {"start": "2020-01-01", "end": "2020-01-31"}},
                 },
             )
         )
@@ -1060,6 +1060,9 @@ def test_explicit_month_range_and_memory_followup_gating():
     assert "United Kingdom" not in independent
     followup = render_memory(context, "online_retail_ii", followup=True)
     assert followup and "UK" in followup
+    compact = render_memory(context, "online_retail_ii", compact=True)
+    assert compact and "confirmed" in compact and "findings" not in compact
+    assert len(compact) <= 900
 
 
 # ---------------------------------------------------------------------------

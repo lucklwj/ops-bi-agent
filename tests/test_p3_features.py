@@ -497,6 +497,7 @@ def test_planner_prompt_and_mock_primitive_rules():
     assert "funnel" in prompt
     assert "CR80" in prompt
     assert "retained_m1" not in prompt
+    assert "context_policy" in prompt
     assert "model_summary" in load_prompt("insight")
 
     client = TestClient(app)
@@ -575,6 +576,55 @@ def test_period_compare_includes_dropped_dimension_and_zero_current():
     finally:
         duck.close()
     assert result.rows == [[0.0, 20.0, -1.0, 0.0, None]]
+
+
+def test_describe_meta_selects_relevant_large_schema_fields_and_terms():
+    columns = [
+        {
+            "name": "country",
+            "label": "国家",
+            "type": "VARCHAR",
+            "synonyms": ["各国"],
+            "distinct": 2,
+            "samples": ["A", "B"],
+        },
+        {"name": "invoice_ts", "label": "下单时间", "type": "TIMESTAMP"},
+    ]
+    columns.extend(
+        {
+            "name": f"extra_{index}",
+            "label": f"附加字段{index}",
+            "type": "VARCHAR",
+        }
+        for index in range(50)
+    )
+    glossary = [
+        *(
+            {"term": f"销售额口径{index}", "definition": "所有正向商品行金额"}
+            for index in range(13)
+        ),
+        {"term": "无关术语", "definition": "不相关"},
+    ]
+    meta = DatasetMeta(
+        id="wide_meta",
+        name="wide.csv",
+        table="upload",
+        columns=columns,
+        time_field="invoice_ts",
+        glossary=glossary,
+        ready=True,
+    )
+    text = describe_meta(
+        meta,
+        {},
+        replace(SETTINGS, data_egress="relaxed"),
+        question="各国销售额",
+    )
+    assert "country" in text
+    assert "invoice_ts" in text
+    assert "extra_49" not in text
+    assert "销售额" in text
+    assert "无关术语" not in text
 
 
 def test_upload_profile_keeps_ten_low_cardinality_samples():
@@ -934,3 +984,142 @@ def test_primitive_insight_uses_model_summary_and_grounds_numbers():
     assert insight["generated_by"] == "fake"
     assert any("33.3%" in fact["text"] for fact in insight["facts"])
     assert all("987.6" not in fact["text"] for fact in insight["facts"])
+
+
+def test_empty_result_with_unknown_value_returns_local_clarification():
+    client = TestClient(app)
+    dataset_id = _single(client, "category,amount\nA,10\nB,20\n")
+    loaded = load_upload(dataset_id, "local")
+    spec = {
+        "source": "upload",
+        "intent": "kpi",
+        "metrics": ["sum_amount"],
+        "filters": [{"field": "category", "op": "eq", "value": "电子"}],
+        "limit": 20,
+    }
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=MockLLM(),
+            mode="mock",
+        )
+        events = list(run_turn(context, "A 类别的金额", spec_override=spec))
+    finally:
+        duck.close()
+    clarify = next(event["data"] for event in events if event["event"] == "clarify")
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert done["status"] == "needs_clarification"
+    assert {option["label"] for option in clarify["options"]} == {"A", "B"}
+    assert all(option["spec"]["filters"][0]["value"] in {"A", "B"} for option in clarify["options"])
+
+
+def test_funnel_unknown_step_returns_local_clarification():
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "user_id,event_time,event,amount\n"
+        "1,2026-01-01,visit,0\n1,2026-01-02,cart,0\n1,2026-01-03,pay,10\n"
+        "1,2026-01-04,cancel,0\n2,2026-01-01,visit,0\n2,2026-01-02,cart,0\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    spec = {
+        "source": "upload",
+        "intent": "funnel",
+        "metrics": [],
+        "analysis": {
+            "kind": "funnel",
+            "entity_field": "user_id",
+            "time_field": "event_time",
+            "step_field": "event",
+            "steps": ["visit", "cart", "refund"],
+        },
+    }
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=MockLLM(),
+            mode="mock",
+        )
+        events = list(run_turn(context, "看漏斗转化", spec_override=spec))
+    finally:
+        duck.close()
+    clarify = next(event["data"] for event in events if event["event"] == "clarify")
+    done = next(event["data"] for event in events if event["event"] == "done")
+    assert done["status"] == "needs_clarification"
+    assert {option["label"] for option in clarify["options"]} == {"pay", "cancel"}
+    assert all(
+        option["spec"]["analysis"]["steps"][-1] in {"pay", "cancel"}
+        for option in clarify["options"]
+    )
+
+
+def test_deepseek_context_policy_passes_previous_even_without_followup_words():
+    class FakePlanner:
+        name = "deepseek"
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def plan_spec(self, meta, metrics, question, previous=None, memory=None, examples=None):
+            self.calls.append({"previous": previous, "memory": memory, "examples": examples})
+            return LLMResult(
+                {
+                    "spec": {"source": "upload", "intent": "kpi", "metrics": ["sum_amount"]},
+                    "context_policy": "inherit",
+                    "assumptions": [],
+                },
+                model="fake",
+            )
+
+        def write_insight(self, *args, **kwargs):
+            return LLMResult({"headline": "合计", "facts": []}, model="fake")
+
+    client = TestClient(app)
+    dataset_id = _single(client, "category,amount\nA,10\nB,20\n")
+    loaded = load_upload(dataset_id, "local")
+    previous = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="kpi",
+        metrics=["sum_amount"],
+    )
+    fake = FakePlanner()
+    original = SETTINGS.data_egress
+    object.__setattr__(SETTINGS, "data_egress", "relaxed")
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(loaded["meta"].id, loaded["meta"].name, "upload"),
+            meta=loaded["meta"],
+            metrics=loaded["metrics"],
+            duck=duck,
+            store=STORE,
+            llm=fake,
+            mode="deepseek",
+            analysis_context={
+                "goal": "看 A 类别金额",
+                "dataset_id": dataset_id,
+                "confirmed": {"metrics": ["sum_amount"], "dimensions": [], "filters": []},
+                "anchors": [],
+                "findings": ["旧结论"],
+            },
+        )
+        list(run_turn(context, "客单价呢", previous=previous))
+    finally:
+        duck.close()
+        object.__setattr__(SETTINGS, "data_egress", original)
+    assert fake.calls
+    assert fake.calls[0]["previous"] == previous
+    assert fake.calls[0]["memory"] is not None
+    assert "confirmed" in fake.calls[0]["memory"]
+    assert "findings" not in fake.calls[0]["memory"]

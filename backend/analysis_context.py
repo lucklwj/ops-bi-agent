@@ -260,13 +260,29 @@ def is_followup(question: str) -> bool:
     return bool(FOLLOWUP_RE.search(question or ""))
 
 
-def render_memory(context: dict[str, Any], dataset_id: str, followup: bool = True) -> str | None:
+def render_memory(
+    context: dict[str, Any],
+    dataset_id: str,
+    followup: bool = True,
+    compact: bool = False,
+) -> str | None:
     """Compact prompt block; a different dataset or independent question only gets the goal."""
     if not context:
         return None
     goal = str(context.get("goal") or "").strip()
     if context.get("dataset_id") != dataset_id:
         return f"会话目标：{goal}" if goal else None
+    if compact:
+        payload = {
+            "goal": goal,
+            "confirmed": context.get("confirmed") or {},
+            "anchors": list(context.get("anchors") or [])[-2:],
+        }
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(text) > 900:
+            payload["anchors"] = payload["anchors"][-1:]
+            text = json.dumps(payload, ensure_ascii=False, default=str)
+        return text[:900]
     if not followup:
         return (
             f"会话目标：{goal}（本轮是新问题，不要把历史过滤条件/维度带进来）"
