@@ -49,7 +49,7 @@ from .models import (
 )
 from .sqlguard import allowed_tables_for, guard_sql
 from .store import Store
-from .validate import Issue, strip_ungrounded, validate_result
+from .validate import Issue, strip_ungrounded, summary_candidates, validate_result
 
 LOG = logging.getLogger("bi.agent")
 
@@ -591,49 +591,84 @@ def run_turn(
     # ---------------- present ----------------
     yield record("present", "产出洞察", "start")
     insight_started = time.perf_counter()
+    primitive_intent = resolved.intent in {"cohort", "funnel", "pareto", "period_compare"}
+    primitive_ai = False
     try:
-        if resolved.intent in {"cohort", "funnel", "pareto", "period_compare"}:
-            insight = insight_from_summary(chart.model_summary)
-        else:
-            if len(steps) > 1 and drill_resolved is not None and drill_result is not None:
-                step_infos = [
-                    {
-                        "step_id": "s1",
-                        "purpose": "整体趋势",
-                        "spec": resolved,
-                        "metrics": refs,
-                        "result": result,
-                        "issues": issues,
-                    },
-                    {
-                        "step_id": "s2",
-                        "purpose": steps[1]["purpose"],
-                        "spec": drill_resolved,
-                        "metrics": drill_refs,
-                        "result": drill_result,
-                        "issues": drill_issues,
-                    },
-                ]
-                insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
-                if hasattr(insight_llm, "write_diagnostic_insight"):
-                    reply = insight_llm.write_diagnostic_insight(ctx.meta, step_infos)
-                else:
-                    reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
+        if primitive_intent:
+            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+            if getattr(insight_llm, "name", "") == "mock":
+                insight = insight_from_summary(chart.model_summary)
             else:
-                insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+                primitive_ai = True
+                reply = insight_llm.write_insight(
+                    ctx.meta,
+                    resolved,
+                    refs,
+                    result,
+                    issues,
+                    analysis_kind=resolved.intent,
+                    model_summary=chart.model_summary,
+                    include_rows=False,
+                )
+                tokens_in += reply.tokens_in
+                tokens_out += reply.tokens_out
+                insight = Insight(**normalize_insight_payload(reply.data))
+                insight.generated_by = reply.model
+        elif len(steps) > 1 and drill_resolved is not None and drill_result is not None:
+            step_infos = [
+                {
+                    "step_id": "s1",
+                    "purpose": "整体趋势",
+                    "spec": resolved,
+                    "metrics": refs,
+                    "result": result,
+                    "issues": issues,
+                },
+                {
+                    "step_id": "s2",
+                    "purpose": steps[1]["purpose"],
+                    "spec": drill_resolved,
+                    "metrics": drill_refs,
+                    "result": drill_result,
+                    "issues": drill_issues,
+                },
+            ]
+            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+            if hasattr(insight_llm, "write_diagnostic_insight"):
+                reply = insight_llm.write_diagnostic_insight(ctx.meta, step_infos)
+            else:
                 reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
             tokens_in += reply.tokens_in
             tokens_out += reply.tokens_out
             insight = Insight(**normalize_insight_payload(reply.data))
             insight.generated_by = "local" if SETTINGS.data_egress == "strict" else reply.model
+        else:
+            insight_llm = MockLLM() if SETTINGS.data_egress == "strict" else ctx.llm
+            reply = insight_llm.write_insight(ctx.meta, resolved, refs, result, issues)
+            tokens_in += reply.tokens_in
+            tokens_out += reply.tokens_out
+            insight = Insight(**normalize_insight_payload(reply.data))
+            insight.generated_by = "local" if SETTINGS.data_egress == "strict" else reply.model
     except Exception as exc:  # noqa: BLE001 - insight is best effort
-        insight = Insight(
-            headline="图表已生成，洞察生成失败",
-            caveats=[f"洞察服务异常：{type(exc).__name__}"],
-            generated_by="fallback",
-        )
+        if primitive_intent:
+            insight = insight_from_summary(chart.model_summary)
+            insight.generated_by = "fallback"
+            insight.caveats.append(f"AI 洞察生成失败，已回退摘要：{type(exc).__name__}")
+        else:
+            insight = Insight(
+                headline="图表已生成，洞察生成失败",
+                caveats=[f"洞察服务异常：{type(exc).__name__}"],
+                generated_by="fallback",
+            )
     grounding = {"s1": result, "s2": drill_result} if drill_result is not None else result
-    if resolved.intent not in {"cohort", "funnel", "pareto", "period_compare"}:
+    if primitive_intent:
+        if primitive_ai:
+            insight = strip_ungrounded(
+                insight,
+                result,
+                extra_candidates=summary_candidates(chart.model_summary),
+            )
+    else:
         insight = strip_ungrounded(insight, grounding)
     if diagnostic_note:
         insight.caveats.append(diagnostic_note)

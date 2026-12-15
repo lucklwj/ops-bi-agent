@@ -409,12 +409,22 @@ def _column_profile(conn: duckdb.DuckDBPyConnection, relation: str) -> list[dict
         quoted = '"' + name.replace('"', '""') + '"'
         nulls = conn.execute(f"SELECT count(*) FROM {relation} WHERE {quoted} IS NULL").fetchone()[0]
         distinct = conn.execute(f"SELECT count(DISTINCT {quoted}) FROM {relation}").fetchone()[0]
-        samples = [
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT DISTINCT {quoted} FROM {relation} WHERE {quoted} IS NOT NULL LIMIT 3"
-            ).fetchall()
-        ]
+        if distinct <= 30:
+            samples = [
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT {quoted}, count(*) AS n FROM {relation} "
+                    f"WHERE {quoted} IS NOT NULL GROUP BY 1 "
+                    f"ORDER BY n DESC, {quoted} LIMIT 10"
+                ).fetchall()
+            ]
+        else:
+            samples = [
+                str(row[0])
+                for row in conn.execute(
+                    f"SELECT DISTINCT {quoted} FROM {relation} WHERE {quoted} IS NOT NULL LIMIT 3"
+                ).fetchall()
+            ]
         profile.append(
             {
                 "name": name,

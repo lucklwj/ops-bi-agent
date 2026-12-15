@@ -46,6 +46,62 @@ cases:
       WHERE quantity > 0 AND NOT is_cancelled AND is_product AND description IS NOT NULL
       GROUP BY description ORDER BY gmv DESC LIMIT 10
 
+  - id: retail_pareto_gmv_country
+    category: pareto
+    question: 各国 GMV 的帕累托分布（CR80）
+    expected: answer
+    exact_rows: false
+    reference_sql: |
+      WITH grouped AS (
+        SELECT country AS dimension, SUM(line_revenue) AS metric
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+        GROUP BY 1
+      ), ranked AS (
+        SELECT dimension, metric,
+               SUM(metric) OVER (
+                 ORDER BY metric DESC NULLS LAST
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+               ) / NULLIF(SUM(metric) OVER (), 0) AS cumulative_share,
+               COUNT(*) OVER () AS total_items
+        FROM grouped
+      )
+      SELECT dimension, metric, cumulative_share, total_items
+      FROM ranked ORDER BY metric DESC NULLS LAST LIMIT 20
+
+  - id: retail_period_compare_gmv
+    category: period_compare
+    question: 近 1 个月 GMV 标准同环比表
+    expected: answer
+    reference_sql: |
+      WITH current AS (
+        SELECT SUM(line_revenue) AS current
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+          AND invoice_ts >= TIMESTAMP '2011-12-01 00:00:00'
+          AND invoice_ts < TIMESTAMP '2011-12-10 00:00:00'
+      ), previous AS (
+        SELECT SUM(line_revenue) AS previous
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+          AND invoice_ts >= TIMESTAMP '2011-11-22 00:00:00'
+          AND invoice_ts < TIMESTAMP '2011-12-01 00:00:00'
+      ), last_year AS (
+        SELECT SUM(line_revenue) AS last_year
+        FROM order_items
+        WHERE quantity > 0 AND NOT is_cancelled AND is_product
+          AND invoice_ts >= TIMESTAMP '2010-12-01 00:00:00'
+          AND invoice_ts < TIMESTAMP '2010-12-10 00:00:00'
+      )
+      SELECT c.current, p.previous,
+             (c.current - p.previous) / NULLIF(ABS(p.previous), 0) AS qoq,
+             y.last_year,
+             (c.current - y.last_year) / NULLIF(ABS(y.last_year), 0) AS yoy
+      FROM current c
+      LEFT JOIN previous p ON TRUE
+      LEFT JOIN last_year y ON TRUE
+      LIMIT 1
+
   - id: retail_uk_trend_gmv
     category: trend
     question: 英国近 12 个月 GMV 月度趋势
@@ -122,19 +178,29 @@ cases:
 
   - id: retail_cohort_m1
     category: cohort
-    question: 各首购月第 1 个月的回访客户数
+    question: 各首购月第 1 个月的留存率
     expected: answer
     reference_sql: |
-      SELECT cohort_month, SUM(retained_m1) AS retained_m1
-      FROM cohort_retention GROUP BY cohort_month ORDER BY cohort_month LIMIT 30
+      SELECT cohort_month AS cohort,
+             retained_m1 / NULLIF(cohort_size, 0) AS retention_1
+      FROM cohort_retention ORDER BY cohort_month LIMIT 30
 
   - id: retail_cohort_size
     category: cohort
     question: 各首购月的首购客户数
     expected: answer
     reference_sql: |
-      SELECT cohort_month, SUM(cohort_size) AS cohort_size
+      SELECT cohort_month AS cohort, SUM(cohort_size) AS cohort_size
       FROM cohort_retention GROUP BY cohort_month ORDER BY cohort_month LIMIT 30
+
+  - id: retail_cohort_m3
+    category: cohort
+    question: 各首购月第 3 个月的留存率
+    expected: answer
+    reference_sql: |
+      SELECT cohort_month AS cohort,
+             retained_m3 / NULLIF(cohort_size, 0) AS retention_3
+      FROM cohort_retention ORDER BY cohort_month LIMIT 30
 
   - id: retail_top_country_orders
     category: filter

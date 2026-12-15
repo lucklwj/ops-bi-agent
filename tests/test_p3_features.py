@@ -8,6 +8,7 @@ import json
 import time
 import uuid
 import zipfile
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,16 +16,19 @@ from fastapi.testclient import TestClient
 from backend import api as api_module
 from backend import report as report_module
 from backend import uploads as uploads_module
+from backend.agent import TurnContext, run_turn
 from backend.analysis_summary import summarize
 from backend.app import app
 from backend.compile import compile_spec
-from backend.llm import MockLLM
-from backend.models import QuerySpec, ReportSynthesis
+from backend.config import SETTINGS
+from backend.llm import LLMResult, MockLLM, insight_payload
+from backend.metadata import describe_meta
+from backend.models import DatasetMeta, Insight, InsightFact, QuerySpec, ReportSynthesis, ResultSet
 from backend.prompt_loader import load_prompt
 from backend.store import STORE
 from backend.uploads import UPLOAD_ROOT, load_upload, save_upload
 from backend.duck import DuckSession
-from backend.validate import strip_ungrounded_report
+from backend.validate import strip_ungrounded, strip_ungrounded_report, summary_candidates
 
 
 def _single(client: TestClient, text: str, name: str = "data.csv") -> str:
@@ -493,6 +497,7 @@ def test_planner_prompt_and_mock_primitive_rules():
     assert "funnel" in prompt
     assert "CR80" in prompt
     assert "retained_m1" not in prompt
+    assert "model_summary" in load_prompt("insight")
 
     client = TestClient(app)
     dataset_id = _single(
@@ -570,6 +575,32 @@ def test_period_compare_includes_dropped_dimension_and_zero_current():
     finally:
         duck.close()
     assert result.rows == [[0.0, 20.0, -1.0, 0.0, None]]
+
+
+def test_upload_profile_keeps_ten_low_cardinality_samples():
+    client = TestClient(app)
+    rows = ["category,amount"] + [f"c{index},{index}" for index in range(12)]
+    dataset_id = _single(client, "\n".join(rows) + "\n", "samples.csv")
+    loaded = load_upload(dataset_id, "local")
+    column = next(item for item in loaded["meta"].columns if item["name"] == "category")
+    assert len(column["samples"]) == 10
+
+
+def test_period_compare_resolves_relative_time():
+    client = TestClient(app)
+    dataset_id = _single(client, "date,category,amount\n2026-01-10,A,10\n2026-02-05,B,20\n")
+    loaded = load_upload(dataset_id, "local")
+    spec = QuerySpec(
+        dataset_id=dataset_id,
+        source="upload",
+        intent="period_compare",
+        metrics=["sum_amount"],
+        time={"relative": "近1个月", "grain": "month"},
+        limit=20,
+    )
+    compiled = compile_spec(spec, loaded["meta"], loaded["metrics"])
+    assert "current" in compiled.columns
+    assert "BETWEEN DATE" in compiled.sql
 
 
 def test_pareto_total_items_survives_limit_and_summary():
@@ -728,3 +759,178 @@ def test_archive_can_exclude_raw_source(monkeypatch, tmp_path):
         names = archive.namelist()
     assert "meta.json" in names
     assert "raw.csv" not in names
+
+
+def test_insight_payload_and_summary_grounding():
+    meta = DatasetMeta(
+        id="up_insight",
+        name="insight.csv",
+        table="upload",
+        columns=[
+            {"name": "dimension", "label": "对象", "type": "VARCHAR"},
+            {"name": "metric", "label": "金额", "type": "DOUBLE"},
+            {"name": "cumulative_share", "label": "累计占比", "type": "DOUBLE"},
+        ],
+        time_field="",
+        ready=True,
+    )
+    spec = QuerySpec(
+        dataset_id="up_insight",
+        source="upload",
+        intent="pareto",
+        metrics=["sum_amount"],
+        dimensions=["dimension"],
+    )
+    result = ResultSet(
+        columns=["dimension", "metric", "cumulative_share", "total_items"],
+        rows=[["A", 10, 0.5, 2]],
+        row_count=1,
+    )
+    summary = {
+        "kind": "pareto",
+        "item_count": 2,
+        "cr80_item_share": 0.5,
+        "cr80_value_share": 0.8,
+    }
+    payload = insight_payload(
+        meta,
+        spec,
+        [],
+        result,
+        [],
+        include_rows=False,
+        analysis_kind="pareto",
+        model_summary=summary,
+    )
+    assert payload["analysis_kind"] == "pareto"
+    assert payload["model_summary"]["cr80_item_share"] == 0.5
+    assert payload["rows"] == []
+
+    insight = Insight(
+        headline="CR80 达到 80.0%",
+        facts=[
+            InsightFact(text="前 50.0% 对象贡献 80.0%", step_id="s1"),
+            InsightFact(text="编造贡献 99.9%", step_id="s1"),
+        ],
+    )
+    empty = ResultSet(columns=["dimension", "metric"], rows=[], row_count=0)
+    stripped = strip_ungrounded(
+        insight,
+        empty,
+        extra_candidates=summary_candidates(summary),
+    )
+    assert any("80.0%" in fact.text for fact in stripped.facts)
+    assert all("99.9" not in fact.text for fact in stripped.facts)
+
+
+def test_describe_meta_value_samples_are_gated():
+    meta = DatasetMeta(
+        id="up_samples",
+        name="samples.csv",
+        table="upload",
+        columns=[
+            {
+                "name": "region",
+                "label": "区域",
+                "type": "VARCHAR",
+                "distinct": 3,
+                "samples": ["华东", "华北", "华南"],
+            },
+            {
+                "name": "sku",
+                "label": "SKU",
+                "type": "VARCHAR",
+                "distinct": 31,
+                "samples": ["ZZZ"],
+            },
+            {
+                "name": "safe_flag",
+                "label": "安全枚举",
+                "type": "VARCHAR",
+                "distinct": 2,
+                "samples": ["Y", "N"],
+                "safe_for_prompt": True,
+            },
+        ],
+        time_field="",
+        ready=True,
+    )
+    relaxed = describe_meta(meta, {}, replace(SETTINGS, data_egress="relaxed"))
+    assert "样本（实际值）：华东、华北、华南" in relaxed
+    assert "样本（实际值）：ZZZ" not in relaxed
+    strict = describe_meta(meta, {}, replace(SETTINGS, data_egress="strict"))
+    assert "华东" not in strict
+    assert "样本（实际值）：Y、N" in strict
+
+
+def test_primitive_insight_uses_model_summary_and_grounds_numbers():
+    class FakeDeepSeek:
+        name = "deepseek"
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def write_insight(self, meta, spec, metrics, result, issues, **kwargs):
+            self.calls.append(kwargs)
+            return LLMResult(
+                {
+                    "headline": "漏斗总转化率 33.3%",
+                    "facts": [
+                        {"text": "端到端总转化率 33.3%", "step_id": "s1"},
+                        {"text": "编造数字 987.6%", "step_id": "s1"},
+                    ],
+                    "hypotheses": [],
+                    "caveats": [],
+                    "next_suggestions": ["看最大流失环节"],
+                },
+                model="fake",
+            )
+
+    client = TestClient(app)
+    dataset_id = _single(
+        client,
+        "user_id,event_time,event,amount\n"
+        "1,2026-01-01,visit,0\n1,2026-01-02,cart,0\n1,2026-01-03,pay,10\n"
+        "2,2026-01-01,visit,0\n",
+    )
+    loaded = load_upload(dataset_id, "local")
+    meta, metrics = loaded["meta"], loaded["metrics"]
+    spec = {
+        "intent": "funnel",
+        "source": "upload",
+        "metrics": [],
+        "analysis": {
+            "kind": "funnel",
+            "entity_field": "user_id",
+            "time_field": "event_time",
+            "step_field": "event",
+            "steps": ["visit", "cart", "pay"],
+        },
+        "limit": 20,
+    }
+    fake = FakeDeepSeek()
+    original = SETTINGS.data_egress
+    object.__setattr__(SETTINGS, "data_egress", "relaxed")
+    duck = DuckSession(loaded["duck_path"], read_only=True)
+    try:
+        context = TurnContext(
+            session_id=STORE.add_session(meta.id, meta.name, "upload"),
+            meta=meta,
+            metrics=metrics,
+            duck=duck,
+            store=STORE,
+            llm=fake,
+            mode="deepseek",
+        )
+        events = list(run_turn(context, "看漏斗转化", spec_override=spec))
+    finally:
+        duck.close()
+        object.__setattr__(SETTINGS, "data_egress", original)
+    insight = next(event["data"] for event in events if event["event"] == "insight")
+    assert fake.calls
+    assert fake.calls[0]["analysis_kind"] == "funnel"
+    assert fake.calls[0]["model_summary"]["kind"] == "funnel"
+    assert fake.calls[0]["include_rows"] is False
+    assert insight["generated_by"] == "fake"
+    assert any("33.3%" in fact["text"] for fact in insight["facts"])
+    assert all("987.6" not in fact["text"] for fact in insight["facts"])

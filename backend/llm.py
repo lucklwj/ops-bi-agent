@@ -553,6 +553,10 @@ class MockLLM:
         metrics: list[MetricRef],
         result: ResultSet,
         issues: list[Any],
+        *,
+        analysis_kind: str | None = None,
+        model_summary: dict[str, Any] | None = None,
+        include_rows: bool | None = None,
     ) -> LLMResult:
         columns = result.columns
         metric_ids = [metric.id for metric in metrics if metric.id in columns]
@@ -967,12 +971,16 @@ def insight_payload(
     issues: list[Any],
     *,
     include_rows: bool = True,
+    analysis_kind: str | None = None,
+    model_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Payload sent to the insight model; strict egress drops row samples entirely."""
     return {
         "dataset": meta.name,
         "data_anchor": str(meta.anchor),
         "spec": spec.model_dump(mode="json"),
+        "analysis_kind": analysis_kind,
+        "model_summary": model_summary or {},
         "metrics": [
             {
                 "id": metric.id,
@@ -1048,7 +1056,7 @@ class DeepSeekLLM:
         memory: str | None = None,
         examples: list[dict[str, Any]] | None = None,
     ) -> LLMResult:
-        schema = describe_meta(meta, metrics)
+        schema = describe_meta(meta, metrics, getattr(self, "settings", SETTINGS))
         history = ""
         if previous is not None:
             history = (
@@ -1086,6 +1094,10 @@ class DeepSeekLLM:
         metrics: list[MetricRef],
         result: ResultSet,
         issues: list[Any],
+        *,
+        analysis_kind: str | None = None,
+        model_summary: dict[str, Any] | None = None,
+        include_rows: bool | None = None,
     ) -> LLMResult:
         payload = insight_payload(
             meta,
@@ -1093,7 +1105,9 @@ class DeepSeekLLM:
             metrics,
             result,
             issues,
-            include_rows=SETTINGS.data_egress != "strict",
+            include_rows=SETTINGS.data_egress != "strict" if include_rows is None else include_rows,
+            analysis_kind=analysis_kind,
+            model_summary=model_summary,
         )
         return self._chat(
             INSIGHT_SYSTEM,

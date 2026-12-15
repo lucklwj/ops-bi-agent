@@ -150,13 +150,13 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
     if resolved.intent == "period_compare":
         if len(resolved.metrics) != 1 or len(resolved.dimensions) > 1:
             raise SpecError("标准同环比表支持单指标、零或一个维度", "PERIOD_COMPARE_SHAPE_INVALID")
-        if not (resolved.time and resolved.time.range):
-            raise SpecError("标准同环比表需要明确时间范围", "PERIOD_COMPARE_NEEDS_TIME")
 
     if resolved.intent == "trend":
         if not meta.time_field:
             raise SpecError("当前数据集没有时间字段，无法做趋势", "CAPABILITY_MISSING")
     resolved.time = _resolve_time(resolved.time, meta, resolved.intent)
+    if resolved.intent == "period_compare" and not (resolved.time and resolved.time.range):
+        raise SpecError("标准同环比表需要明确时间范围", "PERIOD_COMPARE_NEEDS_TIME")
 
     if resolved.compare:
         if resolved.intent == "trend":

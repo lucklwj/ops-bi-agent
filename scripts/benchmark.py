@@ -38,6 +38,7 @@ from backend.config import SETTINGS  # noqa: E402
 from backend.duck import DuckSession  # noqa: E402
 from backend.llm import build_llm  # noqa: E402
 from backend.metadata import DatasetRegistry  # noqa: E402
+from backend.prompt_loader import PROMPT_VERSIONS  # noqa: E402
 from backend.sqlguard import allowed_tables_for, guard_sql  # noqa: E402
 from backend.store import Store  # noqa: E402
 
@@ -164,6 +165,7 @@ def validate(cases: list[dict[str, Any]], registry: DatasetRegistry) -> dict[str
     return {
         "mode": "validate",
         "cases": len(cases),
+        "prompt_versions": dict(PROMPT_VERSIONS),
         "categories": dict(Counter(case.get("category", "unknown") for case in cases)),
         "failures": failures,
         "ok": not failures,
@@ -283,6 +285,7 @@ def live(
         "mode": "live",
         "model": getattr(getattr(llm, "settings", None), "llm_model", None)
         or getattr(llm, "name", "deepseek"),
+        "prompt_versions": dict(PROMPT_VERSIONS),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "cases": len(results),
         "answerable": len(answer),
@@ -320,6 +323,7 @@ def markdown(report: dict[str, Any]) -> str:
         "# Query Benchmark",
         "",
         f"- Model: `{summary['model']}`",
+        f"- Prompt versions: `{json.dumps(summary.get('prompt_versions') or {}, ensure_ascii=False)}`",
         f"- Generated: {summary['generated_at']}",
         f"- Cases: {summary['cases']} (answerable {summary['answerable']})",
         f"- First-pass accuracy: {summary['first_pass_accuracy']:.1%}",
@@ -370,7 +374,18 @@ def main() -> int:
         output = ROOT / "data" / "benchmarks" / f"{'validate' if args.validate else 'live'}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    print(json.dumps(report.get("summary") or {key: report[key] for key in ("mode", "cases", "ok", "categories")}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            report.get("summary")
+            or {
+                key: report[key]
+                for key in ("mode", "cases", "prompt_versions", "ok", "categories")
+                if key in report
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     print(f"report: {output}")
     if not args.validate and report.get("summary"):
         output.with_suffix(".md").write_text(markdown(report), encoding="utf-8")

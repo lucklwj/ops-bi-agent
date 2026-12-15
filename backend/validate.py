@@ -215,13 +215,26 @@ def _candidates_union(results: dict[str, ResultSet]) -> set[float]:
     return candidates
 
 
-def _missing_numbers(text: str, results: ResultSet | dict[str, ResultSet]) -> list[str]:
+def _missing_numbers(
+    text: str,
+    results: ResultSet | dict[str, ResultSet],
+    extra_candidates: set[float] | None = None,
+) -> list[str]:
     if isinstance(results, ResultSet):
-        return ungrounded_numbers(text, results)
-    return _ungrounded_from_candidates(text, _candidates_union(results))
+        candidates = _candidates(results)
+    else:
+        candidates = _candidates_union(results)
+    if extra_candidates:
+        candidates |= extra_candidates
+    return _ungrounded_from_candidates(text, candidates)
 
 
-def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
+def strip_ungrounded(
+    insight,
+    results: ResultSet | dict[str, ResultSet],
+    *,
+    extra_candidates: set[float] | None = None,
+):
     """Keep only facts/hypotheses whose numbers can be traced to a step result."""
     kept_facts = []
     dropped: list[str] = []
@@ -235,7 +248,7 @@ def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
                 bad_step = True
                 dropped.append(fact.text)
                 continue
-        if _missing_numbers(fact.text, target):
+        if _missing_numbers(fact.text, target, extra_candidates):
             dropped.append(fact.text)
         else:
             kept_facts.append(fact)
@@ -243,13 +256,13 @@ def strip_ungrounded(insight, results: ResultSet | dict[str, ResultSet]):
     kept_hypotheses = []
     dropped_hypotheses: list[str] = []
     for hypothesis in insight.hypotheses:
-        if _missing_numbers(hypothesis.text, results):
+        if _missing_numbers(hypothesis.text, results, extra_candidates):
             dropped_hypotheses.append(hypothesis.text)
         else:
             kept_hypotheses.append(hypothesis)
 
     headline = insight.headline
-    headline_replaced = bool(_missing_numbers(headline, results))
+    headline_replaced = bool(_missing_numbers(headline, results, extra_candidates))
     if headline_replaced:
         headline = "按当前查询结果生成了图表，详见下方数据"
 
@@ -305,6 +318,11 @@ def _summary_candidates(value: Any) -> set[float]:
         numbers.add(number)
         numbers.add(number * 100)
     return numbers
+
+
+def summary_candidates(value: Any) -> set[float]:
+    """Public candidate helper shared by insight and report grounding."""
+    return _summary_candidates(value)
 
 
 def strip_ungrounded_report(report, cards: list[dict]):

@@ -26,10 +26,11 @@ SQL**, not SQL text similarity.
 
 ## Corpus
 
-- `golden/online_retail_ii.yaml` — 21 cases.
+- `golden/online_retail_ii.yaml` — 24 cases.
 - `golden/customer_personality.yaml` — 15 cases.
-- **Total: 36** cases covering trend, compare, filter, breakdown, cohort, RFM,
-  metric/capability traps, ambiguous clarification, and capability gaps.
+- **Total: 39** cases covering trend, compare, filter, breakdown, cohort, Pareto
+  CR80, standard period comparison, RFM, metric/capability traps, ambiguous
+  clarification, and capability gaps.
 - All cases use the built-in datasets. Customer uploaded data is never used by
   this benchmark.
 - Reference SQL is reviewed as code and is not generated from the planner's
@@ -63,24 +64,29 @@ Rules for live runs:
 
 ## Latest recorded live run
 
-Recorded 2026-12-14 (UTC) against `deepseek-flash`, planner prompt v7:
+Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
+`planner v10` / `insight v6` / `report v3`:
 
 | Metric | Result |
 |---|---:|
-| Cases | 36 (30 answerable, 2 capability, 4 ambiguous) |
-| First-pass accuracy | **100.0%** (30/30) |
-| Final accuracy | **100.0%** (30/30) |
+| Cases | 39 (33 answerable, 2 capability, 4 ambiguous) |
+| First-pass accuracy | **100.0%** (33/33) |
+| Final accuracy | **100.0%** (33/33) |
 | Self-heal rate | 0.0% (no repairs were needed) |
 | Capability-gap handling | **100.0%** (2/2) |
 | Clarification accuracy | **100.0%** (4/4) |
-| Latency p50 / p95 | **4,242 / 5,763 ms** |
-| Tokens in / out | 162,133 / 17,305 |
-| Estimated cost | **$0.0694** (~$0.00193/case) |
+| Latency p50 / p95 | **4,178 / 6,082 ms** |
+| Tokens in / out | 226,150 / 18,155 |
+| Estimated cost | **$0.0896** (~$0.00230/case) |
 
-Raw artifacts: [`results/2026-12-14-deepseek-flash.json`](results/2026-12-14-deepseek-flash.json)
+Raw artifacts: [`results/2026-12-15-deepseek-flash.json`](results/2026-12-15-deepseek-flash.json)
 and its Markdown companion. This is one model run, not a population estimate;
 see the limitations above. A repeated run can move clarification behaviour, so
 always compare runs with the same prompt/model/date context.
+
+Previous baseline (historical, before P3 corpus update):
+[`results/2026-12-14-deepseek-flash.json`](results/2026-12-14-deepseek-flash.json)
+— planner v7, 36 cases.
 
 ## Metrics
 
@@ -99,7 +105,7 @@ always compare runs with the same prompt/model/date context.
 
 ## Honest limitations
 
-- 30 answerable cases are enough to catch regressions and prompt drift, not to
+- 33 answerable cases are enough to catch regressions and prompt drift, not to
   establish a general accuracy rate.
 - Model sampling is not perfectly deterministic even at temperature 0; report
   the model name, date and prompt version with every run. A single changed

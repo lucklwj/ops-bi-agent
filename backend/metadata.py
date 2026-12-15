@@ -22,7 +22,31 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         return yaml.safe_load(handle) or {}
 
 
-def describe_meta(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> str:
+def _column_sample_values(column: dict[str, Any], settings: Settings) -> list[str]:
+    """Return prompt-safe value samples for low-cardinality categorical columns."""
+    if settings.data_egress == "strict" and not column.get("safe_for_prompt"):
+        return []
+    type_name = str(column.get("type") or "").lower()
+    if not any(token in type_name for token in ("char", "text", "string", "bool")):
+        return []
+    distinct = int(column.get("distinct") or 0)
+    if distinct <= 0 or distinct > 30:
+        return []
+    samples: list[str] = []
+    for value in column.get("samples") or []:
+        text = " ".join(str(value).split())[:40].replace("|", "\\|")
+        if text and text not in samples:
+            samples.append(text)
+        if len(samples) >= 10:
+            break
+    return samples
+
+
+def describe_meta(
+    meta: DatasetMeta,
+    metrics: dict[str, MetricRef],
+    settings: Settings = SETTINGS,
+) -> str:
     """Compact schema + metric catalogue injected into the planning prompt.
 
     Takes the meta object directly so uploaded datasets (not in the registry)
@@ -39,8 +63,12 @@ def describe_meta(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> str:
     for column in meta.columns:
         if column.get("is_constant"):
             continue
+        samples = _column_sample_values(column, settings)
+        sample_suffix = (
+            " | 样本（实际值）：" + "、".join(samples) if samples else ""
+        )
         lines.append(
-            f"- {column['name']} | {column.get('label', '')} | {column.get('type', '')}"
+            f"- {column['name']} | {column.get('label', '')} | {column.get('type', '')}{sample_suffix}"
         )
     for view_name, view in meta.views.items():
         lines.append(f"视图 {view_name}：{', '.join(view.get('columns', []))}")
@@ -177,4 +205,8 @@ class DatasetRegistry:
 
     def describe_for_prompt(self, dataset_id: str) -> str:
         """Compact schema + metric catalogue injected into the planning prompt."""
-        return describe_meta(self.get(dataset_id), self._metrics.get(dataset_id, {}))
+        return describe_meta(
+            self.get(dataset_id),
+            self._metrics.get(dataset_id, {}),
+            self.settings,
+        )

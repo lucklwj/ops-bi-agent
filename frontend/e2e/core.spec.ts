@@ -124,7 +124,7 @@ test("首购 cohort 留存热力图可核对", async ({ page }) => {
   await expect(page.locator('[role="img"][aria-label*="留存热力"]').first()).toBeVisible({
     timeout: 120_000,
   });
-  await expect(page.getByText("首期平均留存")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("数据事实").first()).toBeVisible({ timeout: 30_000 });
   await page.getByRole("button", { name: "查看 SQL 与数据明细" }).click();
   await expect(page.locator("pre")).toContainText("cohort_retention");
   await page.getByRole("button", { name: "关闭", exact: true }).click();
