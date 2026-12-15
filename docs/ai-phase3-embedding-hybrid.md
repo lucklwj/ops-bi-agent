@@ -1,8 +1,17 @@
-# AI Phase 3：可选 Embedding / 混合检索
+# AI Phase 3：可选 Embedding / 混合检索与自适应 Step-2
 
-本阶段实现可选的 lexical + vector 混合检索，不改变默认行为：没有配置
+本阶段实现可选的 lexical + vector 混合检索和自适应 Step-2 路由，不改变默认行为：没有配置
 Embedding provider 时继续使用 deterministic character-bigram，严格出境模式
 也强制走本地词法路径。
+
+## 自适应 Step-2 路由
+
+- 明显的下跌诊断（如“为什么最近 GMV 下跌”）继续沿用确定性触发：先强制趋势，检测异常月，再自动下钻。
+- 非显式时间的原因/异常/归因问题（如“为什么最近 GMV 变化”）作为软候选；由 `router.v1` 判断第二步是否值得做。
+- 路由只在真实 DeepSeek、非严格出境、第一步为趋势且找到异常与候选维度时调用；最多一个路由调用、最多一个额外步骤。
+- 路由输入只包含问题、第一步趋势摘要、异常月份/降幅和候选维度；strict 模式、Mock、路由不可用、返回非法或 `step2=false` 时保守跳过，不改变旧行为。
+- 第二步仍经过 `QuerySpec` 解析、字段校验、SQL guard、超时和行数预算；失败时保留第一步趋势并记录 caveat。
+- 流程控制开关为 `ADAPTIVE_ROUTER_ENABLED=true`（默认开启）；原有 `MULTI_STEP_ENABLED` 仍总开关。
 
 ## 启用方式
 
@@ -40,4 +49,5 @@ HYBRID_VECTOR_WEIGHT=0.5
 - 默认 `EMBEDDING_PROVIDER=disabled`，不会产生额外费用或网络请求。
 - 向量服务是增强而非硬依赖；服务不可用不会阻断查询，只是退回原有检索质量。
 - 测试使用 fake embedding client，不访问网络；覆盖批量、缓存、严格模式、fallback 和批量 metadata 排序。
-- 当前仍不包含自适应 Step-2 路由；该功能继续作为后续阶段。
+- 自适应路由测试覆盖软候选门控、模型拒绝/允许、硬诊断兼容、路由 prompt 和 token 计费路径。
+- `router` 在 `PROMPT_VERSIONS` 中单独版本化为 `v1`。

@@ -26,7 +26,13 @@ from backend.charts import build_chart
 from backend.cohort import cohort_spec, should_cohort
 from backend.compile import SpecError, compile_spec, resolve_spec
 from backend.config import SETTINGS
-from backend.diagnose import detect_anomaly, pick_dimension, should_diagnose, source_has_time
+from backend.diagnose import (
+    detect_anomaly,
+    pick_dimension,
+    should_diagnose,
+    should_route_diagnostic,
+    source_has_time,
+)
 from backend.duck import DuckSession
 from backend.llm import DeepSeekLLM, LLMResult, MockLLM, insight_payload
 from backend.metadata import DatasetRegistry, describe_meta
@@ -1080,6 +1086,16 @@ def test_diagnostic_trigger_respects_explicit_time_and_tone():
 
 
 @pytest.mark.skipif(not ready("customer_personality"), reason="dataset not prepared")
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_adaptive_router_gate_excludes_explicit_time_and_non_diagnostic_questions():
+    meta = REGISTRY.get("online_retail_ii")
+    assert should_route_diagnostic("为什么最近 GMV 变化", meta) is True
+    assert should_route_diagnostic("为什么 2011-04 英国 GMV 变化", meta) is False
+    assert should_route_diagnostic("近 12 个月 GMV 趋势", meta) is False
+    customer = REGISTRY.get("customer_personality")
+    assert should_route_diagnostic("为什么收入变化", customer) is False
+
+
 def test_diagnostic_skips_sources_without_the_dataset_time_field():
     meta = REGISTRY.get("customer_personality")
     assert source_has_time(meta, "customers") is True
@@ -1483,6 +1499,74 @@ def test_diagnostic_turn_builds_two_steps():
     assert any("结构变化" in item["text"] for item in insight["hypotheses"])
     stored = STORE.get_turn(done["turn_id"])
     assert len(stored["steps"]) == 2
+
+
+@pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")
+def test_adaptive_router_can_skip_or_allow_soft_diagnostic():
+    meta = REGISTRY.get("online_retail_ii")
+
+    class RoutedMock(MockLLM):
+        def __init__(self, step2: bool) -> None:
+            self.step2 = step2
+
+        def route_diagnostic(self, *_args, **_kwargs) -> LLMResult:
+            return LLMResult(
+                {"step2": self.step2, "reason": "soft diagnostic"},
+                model="mock",
+            )
+
+    def run(step2: bool):
+        duck = DuckSession(REGISTRY.template_path(meta.id), read_only=True)
+        context = TurnContext(
+            session_id=STORE.add_session(meta.id, meta.name, "builtin"),
+            meta=meta,
+            metrics=REGISTRY.metrics(meta.id),
+            duck=duck,
+            store=STORE,
+            llm=RoutedMock(step2),
+            mode="deepseek",
+        )
+        try:
+            events = list(run_turn(context, "为什么最近 GMV 变化"))
+        finally:
+            duck.close()
+        return (
+            next(event["data"] for event in events if event["event"] == "chart"),
+            next(event["data"] for event in events if event["event"] == "insight"),
+        )
+
+    skipped_chart, skipped_insight = run(False)
+    assert "steps" not in skipped_chart
+    assert any("路由判断无需第二步下钻" in item for item in skipped_insight["caveats"])
+    allowed_chart, _ = run(True)
+    assert [step["step_id"] for step in allowed_chart["steps"]] == ["s1", "s2"]
+
+
+def test_deepseek_router_prompt_contains_anomaly_and_dimension():
+    meta, metrics = upload_meta()
+
+    class Capture(DeepSeekLLM):
+        def __init__(self) -> None:  # skip SDK init
+            self.prompt = ""
+
+        def _chat(self, system: str, user: str, **_kwargs) -> LLMResult:
+            self.prompt = user
+            return LLMResult({"step2": True, "reason": "ok"}, model="deepseek")
+
+    llm = Capture()
+    spec = QuerySpec(dataset_id=meta.id, source="upload", intent="trend", metrics=["sum_amount"])
+    result = ResultSet(columns=["period", "sum_amount"], rows=[["2026-01-01", 10.0]], row_count=1)
+    reply = llm.route_diagnostic(
+        meta,
+        "为什么最近金额变化",
+        spec,
+        result,
+        {"label": "2026-01", "pct": -0.2, "metric": "sum_amount", "delta": -2.0},
+        ("amount", "金额"),
+    )
+    assert reply.data["step2"] is True
+    assert "candidate_dimension" in llm.prompt
+    assert "2026-01" in llm.prompt
 
 
 @pytest.mark.skipif(not ready("online_retail_ii"), reason="dataset not prepared")

@@ -2,7 +2,7 @@
 
 本页记录 Phase 2 的完整实现：显式上下文策略、未知枚举值纠偏、宽表字段/术语筛选、
 负向 Planner 记忆、可插拔检索 scorer，以及上传/多表/漏斗/Value Linking 评测 fixture。
-Embedding/混合检索已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.md`](ai-phase3-embedding-hybrid.md)；自适应 Step-2 路由仍待后续。
+Embedding/混合检索与自适应 Step-2 路由已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.md`](ai-phase3-embedding-hybrid.md)。
 
 ## 1. 显式上下文策略（`planner.v11`）
 
@@ -35,7 +35,7 @@ Embedding/混合检索已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.m
 - `scripts/benchmark.py --live` 支持 `turns` 列表，同会话顺序执行并传递上一轮 spec；token 和延迟按所有轮次累计。
 - Golden 语料包含一条两轮 follow-up case（各国 GMV 对比 → 只看英国，仍按国家拆解），并在本阶段扩展到 44 题。
 - 报告输出 `false_clarification_rate`、`false_refusal_rate`；仍保留首轮/最终准确率、能力缺口、澄清准确率、延迟与成本。
-- 当前基线：47 题、40 可回答，planner v13 / insight v8，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 5/5，p50/p95 6,503/15,310 ms，估算成本 $0.1230。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v13.json`](../benchmarks/results/2026-12-15-deepseek-flash-v13.json)。
+- 当前基线：47 题、40 可回答，planner v13 / insight v8 / router v1，First-pass/Final 100%，false clarify/refusal 0%，capability 2/2，clarification 5/5，p50/p95 3,964/10,884 ms，估算成本 $0.1230。结果见 [`benchmarks/results/2026-12-15-deepseek-flash-v13.json`](../benchmarks/results/2026-12-15-deepseek-flash-v13.json)。
 
 ## 5. 负向 Planner 记忆
 
@@ -49,7 +49,7 @@ Embedding/混合检索已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.m
 
 - Benchmark 支持 `fixture.kind: upload` 和 `fixture.kind: project`，在临时会话中真实构造上传单表/多表 VIEW；`--validate` 和 `--live` 共用构造逻辑，结束后清理临时上传目录。
 - 新增 `benchmarks/golden/upload_fixtures.yaml`：上传单表 breakdown、funnel、负向记忆 bad-example、Value Linking 未知枚举澄清、多表关联项目共 5 题；`online_retail_ii` 另新增 reset 与省略指标追问两条多轮 case。
-- 新增 `hallucination_violation_rate`：基于接地移除 caveat 的保守代理指标，分母为可回答题而非全部题；当前 47 题基线为 4/40 = 10.0%。不是人工逐句判定。
+- 新增 `hallucination_violation_rate`：基于接地移除 caveat 的保守代理指标，分母为可回答题而非全部题；当前 47 题基线为 3/40 = 7.5%。不是人工逐句判定。
 - 当前 live 47 题全部正确，40 可回答题 First-pass/Final 100%，clarification 5/5，false clarify/refusal 0%；多轮覆盖三条 follow-up（含 `context_policy=reset` 与无指代词省略指标追问）。
 
 ## 7. 原语洞察、值域与修复项汇总
@@ -76,6 +76,6 @@ Embedding/混合检索已在 Phase 3 实现，见 [`ai-phase3-embedding-hybrid.m
 
 ## 9. 已知边界 / 下一批
 
-- Embedding/混合检索已由 Phase 3 接入（可选、默认 disabled）；自适应 Step-2 路由仍未实现。
-- 评测仍是 44 题的小型工程回归集；`hallucination_violation_rate` 是基于接地移除 caveat 的保守代理，需要人工复核最终事实。
+- Embedding/混合检索与自适应 Step-2 路由已由 Phase 3 接入；embedding 默认 disabled，router 仅在非严格模式且非显式时间的软诊断问题上调用。
+- 评测仍是 47 题的小型工程回归集；`hallucination_violation_rate` 是基于接地移除 caveat 的保守代理，需要人工复核最终事实。
 - 已重建内置 prepared manifest；`distinct <= 30` 的字段样本已更新为 Top 10 口径。上传数据每次预处理都会按同一画像逻辑生成样本。

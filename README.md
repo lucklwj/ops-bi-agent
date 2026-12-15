@@ -21,8 +21,9 @@
 - 负向 Planner 记忆：低分反馈与自动修复问题生成待审核提醒；只有批准后才在相似问题中注入，按 owner/dataset 隔离，严格出境模式不注入
 - 评测覆盖：Benchmark 支持上传单表、多表项目、funnel、负向记忆与 Value Linking fixture；报告输出 false clarify/refusal 与幻觉接地违规率
 - 可选混合检索：`RETRIEVAL_SCORER=hybrid` 使用 OpenAI-compatible embedding 与词法分数混合，批量缓存、失败/未配置自动回退；strict 模式强制本地词法
+- 自适应 Step-2：明显的下跌诊断继续确定性自动下钻；非显式时间的原因类问题由 `router` 判断是否值得第二步，失败/严格模式/无有效维度时保守跳过
 - 内置可观测性面板：耗时 / Token / **自愈率**
-- 36 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
+- 47 道离线 Benchmark：按执行结果集对比独立参考 SQL，量化首次通过率、最终准确率、自愈率、p50/p95 和成本
 - 业务术语 / 上传数据自定义口径（受限公式 AST，不存 SQL）；点赞生成待审核 Planner 示例，按 owner + dataset 检索 Top 2
 - 歧义问题返回 2–3 个可点击口径选项；打开数据集自动执行确定性数据体检（不调用模型）
 
@@ -33,7 +34,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 190 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 193 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -98,26 +99,26 @@ npm run start          # 3000（standalone）
 | [`docs/p3-updates-exports-primitives.md`](docs/p3-updates-exports-primitives.md) | P3：数据更新、完整结果导出、运营分析原语与报告语义 |
 | [`docs/ai-phase1-insight-values-eval.md`](docs/ai-phase1-insight-values-eval.md) | AI Phase 1：原语 AI 洞察、值域样本与评测基线 |
 | [`docs/ai-phase2-context-values-retrieval.md`](docs/ai-phase2-context-values-retrieval.md) | AI Phase 2：上下文策略、空结果纠偏、负向记忆与评测覆盖 |
-| [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding / 混合检索 |
+| [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding / 混合检索与自适应 Step-2 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
 ## 离线评测摘要
 
-`deepseek-flash` · planner v13 / insight v8 · 2026-12-15（UTC）· 47 题（40 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0% · 接地删除 4/40
+`deepseek-flash` · planner v13 / insight v8 / router v1 · 2026-12-15（UTC）· 47 题（40 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0% · 接地删除 3/40
 
 | 指标 | 结果 |
 |---|---:|
-| 首次通过率 | **100.0%**（30/30） |
-| 最终准确率 | **100.0%**（30/30） |
+| 首次通过率 | **100.0%**（40/40） |
+| 最终准确率 | **100.0%**（40/40） |
 | 自愈率 | 0.0%（本轮无需修复） |
 | 能力缺口处理 | **100.0%**（2/2，拒答或明确说明后的替代口径） |
-| 澄清准确率 | **100.0%**（4/4） |
-| 延迟 p50 / p95 | **4,242 / 5,763 ms** |
-| 估算成本 | **$0.0694**（约 $0.00193/题） |
+| 澄清准确率 | **100.0%**（5/5） |
+| 延迟 p50 / p95 | **3,964 / 10,884 ms** |
+| 估算成本 | **$0.1230**（约 $0.00262/题） |
 
 判分是**执行结果集等价**，不是 SQL 文本相似度；模型输出的是 `QuerySpec`，SQL 由代码编译。
-这是 36 道工程回归题的单次运行结果，不是统计意义上的准确率；完整方法、题库、限制和原始结果见
+这是 47 道工程回归题的单次运行结果，不是统计意义上的准确率；完整方法、题库、限制和原始结果见
 [`benchmarks/README.md`](benchmarks/README.md)。复跑会受模型采样影响。
 
 ## 内置数据集
@@ -208,7 +209,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 190 项
+.venv\Scripts\python -m pytest tests -q      # 193 项
 
 # 前端
 cd frontend

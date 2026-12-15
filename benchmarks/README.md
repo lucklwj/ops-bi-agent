@@ -69,7 +69,7 @@ Rules for live runs:
 ## Latest recorded live run
 
 Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
-`planner v13` / `insight v8` / `report v3`:
+`planner v13` / `insight v8` / `report v3` / `router v1`:
 
 | Metric | Result |
 |---|---:|
@@ -80,9 +80,9 @@ Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
 | Capability-gap handling | **100.0%** (2/2) |
 | Clarification accuracy | **100.0%** (5/5) |
 | False clarification / refusal | **0.0% / 0.0%** |
-| Hallucination/grounding violation rate (answerable) | **10.0%** (4/40, dropped-claim proxy) |
-| Latency p50 / p95 | **6,503 / 15,310 ms** |
-| Tokens in / out | 314,538 / 23,873 |
+| Hallucination/grounding violation rate (answerable) | **7.5%** (3/40, dropped-claim proxy) |
+| Latency p50 / p95 | **3,964 / 10,884 ms** |
+| Tokens in / out | 314,238 / 23,970 |
 | Estimated cost | **$0.1230** (~$0.00262/case) |
 
 Raw artifacts: [`results/2026-12-15-deepseek-flash-v13.json`](results/2026-12-15-deepseek-flash-v13.json)

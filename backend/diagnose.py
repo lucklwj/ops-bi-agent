@@ -16,6 +16,7 @@ from .config import SETTINGS
 from .models import DatasetMeta, QuerySpec, ResultSet, TimeRange, TimeSpec
 
 DIAGNOSTIC_RE = re.compile(r"下跌|下降|下滑|回落|走低|减少|变差|掉了|跌了")
+ADAPTIVE_DIAGNOSTIC_RE = re.compile(r"为什么|为何|原因|异常|归因")
 EXPLICIT_TIME_RE = re.compile(
     r"\d{4}\s*[-/年]\s*\d{1,2}|\d{4}-\d{2}|\d{1,2}\s*月"
 )
@@ -54,6 +55,23 @@ def should_diagnose(question: str, meta: DatasetMeta) -> bool:
         # its month/dimension with a generic 12-month template.
         return False
     return bool(DIAGNOSTIC_RE.search(text))
+
+
+def should_route_diagnostic(question: str, meta: DatasetMeta) -> bool:
+    """Whether a non-obvious question is worth an optional router decision.
+
+    This is a candidate gate only; the model still decides whether the second
+    step is useful.  Explicit time/compare/new-topic issues must not be guessed
+    into a generic drilldown.
+    """
+    if not SETTINGS.multi_step_enabled or not SETTINGS.adaptive_router_enabled:
+        return False
+    if not meta.time_field or not meta.capabilities.get("transaction_grain", False):
+        return False
+    text = question or ""
+    if EXPLICIT_TIME_RE.search(text):
+        return False
+    return bool(ADAPTIVE_DIAGNOSTIC_RE.search(text))
 
 
 def source_has_time(meta: DatasetMeta, source: str) -> bool:

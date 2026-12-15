@@ -1,8 +1,9 @@
 """The agent turn: plan -> compile -> execute -> verify -> present.
 
-One turn makes at most two model calls (spec + insight); repairs add calls only
-when something actually fails. Every stage is streamed so the UI timeline is
-driven by real work, not a timer.
+One turn makes at most three model calls (spec + optional adaptive step-2
+route + insight); hard diagnostic triggers keep the deterministic path, and
+repairs add calls only when something actually fails. Every stage is streamed
+so the UI timeline is driven by real work, not a timer.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from .diagnose import (
     explicit_month_range,
     pick_dimension,
     should_diagnose,
+    should_route_diagnostic,
     source_has_time,
 )
 from .duck import DuckSession
@@ -213,7 +215,13 @@ def run_turn(
         history = previous if followup else None
     cohort = should_cohort(question, ctx.meta)
     diagnostic = should_diagnose(question, ctx.meta) and not cohort
+    soft_diagnostic = (
+        not diagnostic
+        and not cohort
+        and should_route_diagnostic(question, ctx.meta)
+    )
     diagnostic_active = False
+    soft_active = False
     # Prompt examples contain historical user questions. Respect strict egress:
     # business terms are schema data, but approved question/spec pairs are only
     # injected when data egress is relaxed.
@@ -248,6 +256,8 @@ def run_turn(
 
     while True:
         try:
+            diagnostic_active = False
+            soft_active = False
             if attempts == 0 and spec_override:
                 payload = {"dataset_id": ctx.meta.id, **spec_override}
                 spec = QuerySpec(**payload)
@@ -404,6 +414,13 @@ def run_turn(
                         *assumptions,
                         "诊断模式：保留用户过滤条件，先看趋势再定位最大下跌月",
                     ]
+            elif soft_diagnostic:
+                soft_active = (
+                    spec.intent == "trend"
+                    and not spec.dimensions
+                    and not spec.compare
+                    and source_has_time(ctx.meta, spec.source)
+                )
             spec.assumptions = assumptions
             resolved = resolve_spec(spec, ctx.meta, ctx.metrics)
             compile_started = time.perf_counter()
@@ -653,9 +670,40 @@ def run_turn(
     diagnostic_note = ""
     anomaly: dict[str, Any] | None = None
     dimension: tuple[str, str] | None = None
-    if diagnostic_active:
+    if diagnostic_active or soft_active:
         anomaly = detect_anomaly(resolved, result, ctx.meta.anchor)
         dimension = pick_dimension(ctx.meta, resolved.source) if anomaly else None
+        route_skipped = False
+        if anomaly and dimension and soft_active:
+            proceed = True
+            route_reason = ""
+            router = getattr(ctx.llm, "route_diagnostic", None)
+            if callable(router) and ctx.mode == "deepseek" and SETTINGS.data_egress != "strict":
+                try:
+                    route_reply = router(
+                        ctx.meta,
+                        question,
+                        resolved,
+                        result,
+                        anomaly,
+                        dimension,
+                    )
+                    tokens_in += route_reply.tokens_in
+                    tokens_out += route_reply.tokens_out
+                    data = route_reply.data if isinstance(route_reply.data, dict) else {}
+                    proceed = data.get("step2") is True
+                    route_reason = str(data.get("reason") or "")
+                except Exception:  # noqa: BLE001 - adaptive routing is best effort
+                    LOG.warning("adaptive step-2 router failed; skipping optional drilldown", exc_info=True)
+                    proceed = False
+            else:
+                proceed = False
+            if not proceed:
+                route_skipped = True
+                dimension = None
+                diagnostic_note = "路由判断无需第二步下钻" + (
+                    f"：{route_reason}" if route_reason else ""
+                )
         if anomaly and dimension:
             try:
                 drill_spec = build_drill_spec(
@@ -702,6 +750,8 @@ def run_turn(
                 drill_result = None
                 drill_resolved = None
                 steps = []
+        elif anomaly and route_skipped:
+            pass
         else:
             if anomaly:
                 diagnostic_note = (

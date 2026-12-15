@@ -141,6 +141,9 @@ class Settings:
     session_ttl_seconds: int = field(default_factory=lambda: _int("SESSION_TTL_SECONDS", 1800))
     session_max: int = field(default_factory=lambda: _int("SESSION_MAX", 32))
     multi_step_enabled: bool = field(default_factory=lambda: _bool("MULTI_STEP_ENABLED", True))
+    adaptive_router_enabled: bool = field(
+        default_factory=lambda: _bool("ADAPTIVE_ROUTER_ENABLED", True)
+    )
     fewshot_enabled: bool = field(default_factory=lambda: _bool("FEWSHOT_ENABLED", True))
     fewshot_max: int = field(default_factory=lambda: _int("FEWSHOT_MAX_EXAMPLES", 2))
     negative_memory_enabled: bool = field(

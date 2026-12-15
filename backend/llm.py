@@ -49,6 +49,8 @@ INSIGHT_SYSTEM = load_prompt("insight")
 
 REPORT_SYSTEM = load_prompt("report")
 
+ROUTER_SYSTEM = load_prompt("router")
+
 
 # ---------------------------------------------------------------------------
 # Formatting helpers (shared by the mock and by prompts)
@@ -1105,6 +1107,50 @@ class DeepSeekLLM:
             "选项必须为 2–3 个；不要把澄清用于简单缺时间或超出数据能力的问题。"
         )
         return self._chat(PLANNER_SYSTEM, user)
+
+    def route_diagnostic(
+        self,
+        meta: DatasetMeta,
+        question: str,
+        spec: QuerySpec,
+        result: ResultSet,
+        anomaly: dict[str, Any],
+        dimension: tuple[str, str] | None,
+    ) -> LLMResult:
+        """Cheap decision for a non-obvious optional second diagnostic step."""
+        settings = getattr(self, "settings", SETTINGS)
+        include_rows = settings.data_egress != "strict"
+        payload = {
+            "dataset": meta.name,
+            "question": question,
+            "metric": spec.metrics,
+            "trend": {
+                "columns": result.columns,
+                "row_count": result.row_count,
+                "rows": result.rows[:40] if include_rows else [],
+            },
+            "anomaly": {
+                "period": anomaly.get("label"),
+                "previous_period": anomaly.get("previous_period"),
+                "metric": anomaly.get("metric"),
+                "pct": anomaly.get("pct"),
+                "delta": anomaly.get("delta"),
+            },
+            "candidate_dimension": (
+                {"field": dimension[0], "label": dimension[1]}
+                if dimension is not None
+                else None
+            ),
+            "constraints": {
+                "max_steps": 2,
+                "current_step": 1,
+                "max_rows": settings.max_result_rows,
+            },
+        }
+        return self._chat(
+            ROUTER_SYSTEM,
+            json.dumps(payload, ensure_ascii=False, default=str),
+        )
 
     def write_insight(
         self,
