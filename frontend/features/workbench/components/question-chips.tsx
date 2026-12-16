@@ -20,7 +20,7 @@ export function QuestionChips({
           type="button"
           disabled={disabled}
           onClick={() => onAsk(question)}
-          className="min-h-9 rounded-lg border border-line bg-surface-muted px-2.5 py-1.5 text-left text-[12.5px] text-ink-soft transition-colors hover:border-[#bfd3fb] hover:bg-primary-soft hover:text-primary disabled:opacity-55"
+          className="min-h-9 rounded-lg border border-line bg-surface-muted px-2.5 py-1.5 text-left text-[12.5px] text-ink-soft transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary disabled:opacity-55"
         >
           {question.text}
         </button>

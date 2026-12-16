@@ -52,7 +52,7 @@
 
 ## 运维顺序
 
-1. 启动时迁移 schema v13 并运行更新恢复。
+1. 启动时迁移 schema v14 并运行更新恢复。
 2. 执行 `python scripts/reconcile_uploads.py` 查看待补登记数量，再加 `--apply`。
 3. 执行 `python scripts/maintenance.py` dry-run，审阅后再决定是否 `--apply`。
 4. 本地无效 DeepSeek key 应替换或设置 `LLM_PROVIDER=mock`；`.env` 不提交。

@@ -35,9 +35,11 @@ export function Dialog({
   return (
     <dialog
       ref={ref}
-      onClose={onClose}
+      onClose={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
       aria-labelledby={titleId}
-      className={`m-auto max-h-[90vh] w-[calc(100%-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-surface p-0 text-ink shadow-2xl backdrop:bg-slate-900/40 ${
+      className={`m-auto max-h-[90vh] w-[calc(100%-2rem)] flex-col overflow-hidden rounded-2xl border border-line bg-surface p-0 text-ink shadow-[var(--shadow-float)] backdrop:bg-[var(--color-overlay)] ${open ? "flex" : ""} ${
         wide ? "max-w-4xl" : "max-w-lg"
       }`}
     >

@@ -402,6 +402,22 @@ def test_render_card_brief_vs_board_report_html() -> None:
     assert "图 1" in report_html
     assert png in report_html
     assert "<details" in report_html
+    assert 'class="dataset-divider"' in report_html
+    assert "分期信贷经营数据" in report_html
+
+
+def test_board_report_groups_chapters_by_dataset() -> None:
+    cards = _sample_cards()
+    cards[1] = {
+        **cards[1],
+        "dataset_id": "customer_data",
+        "dataset_name": "客户经营数据",
+    }
+    raw = MockLLM().write_report(cards, title="多数据集报告")
+    synthesis = ReportSynthesis(**raw.data, generated_by="mock")
+    report_html = render_board_report_html(cards, synthesis, title="多数据集报告")
+    assert report_html.count('class="dataset-divider"') == 2
+    assert report_html.index("分期信贷经营数据") < report_html.index("客户经营数据")
 
 
 def test_report_image_keys_are_bound_to_issued_draft(monkeypatch):

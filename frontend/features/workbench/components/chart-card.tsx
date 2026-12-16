@@ -49,7 +49,7 @@ export function ChartCard({
             const index = columns.indexOf(metric);
             const value = index >= 0 ? rows[0][index] : null;
             return (
-              <div key={metric} className="rounded-xl border border-line bg-surface-muted/60 px-4 py-3">
+              <div key={metric} className="rounded-[12px] border border-line bg-surface px-4 py-3">
                 <div className="text-[12px] text-muted">{chart.labels[metric] ?? metric}</div>
                 <div className="mt-0.5 text-2xl font-bold tracking-tight">
                   {formatValue(value, chart.number_format[metric])}
@@ -113,7 +113,7 @@ export function DataTable({
   rows: Array<Array<string | number | null>>;
 }) {
   return (
-    <div className="max-h-[340px] overflow-auto rounded-xl border border-line">
+    <div className="max-h-[340px] overflow-auto rounded-[12px] border border-line bg-surface">
       <table className="w-full border-collapse text-[12.5px]">
         <thead>
           <tr>
@@ -137,9 +137,9 @@ export function DataTable({
                 const isDelta = chart.analysis_kind === "period_compare" && (column === "qoq" || column === "yoy") && isNumber;
                 const deltaClass = isDelta
                   ? cell > 0
-                    ? "text-emerald-700"
+                    ? "text-success"
                     : cell < 0
-                      ? "text-red-700"
+                      ? "text-danger"
                       : "text-muted"
                   : "";
                 const prefix = isDelta ? (cell > 0 ? "▲ " : cell < 0 ? "▼ " : "") : "";

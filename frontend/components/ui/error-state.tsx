@@ -13,7 +13,7 @@ export function ErrorState({
   return (
     <div role="alert" className="grid place-items-center px-4 py-12 text-center">
       <div>
-        <AlertTriangle aria-hidden className="mx-auto mb-3 h-7 w-7 text-warning" />
+        <AlertTriangle aria-hidden className="mx-auto mb-3 h-7 w-7 text-danger" />
         <p className="text-sm font-semibold text-ink">{title}</p>
         <p className="mt-1 max-w-md text-[13px] text-muted">{message}</p>
         {onRetry ? (

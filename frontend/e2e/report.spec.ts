@@ -86,19 +86,23 @@ test("workbench brief HTML and board multi-select comprehensive report downloads
     expect(cardBriefHtml).not.toContain('class="cover-page"');
 
     // Multi-select first two board cards and generate comprehensive report
-    const checkboxes = page.locator('input[type="checkbox"]');
+    const checkboxes = page.locator(
+      'input[type="checkbox"][aria-label^="选择看板「"]',
+    );
     await checkboxes.nth(0).check();
     await checkboxes.nth(1).check();
 
-    const genBtn = page.getByRole("button", { name: /生成综合报告（2）/ });
-    await expect(genBtn).toBeEnabled();
-    await genBtn.click();
+    const weeklyBtn = page.getByRole("button", { name: "刷新并配置本周周报" });
+    await expect(weeklyBtn).toBeEnabled();
+    await weeklyBtn.click();
 
     await page.getByLabel("报告主标题").fill("端到端综合经营分析报告");
+    const generateReport = page.getByRole("button", { name: "生成综合报告" });
+    await expect(generateReport).toBeInViewport();
 
     const [reportDownload] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("button", { name: "生成并下载报告" }).click(),
+      generateReport.click(),
     ]);
     expect(reportDownload.suggestedFilename()).toMatch(/\.html$/);
     const reportPath = await reportDownload.path();

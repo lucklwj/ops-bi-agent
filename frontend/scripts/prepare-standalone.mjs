@@ -18,4 +18,9 @@ if (existsSync(publicSource)) {
   cpSync(publicSource, join(standalone, "public"), { recursive: true });
 }
 
+const runScript = join(root, "run.sh");
+if (existsSync(runScript)) {
+  cpSync(runScript, join(standalone, "run.sh"));
+}
+
 console.log("standalone assets ready");

@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import { useMemo } from "react";
 import type { EChartsOption } from "echarts";
+import { CHART_COLORS } from "@/lib/charts/palette";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const EChart = dynamic(() => import("@/components/charts/echart"), {
@@ -25,23 +26,23 @@ export function DailyChart({
         type: "category",
         data: days,
         axisTick: { show: false },
-        axisLine: { lineStyle: { color: "#e2e8f0" } },
+        axisLine: { lineStyle: { color: CHART_COLORS.axisLine } },
       },
-      yAxis: { type: "value", splitLine: { lineStyle: { color: "#f1f5f9" } } },
+      yAxis: { type: "value", splitLine: { lineStyle: { color: CHART_COLORS.grid } } },
       series: [
         {
           name: "Token 输入",
           type: "bar",
           stack: "tokens",
           data: days.map((day) => daily[day].tokens_in),
-          itemStyle: { color: "#2f6fed", borderRadius: [3, 3, 0, 0] },
+          itemStyle: { color: CHART_COLORS.primary, borderRadius: [3, 3, 0, 0] },
         },
         {
           name: "Token 输出",
           type: "bar",
           stack: "tokens",
           data: days.map((day) => daily[day].tokens_out),
-          itemStyle: { color: "#14b8a6" },
+          itemStyle: { color: CHART_COLORS.teal },
         },
       ],
     };

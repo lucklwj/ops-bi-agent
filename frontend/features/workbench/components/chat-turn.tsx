@@ -4,7 +4,6 @@ import { useRef, useState } from "react";
 import { AlertTriangle, Check, Download, Pin, ThumbsDown, ThumbsUp } from "lucide-react";
 import type { ChartCapture } from "@/components/charts/echart";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ChartCard } from "@/features/workbench/components/chart-card";
 import { InsightBlock } from "@/features/workbench/components/insight-block";
@@ -83,15 +82,15 @@ export function ChatTurn({
   }
 
   return (
-    <article className="flex flex-col gap-2.5" aria-label={`提问：${turn.question}`}>
-      <p className="ml-auto max-w-[85%] rounded-[14px] rounded-br-[4px] bg-primary px-3.5 py-2.5 text-[13.5px] text-white shadow-md shadow-primary/20">
+    <article className="flex flex-col gap-3" aria-label={`提问：${turn.question}`}>
+      <p className="ml-auto max-w-[85%] rounded-[18px] rounded-br-[6px] border border-line bg-surface-muted px-4 py-2.5 text-[13.5px] text-ink">
         {turn.question}
       </p>
 
-      <Card className="overflow-hidden">
+      <div className="overflow-hidden">
         {turn.stages.length ? <StageTimeline stages={turn.stages} /> : null}
 
-        <div className="space-y-3 px-4 py-3.5">
+        <div className="space-y-4 px-1 py-2 sm:px-3">
           {turn.status === "cancelled" ? (
             <p className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-[12.5px] text-muted">
               已停止等待。后端可能仍在执行；刷新页面可以看到最终状态。
@@ -99,7 +98,7 @@ export function ChatTurn({
           ) : null}
 
           {turn.status === "interrupted" ? (
-            <p className="flex items-start gap-2 rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+            <p className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
               <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
               上次分析被中断（刷新或网络断开）。可以重新提问，或先刷新查看最新状态。
             </p>
@@ -134,13 +133,13 @@ export function ChatTurn({
           ) : null}
 
           {turn.status === "empty" && !turn.chart ? (
-            <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+            <p className="rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
               当前条件下没有数据；可以放宽时间范围、去掉过滤条件或换个维度再看。
             </p>
           ) : null}
 
           {turn.error ? (
-            <div role="alert" className="rounded-lg border border-[#fecaca] bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
+            <div role="alert" className="rounded-lg border border-danger-border bg-danger-soft px-3 py-2 text-[12.5px] text-danger">
               <p className="font-semibold">{turn.error.message}</p>
               {turn.error.suggestions?.length ? (
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -149,7 +148,7 @@ export function ChatTurn({
                       key={suggestion}
                       type="button"
                       onClick={() => onAsk(suggestion)}
-                      className="rounded-full border border-[#fecaca] bg-white px-2.5 py-0.5 text-[12px]"
+                      className="rounded-full border border-danger-border bg-white px-2.5 py-0.5 text-[12px]"
                     >
                       {suggestion}
                     </button>
@@ -160,7 +159,7 @@ export function ChatTurn({
           ) : null}
 
           {turn.notice && !turn.chart && turn.status !== "empty" ? (
-            <p className="rounded-lg border border-[#fde68a] bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
+            <p className="rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-[12.5px] text-warning">
               {turn.notice.text}
             </p>
           ) : null}
@@ -179,7 +178,7 @@ export function ChatTurn({
               {steps.map((step) => (
                 <section key={step.step_id} className="rounded-xl border border-line bg-surface p-3">
                   <header className="mb-2 flex flex-wrap items-baseline gap-2">
-                    <span className="rounded-full border border-[#bfd3fb] bg-primary-soft px-2 py-0.5 text-[11px] font-semibold text-primary">
+                    <span className="rounded-full border border-line bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-muted">
                       步骤 {step.index}
                     </span>
                     <h4 className="text-[13.5px] font-semibold">{step.title}</h4>
@@ -245,27 +244,47 @@ export function ChatTurn({
         </div>
 
         {hasResult ? (
-          <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
-            <Button onClick={() => onOpenSql(turn)}>查看 SQL 与数据明细</Button>
-            <Button onClick={() => onPin(turn)} disabled={defaultPinned}>
+          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line px-1 pt-2.5 sm:px-3">
+            <Button
+              variant="ghost"
+              onClick={() => onOpenSql(turn)}
+              className="min-h-9 px-2.5 text-[12px]"
+            >
+              查看 SQL 与数据明细
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => onPin(turn)}
+              disabled={defaultPinned}
+              className="min-h-9 px-2.5 text-[12px]"
+            >
               <Pin aria-hidden className="h-3.5 w-3.5" />
               {defaultPinned ? "已固定" : "固定到看板"}
             </Button>
-            <Button onClick={handleDownloadBrief} disabled={!turn.insight}>
+            <Button
+              variant="ghost"
+              onClick={handleDownloadBrief}
+              disabled={!turn.insight}
+              className="min-h-9 px-2.5 text-[12px]"
+            >
               <Download aria-hidden className="h-3.5 w-3.5" />
               导出简报
             </Button>
             <Button
+              variant="ghost"
               onClick={() => void handleFullExport("csv")}
               disabled={!turn.chart || exporting !== null}
               aria-label="导出完整结果 CSV"
+              className="min-h-9 px-2.5 text-[12px]"
             >
               {exporting === "csv" ? "导出中…" : "完整 CSV"}
             </Button>
             <Button
+              variant="ghost"
               onClick={() => void handleFullExport("xlsx")}
               disabled={!turn.chart || exporting !== null}
               aria-label="导出完整结果 Excel"
+              className="min-h-9 px-2.5 text-[12px]"
             >
               {exporting === "xlsx" ? "导出中…" : "完整 Excel"}
             </Button>
@@ -278,14 +297,14 @@ export function ChatTurn({
               <ThumbsDown aria-hidden className="h-4 w-4" />
             </Button>
             {turn.done ? (
-              <span className="self-center text-[11.5px] text-faint">
+              <span className="self-center text-[11px] text-faint">
                 <Check aria-hidden className="mr-1 inline h-3 w-3" />
                 {turn.done.latency_ms} ms · {turn.done.repairs} 次修正
               </span>
             ) : null}
           </div>
         ) : null}
-      </Card>
+      </div>
     </article>
   );
 }

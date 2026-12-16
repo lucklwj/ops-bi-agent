@@ -19,7 +19,7 @@ export function DatasetSummary({ dataset }: { dataset: Dataset }) {
         <dd className="text-[11.5px]">{dataset.source || "—"}</dd>
       </dl>
       {dataset.traps.length ? (
-        <div className="mt-3 rounded-xl border border-[#fde68a] bg-warning-soft px-3 py-2.5 text-[12px] text-warning">
+        <div className="mt-3 rounded-xl border border-warning-border bg-warning-soft px-3 py-2.5 text-[12px] text-warning">
           <p className="flex items-center gap-1.5 font-semibold">
             <AlertTriangle aria-hidden className="h-3.5 w-3.5" />
             口径提醒

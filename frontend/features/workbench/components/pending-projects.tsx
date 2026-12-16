@@ -18,7 +18,7 @@ export function PendingProjects({
   return (
     <section
       aria-label="待确认的多表项目"
-      className="mb-4 rounded-xl border border-[#c7d7fb] bg-primary-soft px-4 py-3"
+      className="mb-6 rounded-[14px] border border-line bg-surface px-4 py-3"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <h2 className="text-[13px] font-semibold">待确认的多表项目</h2>

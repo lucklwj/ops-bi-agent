@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -1470,6 +1471,77 @@ def create_session(request: schemas.CreateSessionRequest, http_request: Request)
 
 
 @ROUTER.get(
+    "/sessions",
+    response_model=schemas.SessionListOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def list_sessions(
+    http_request: Request,
+    limit: int = Query(default=30, ge=1, le=100),
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    return {"sessions": STORE.list_sessions(owner, limit)}
+
+
+@ROUTER.patch(
+    "/sessions/{session_id}",
+    response_model=schemas.SessionPinOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def update_session(
+    session_id: str,
+    request: schemas.SessionPinRequest,
+    http_request: Request,
+) -> dict[str, Any]:
+    owner = _owner(http_request)
+    row = STORE.set_session_pinned(session_id, request.pinned, owner)
+    if row is None:
+        raise HTTPException(404, "会话不存在或已过期")
+    STORE.audit(session_id, "pin_session" if request.pinned else "unpin_session", "updated", owner)
+    return {"session_id": session_id, "pinned_at": row.get("pinned_at")}
+
+
+@ROUTER.delete(
+    "/sessions/{session_id}",
+    response_model=schemas.SessionDeleteOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def delete_session(session_id: str, http_request: Request) -> dict[str, Any]:
+    owner = _owner(http_request)
+    state = get_state()
+    row = STORE.get_session(session_id, owner)
+    if row is None:
+        raise HTTPException(404, "会话不存在或已过期")
+    dataset_id = str(row["dataset_id"])
+    with dataset_lock(dataset_id):
+        with state.lock:
+            cached = state.sessions.get(session_id)
+        if cached is not None and cached.owner_id == owner and cached.active_turn:
+            raise ApiError(
+                409,
+                "SESSION_BUSY",
+                "当前对话仍在分析，请等待结束后再删除",
+                {"blocker": "turn"},
+            )
+        if STORE.session_has_running_turn(session_id, owner):
+            raise ApiError(
+                409,
+                "SESSION_BUSY",
+                "当前对话仍在分析，请等待结束后再删除",
+                {"blocker": "turn"},
+            )
+        deleted = STORE.delete_session(session_id, owner)
+        if not deleted:
+            raise HTTPException(404, "会话不存在或已过期")
+        with state.lock:
+            cached = state.sessions.pop(session_id, None)
+        if cached is not None:
+            cached.duck.close()
+    STORE.audit(session_id, "delete_session", "deleted", owner)
+    return {"status": "deleted"}
+
+
+@ROUTER.get(
     "/sessions/{session_id}",
     response_model=schemas.SessionOut,
     responses=schemas.ERROR_RESPONSES,
@@ -2299,6 +2371,13 @@ def _report_out(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _report_download_filename(report: dict[str, Any]) -> str:
+    title = str(report.get("title") or "").strip()
+    report_id = str(report.get("report_id") or "report")
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", title).strip(" .")[:80]
+    return f"{safe or f'bi-analysis-report-{report_id}'}.html"
+
+
 def _cleanup_report_image_drafts() -> int:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     removed = 0
@@ -2535,7 +2614,7 @@ def download_board_report(report_id: str, http_request: Request) -> FileResponse
     return FileResponse(
         resolved,
         media_type="text/html; charset=utf-8",
-        filename="bi-analysis-report.html",
+        filename=_report_download_filename(report),
     )
 
 

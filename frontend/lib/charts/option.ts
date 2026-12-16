@@ -1,5 +1,6 @@
 import type { EChartsOption } from "echarts";
 import type { ChartSpec } from "@/lib/api/types";
+import { CHART_COLORS, CHART_PALETTE } from "@/lib/charts/palette";
 import {
   escapeHtml,
   formatAxis,
@@ -9,7 +10,7 @@ import {
   type TimeGrain,
 } from "@/lib/format";
 
-export const PALETTE = ["#2f6fed", "#14b8a6", "#f59e0b", "#8b5cf6", "#ef4444", "#0ea5e9", "#84cc16", "#ec4899"];
+export const PALETTE = CHART_PALETTE;
 
 export function isKpi(chart: ChartSpec): boolean {
   return chart.type === "kpi";
@@ -80,12 +81,12 @@ export function buildChartOption(
       xAxis: {
         type: "category",
         data: cohorts,
-        axisLabel: { color: "#64748b", fontSize: 11, rotate: cohorts.length > 8 ? 30 : 0 },
+        axisLabel: { color: CHART_COLORS.axis, fontSize: 11, rotate: cohorts.length > 8 ? 30 : 0 },
       },
       yAxis: {
         type: "category",
         data: yColumns.map((column) => chart.labels[column] ?? column),
-        axisLabel: { color: "#64748b", fontSize: 11 },
+        axisLabel: { color: CHART_COLORS.axis, fontSize: 11 },
       },
       visualMap: {
         min: 0,
@@ -95,7 +96,7 @@ export function buildChartOption(
         left: "center",
         bottom: 0,
         itemWidth: 10,
-        inRange: { color: ["#f8fafc", "#bae6fd", "#38bdf8", "#0369a1"] },
+        inRange: { color: [...CHART_COLORS.heat] },
         text: ["100%", "0%"],
       },
       series: [{ type: "heatmap", data, label: { show: rows.length <= 60, formatter: (p: any) => formatValue(p.value[2], "percent") } }],
@@ -112,24 +113,24 @@ export function buildChartOption(
     return {
       color: PALETTE,
       tooltip: { trigger: "axis" },
-      legend: { bottom: 0, textStyle: { color: "#475569" } },
+      legend: { bottom: 0, textStyle: { color: CHART_COLORS.text } },
       grid: { left: 12, right: 56, top: 28, bottom: 32, containLabel: true },
       xAxis: {
         type: "category",
         data: categories,
-        axisLabel: { color: "#64748b", fontSize: 11, rotate: categories.length > 8 ? 30 : 0 },
+        axisLabel: { color: CHART_COLORS.axis, fontSize: 11, rotate: categories.length > 8 ? 30 : 0 },
       },
       yAxis: [
         {
           type: "value",
-          axisLabel: { color: "#94a3b8", fontSize: 11, formatter: (value: number) => formatAxis(value, metricKind) },
-          splitLine: { lineStyle: { color: "#f1f5f9" } },
+          axisLabel: { color: CHART_COLORS.axisMuted, fontSize: 11, formatter: (value: number) => formatAxis(value, metricKind) },
+          splitLine: { lineStyle: { color: CHART_COLORS.grid } },
         },
         {
           type: "value",
           min: 0,
           max: 1,
-          axisLabel: { color: "#94a3b8", fontSize: 11, formatter: (value: number) => formatAxis(value, "percent") },
+          axisLabel: { color: CHART_COLORS.axisMuted, fontSize: 11, formatter: (value: number) => formatAxis(value, "percent") },
           splitLine: { show: false },
         },
       ],
@@ -149,7 +150,7 @@ export function buildChartOption(
           symbolSize: 5,
           lineStyle: { width: 2.2 },
           markLine: cumulativeIndex >= 0
-            ? { silent: true, symbol: "none", data: [{ yAxis: 0.8 }], label: { formatter: "80%", color: "#64748b" } }
+            ? { silent: true, symbol: "none", data: [{ yAxis: 0.8 }], label: { formatter: "80%", color: CHART_COLORS.axis } }
             : undefined,
         },
       ],
@@ -192,14 +193,14 @@ export function buildChartOption(
         formatter: (params: any) =>
           `${escapeHtml(params.name)}<br/><b>${escapeHtml(formatValue(params.value, kind))}</b>（${params.percent}%）`,
       },
-      legend: { bottom: 0, icon: "circle", itemWidth: 8, itemHeight: 8, textStyle: { color: "#475569" } },
+      legend: { bottom: 0, icon: "circle", itemWidth: 8, itemHeight: 8, textStyle: { color: CHART_COLORS.text } },
       series: [
         {
           type: "pie",
           radius: ["42%", "68%"],
           center: ["50%", "45%"],
-          itemStyle: { borderColor: "#fff", borderWidth: 2, borderRadius: 6 },
-          label: { formatter: "{b}\n{d}%", color: "#475569", fontSize: 11 },
+          itemStyle: { borderColor: CHART_COLORS.surface, borderWidth: 2, borderRadius: 6 },
+          label: { formatter: "{b}\n{d}%", color: CHART_COLORS.text, fontSize: 11 },
           data,
         },
       ],
@@ -231,11 +232,11 @@ export function buildChartOption(
           ? {
               silent: true,
               symbol: "none",
-              lineStyle: { type: "dashed", color: "#94a3b8" },
+              lineStyle: { type: "dashed", color: CHART_COLORS.axisMuted },
               label: {
                 position: "insideEndTop",
                 formatter: `均值 ${formatAxis(chart.annotations[0].value, kindFor(chart.y[0]))}`,
-                color: "#64748b",
+                color: CHART_COLORS.axis,
                 fontSize: 11,
               },
               data: [{ yAxis: chart.annotations[0].value }],
@@ -307,15 +308,15 @@ export function buildChartOption(
     },
     legend:
       series.length > 1
-        ? { bottom: 0, icon: "roundRect", itemWidth: 10, itemHeight: 10, textStyle: { color: "#475569" } }
+        ? { bottom: 0, icon: "roundRect", itemWidth: 10, itemHeight: 10, textStyle: { color: CHART_COLORS.text } }
         : undefined,
     xAxis: {
       type: "category",
       data: axisData,
-      axisLine: { lineStyle: { color: "#e2e8f0" } },
+      axisLine: { lineStyle: { color: CHART_COLORS.axisLine } },
       axisTick: { show: false },
       axisLabel: {
-        color: "#64748b",
+        color: CHART_COLORS.axis,
         fontSize: 11,
         hideOverlap: true,
         interval: axisData.length > 14 ? Math.floor(axisData.length / 10) : 0,
@@ -329,9 +330,9 @@ export function buildChartOption(
     },
     yAxis: {
       type: "value",
-      splitLine: { lineStyle: { color: "#f1f5f9" } },
+      splitLine: { lineStyle: { color: CHART_COLORS.grid } },
       axisLabel: {
-        color: "#94a3b8",
+        color: CHART_COLORS.axisMuted,
         fontSize: 11,
         formatter: (value: number) => formatAxis(value, kindFor(chart.y[0])),
       },

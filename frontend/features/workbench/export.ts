@@ -376,46 +376,46 @@ export function buildBriefHtml(turn: UiTurn, images?: BriefImages): string | nul
     * { box-sizing: border-box; }
     body {
       margin: 0; padding: 28px 16px 48px;
-      background: #f5f7fb; color: #0f172a;
-      font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+      background: #fcfcfb; color: #18181b;
+      font-family: Geist, "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
       font-size: 14px; line-height: 1.65;
     }
     .wrap { max-width: 900px; margin: 0 auto; }
-    .header { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px 24px; margin-bottom: 14px; }
+    .header { background: #fff; border: 1px solid #e7e7e5; border-radius: 14px; padding: 20px 24px; margin-bottom: 14px; }
     .header h1 { margin: 0 0 8px; font-size: 20px; }
-    .meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: #64748b; }
+    .meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: #71717a; }
     .card-block {
-      background: #fff; border: 1px solid #e2e8f0; border-radius: 14px;
+      background: #fff; border: 1px solid #e7e7e5; border-radius: 14px;
       padding: 18px 22px; margin-bottom: 14px; break-inside: avoid;
     }
     h2 { margin: 0 0 10px; font-size: 14.5px; color: #1e293b; }
     .headline { margin: 0; font-size: 15.5px; font-weight: 600; color: #0f172a; }
     ul { margin: 0; padding-left: 20px; }
     li { margin-bottom: 4px; }
-    .muted { color: #64748b; font-size: 12.5px; margin: 0 0 10px; }
-    .caveat-box { background: #fffbeb; border-color: #fde68a; color: #92400e; }
-    .caveat-box h2 { color: #92400e; }
+    .muted { color: #71717a; font-size: 12.5px; margin: 0 0 10px; }
+    .caveat-box { background: #fff8e9; border-color: #f0d28a; color: #a16207; }
+    .caveat-box h2 { color: #a16207; }
     .chart-img { display: block; width: 100%; max-width: 780px; height: auto; margin: 0 auto 12px; border-radius: 8px; }
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 12px; }
-    .kpi-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; }
-    .kpi-label { font-size: 12px; color: #64748b; }
+    .kpi-box { background: #f6f6f5; border: 1px solid #e7e7e5; border-radius: 10px; padding: 12px 14px; }
+    .kpi-label { font-size: 12px; color: #71717a; }
     .kpi-value { font-size: 22px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
     .kpi-unit { font-size: 11px; color: #94a3b8; }
     .table-wrap { overflow-x: auto; margin-bottom: 12px; }
     .brief-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    .brief-table th { background: #f8fafc; color: #475569; text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; }
+    .brief-table th { background: #f6f6f5; color: #475569; text-align: left; padding: 8px 10px; border-bottom: 1px solid #e7e7e5; }
     .brief-table td { padding: 7px 10px; border-bottom: 1px solid #f1f5f9; }
     .brief-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
-    .brief-table td.heat-0 { background: #f8fafc; }
+    .brief-table td.heat-0 { background: #f6f6f5; }
     .brief-table td.heat-1 { background: #e0f2fe; }
     .brief-table td.heat-2 { background: #bae6fd; }
     .brief-table td.heat-3 { background: #7dd3fc; }
     .brief-table td.heat-4 { background: #38bdf8; color: #0c4a6e; font-weight: 700; }
-    .delta-up { color: #047857; font-weight: 700; }
-    .delta-down { color: #b91c1c; font-weight: 700; }
-    .delta-flat { color: #64748b; }
+    .delta-up { color: #1f8a5b; font-weight: 700; }
+    .delta-down { color: #c43d3d; font-weight: 700; }
+    .delta-flat { color: #71717a; }
     .table-note { margin: 6px 0 0; font-size: 12px; color: #475569; }
-    pre { margin: 0; background: #0f172a; color: #e2e8f0; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.6; }
+    pre { margin: 0; background: #0f172a; color: #e7e7e5; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 12px; line-height: 1.6; }
     .footer { text-align: center; font-size: 12px; color: #94a3b8; margin-top: 16px; }
     @media print {
       body { background: #fff; padding: 0; }

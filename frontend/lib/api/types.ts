@@ -368,6 +368,27 @@ export interface SessionTurnsPayload {
   turns: TurnSummary[];
 }
 
+export interface SessionSummary {
+  session_id: string;
+  title: string;
+  dataset_id: string;
+  dataset_name: string | null;
+  kind: string | null;
+  turn_count: number;
+  created_at: string | null;
+  last_activity_at: string | null;
+  pinned_at: string | null;
+}
+
+export interface SessionListPayload {
+  sessions: SessionSummary[];
+}
+
+export interface SessionPinPayload {
+  session_id: string;
+  pinned_at: string | null;
+}
+
 export interface StageEvent {
   stage: string;
   label: string;

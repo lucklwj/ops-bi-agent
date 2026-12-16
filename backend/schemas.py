@@ -134,6 +134,10 @@ class CreateSessionRequest(BaseModel):
     dataset_id: str = Field(min_length=1, max_length=64)
 
 
+class SessionPinRequest(BaseModel):
+    pinned: bool
+
+
 class AuthLoginRequest(BaseModel):
     code: str = Field(min_length=1, max_length=128)
 
@@ -554,6 +558,31 @@ class SessionOut(BaseModel):
     session_id: str
     dataset: DatasetCardOut
     mode: LlmModeOut
+
+
+class SessionSummaryOut(BaseModel):
+    session_id: str
+    title: str
+    dataset_id: str
+    dataset_name: str | None = None
+    kind: str | None = None
+    turn_count: int = 0
+    created_at: str | None = None
+    last_activity_at: str | None = None
+    pinned_at: str | None = None
+
+
+class SessionListOut(BaseModel):
+    sessions: list[SessionSummaryOut]
+
+
+class SessionPinOut(BaseModel):
+    session_id: str
+    pinned_at: str | None = None
+
+
+class SessionDeleteOut(BaseModel):
+    status: str
 
 
 class TurnSummaryOut(BaseModel):

@@ -22,7 +22,7 @@ function StepBadge({
         type="button"
         onClick={() => onOpenStep(stepId)}
         title={`查看${stepLabel(stepId)}的 SQL 与明细`}
-        className="ml-1.5 rounded-full border border-[#bfd3fb] bg-primary-soft px-1.5 py-0 text-[10.5px] font-medium text-primary align-middle hover:border-solid"
+        className="ml-1.5 rounded-full border border-primary-border bg-primary-soft px-1.5 py-0 text-[10.5px] font-medium text-primary align-middle"
       >
         {stepLabel(stepId)}
       </button>
@@ -81,10 +81,10 @@ export function InsightBlock({
       ) : null}
 
       {hypothesesShown.length ? (
-        <div className="mt-2.5 rounded-lg border border-dashed border-[#c7d2fe] bg-[#f5f7ff] px-3 py-2">
-          <h4 className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.08em] text-[#4338ca] uppercase">
+        <div className="mt-2.5 rounded-lg border border-dashed border-line-strong bg-surface-muted px-3 py-2">
+          <h4 className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.08em] text-muted uppercase">
             归因推测
-            <span className="rounded-full border border-[#c7d2fe] bg-white px-1.5 py-0 text-[10px] font-medium tracking-normal text-[#4338ca] normal-case">
+            <span className="rounded-full border border-line bg-white px-1.5 py-0 text-[10px] font-medium tracking-normal text-muted normal-case">
               待验证
             </span>
           </h4>
@@ -106,7 +106,7 @@ export function InsightBlock({
           {caveatsShown.map((caveat, index) => (
             <p
               key={index}
-              className="flex gap-1.5 rounded-lg border border-[#fde68a] bg-warning-soft px-2.5 py-1.5 text-[12px] text-warning"
+              className="flex gap-1.5 rounded-lg border border-warning-border bg-warning-soft px-2.5 py-1.5 text-[12px] text-warning"
             >
               <AlertTriangle aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>{caveat}</span>
@@ -151,7 +151,7 @@ export function InsightBlock({
               key={`${suggestion}-${index}`}
               type="button"
               onClick={() => onAsk(suggestion)}
-              className="rounded-full border border-dashed border-[#bfd3fb] bg-primary-soft px-2.5 py-0.5 text-[12px] text-primary hover:border-solid"
+              className="rounded-full border border-line bg-surface px-2.5 py-0.5 text-[12px] text-ink-soft transition-colors hover:border-primary-border hover:bg-primary-soft hover:text-primary"
             >
               继续：{suggestion}
             </button>

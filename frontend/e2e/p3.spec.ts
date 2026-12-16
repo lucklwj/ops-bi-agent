@@ -19,12 +19,18 @@ test("上传数据集可从工作台原地更新并保留看板入口", async ({
   await expect(page.getByText("orders.csv").first()).toBeVisible({ timeout: 30_000 });
 
   await page.goto("/workbench");
-  await expect(page.getByRole("heading", { name: "我的上传" })).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByRole("button", { name: /更新数据/ }).first()).toBeVisible();
+  await page.getByRole("button", { name: /管理上传数据/ }).click();
+  const manageDialog = page.getByRole("dialog");
+  await expect(manageDialog.getByRole("heading", { name: "管理上传数据" })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(manageDialog.getByRole("button", { name: /更新数据/ }).first()).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/workbench");
-  await page.getByRole("button", { name: /orders\.csv/ }).first().click();
+  await page.getByRole("button", { name: /管理上传数据/ }).click();
+  const mobileManage = page.getByRole("dialog");
+  await mobileManage.getByRole("button", { name: /orders\.csv/ }).first().click();
   await expect(page).toHaveURL(/session=/, { timeout: 60_000 });
   await page.getByRole("button", { name: "打开数据集信息与推荐问题" }).click();
   const mobileDialog = page.getByRole("dialog");

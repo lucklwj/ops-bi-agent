@@ -72,6 +72,7 @@ $env:S3_PREFIX='ops-bi'
 
 ```text
 ENV=prod
+HOST=0.0.0.0
 DATA_DIR=/tmp/ops-bi
 DATABASE_URL=sqlite:////tmp/ops-bi/app.sqlite3
 AUTH_SECRET=<32+ 随机字符>
@@ -89,7 +90,7 @@ S3_SECRET_KEY=<SK>
 S3_PREFIX=ops-bi
 BACKUP_INTERVAL_SECONDS=300
 DB_BACKUP_KEY=db/latest.sqlite3
-DATA_BUNDLE_KEY=bootstrap/prepared-data-v1.tar.gz
+DATA_BUNDLE_KEY=bootstrap/prepared-data-20261216.tar.gz
 DATA_BUNDLE_SHA256=<publish_assets.py 输出>
 
 DEEPSEEK_API_KEY=<model key>
@@ -110,11 +111,12 @@ SENTRY_DSN=<可选>
 LOG_JSON=true
 ```
 
-P3 使用 schema v10；首次启动会在旧 SQLite 上写 `.pre-v10.bak`，然后做加法迁移
-（数据更新历史表、`uploads.data_version` 等）。数据库快照由现有 TOS 备份自动
-覆盖。若升级了 `DATA_BUNDLE_KEY` 指向的数据包，需要同步更新
-`DATA_BUNDLE_SHA256`；当前 `prepared-data-v1` 的 RFM 分位在 v8 中增加了稳定
-tie-breaker，避免随机分组。
+当前代码使用 schema v14，包含会话置顶/删除、数据更新、项目上传和 planner notes 等
+结构。旧库启动时会在同目录写 `.pre-v14.bak`，然后执行加法迁移；本次生产从 v7 升级
+到 v14 前必须先在数据库副本上做迁移试跑，并保留 TOS 备份供回滚。
+数据库快照由现有 TOS 备份自动覆盖；升级 `DATA_BUNDLE_KEY` 时必须同步更新
+`DATA_BUNDLE_SHA256`。本次发布使用新的不可变数据包 key，旧的
+`prepared-data-v1.tar.gz` 保留用于回滚。
 
 导出接口默认上限：`MAX_EXPORT_ROWS=100000`、`MAX_EXPORT_BYTES=50000000`、
 `EXPORT_TIMEOUT_SECONDS=60`。数据更新与看板刷新使用同一 dataset 锁；上线前请在
@@ -122,8 +124,8 @@ tie-breaker，避免随机分组。
 
 多文件项目在 TOS 模式下会为每个文件生成独立预签名地址，上传完成后项目归档仍为
 `uploads/{owner}/{project_id}.zip`；API Gateway 只接收小 JSON，不接收文件本体。
-首次上线 P2 前请确认函数环境已配置 `MAX_UPLOAD_PROJECT_MB` 等限制，并在重启后
-保留 `.pre-v9.bak` 与数据库快照，以便回滚。
+请确认函数环境已配置 `MAX_UPLOAD_PROJECT_MB`、`MAX_EXPORT_*` 等限制，并在重启后
+保留迁移备份与数据库快照，以便回滚。
 
 `DATA_EGRESS=strict` 时不会注入历史示例；生产如需启用示例飞轮，使用
 `DATA_EGRESS=relaxed` 并确保业务允许将必要查询上下文发送给模型。
@@ -147,17 +149,26 @@ vefaas login --check
 vefaas doctor
 ```
 
-从项目根目录：
+从项目根目录更新现有后端函数：
 
 ```bash
 vefaas inspect
+vefaas fn list --region cn-beijing
 vefaas deploy \
-  --newApp ops-bi-backend \
-  --gatewayName <gateway> \
-  --command "python -m uvicorn backend.app:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*" \
+  --func ops-bi-backend \
+  --region cn-beijing \
+  --command "./run.sh" \
   --port 8000 \
   --yes
 ```
+
+当前生产使用独立函数，不要使用 `--newApp`；否则会创建一套新的应用和网关资源。
+`run.sh` 通过 `HOST` 环境变量绑定地址；平台环境必须设置 `HOST=0.0.0.0`。
+`--forwarded-allow-ips` 的默认值是 loopback，不能改成 `*`；需要真实客户端 IP 时
+配置 API Gateway 的可信 CIDR 到 `FORWARDED_ALLOW_IPS`。
+
+首次部署或函数不存在时再按当前 CLI 的 `vefaas fn create` / `vefaas deploy --newApp`
+创建；创建前确认不会与现有 `ops-bi-backend` 冲突。
 
 首次不要带 `--minInstance`；部署成功后：
 
@@ -184,15 +195,19 @@ curl https://<backend-gateway>/api/health
 
 ```bash
 cd frontend
-NEXT_DISABLE_REWRITES=1 vefaas deploy \
-  --newApp ops-bi-frontend \
-  --gatewayName <gateway> \
-  --buildCommand "npm run build" \
+vefaas deploy \
+  --func ops-bi-frontend \
+  --region cn-beijing \
+  --buildCommand "NEXT_DISABLE_REWRITES=1 npm run build" \
   --outputPath ".next/standalone" \
-  --command "node server.js" \
+  --command "sh ./run.sh" \
   --port 3000 \
   --yes
 ```
+
+`prepare-standalone.mjs` 会把 `frontend/run.sh` 复制到输出目录；不要只在本地 shell
+设置 `NEXT_DISABLE_REWRITES=1` 而忽略平台实际构建环境。当前生产网关已经按 `/api`
+路径分流，更新已有 `ops-bi-frontend` 函数时不要使用 `--newApp`。
 
 **备选：Next rewrites 代理**
 
@@ -200,12 +215,12 @@ NEXT_DISABLE_REWRITES=1 vefaas deploy \
 
 ```bash
 cd frontend
-BACKEND_URL="https://<backend-gateway>" REQUIRE_BACKEND_URL=1 vefaas deploy \
-  --newApp ops-bi-frontend \
-  --gatewayName <gateway> \
-  --buildCommand "npm run build" \
+vefaas deploy \
+  --func ops-bi-frontend \
+  --region cn-beijing \
+  --buildCommand "BACKEND_URL=https://<backend-gateway> REQUIRE_BACKEND_URL=1 npm run build" \
   --outputPath ".next/standalone" \
-  --command "node server.js" \
+  --command "sh ./run.sh" \
   --port 3000 \
   --yes
 ```
@@ -220,17 +235,29 @@ BACKEND_URL="https://<backend-gateway>" REQUIRE_BACKEND_URL=1 vefaas deploy \
 2. 错误邀请码 401；同一 IP/邀请码连续失败会返回 429；正确邀请码登录后进入工作台。
 3. 用户 A 登录，用户 B 不能读取 A 的 session/board/report/upload（返回 404）。
 4. 上传 >10MB CSV：走 TOS 直传，前端轮询直到数据集就绪；实例重启时 processing 任务会转 error，前端提示重新上传。
-5. 看板选择 20 张卡片生成报告：图片直传 TOS，报告生成后自动下载。
-6. 强制实例重启：数据库从备份恢复，历史会话/看板还在；上传数据集和报告能从 TOS 恢复。
-7. TOS 中能看到：
-   - `ops-bi/bootstrap/prepared-data-v1.tar.gz`
+5. 看板按数据集筛选、两列布局正常；会话置顶、取消置顶、删除接口（PATCH/DELETE）可用。
+6. 看板选择最多 20 张卡片生成报告：图片直传 TOS，验证合并报告和按数据集分别导出，报告生成后自动下载。
+7. 强制实例重启：数据库从备份恢复，历史会话/看板还在；上传数据集和报告能从 TOS 恢复。
+8. 查看 TOS 最新数据库备份，确认 schema_version 为 v14；本次生产升级应从 v7 迁移。
+9. TOS 中能看到：
+   - `ops-bi/bootstrap/prepared-data-20261216.tar.gz`
    - `ops-bi/db/latest.sqlite3`
    - `ops-bi/uploads/...zip`
    - `ops-bi/reports/...html`
-8. 日志有 trace_id；500 不返回堆栈；Sentry 能收错误。
-9. 打包检查：`.env`、`.venv/`、`data/` 不在部署包。
+10. 日志有 trace_id；500 不返回堆栈；Sentry 能收错误。
+11. 打包检查：`.env`、`.venv/`、`data/` 不在部署包。
+12. API Gateway 的 `/api` 路由方法包含 PATCH；否则会话置顶/删除会返回 405。
 
-## 10. 已知边界
+## 10. 更新与回滚
+
+1. 发布前确认并记录当前后端、前端函数 revision，保留 TOS `db/latest.sqlite3` 和版本化备份。
+2. 先在数据库副本上执行 v7 → v14 迁移试跑，确认会话、turn、看板、上传和报告数量不变。
+3. 更新 TOS 数据包后，只同步修改 `DATA_BUNDLE_KEY` / `DATA_BUNDLE_SHA256`；不要轮换认证密钥。
+4. 先部署 `ops-bi-backend`，确认 `/api/health`、迁移日志和旧数据；再部署 `ops-bi-frontend`。
+5. 若后端启动失败：回滚函数 revision；若数据库已迁移且旧版本不兼容，恢复发布前 SQLite 备份。
+6. 若前端构建或路由异常：回滚前端函数 revision，并确认 API Gateway 仍按 `/api` 分流。
+
+## 11. 已知边界
 
 - 单实例 SQLite，不做多实例共享写；预留实例固定 1 个，后续升级 RDS PostgreSQL。
 - SSE 和后台报告线程需要在 veFaaS 上实测；若网关缓冲 SSE 或实例冻结后台线程，后端改 ECS/容器部署，业务代码不变。

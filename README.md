@@ -7,12 +7,14 @@
 - 每个阶段真实可见：拆解口径 → 生成查询 → 校验计算（异常自动修正）→ 产出洞察
 - 每张图都能展开 **SQL 与数据明细**，口径可逐行核对
 - 多轮追问基于 spec 增量修改；刷新页面可恢复会话与最近结果
+- 看板支持按数据集筛选，卡片标明所属数据集；周报支持合并报告（按数据集分章节）或按数据集分别生成独立报告
+- 左侧历史支持置顶、取消置顶和删除；当前会话删除后回到首页，运行中的会话拒绝删除
 - 洞察区分“数据事实”与“归因推测（待验证）”；会话内维护结构化口径/锚点记忆
 - 诊断类问题（“为什么最近下跌”）自动走 2 步：整体趋势 → 异常月按国家拆解，过程可见
 - 首购/新客/留存问题走 cohort 视图：按首购月给出首购规模与第 1–12 个月回访人数
 - 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
 - 多文件上传项目：自动探测同名关联键，用户确认主表与 join 后生成只读 VIEW，再进入同一套分析链路
-- 同构数据原地更新：覆盖/追加/按主键 upsert，保留术语、自定义口径、示例、看板和关系；看板支持全部刷新并生成本周周报
+- 同构数据原地更新：覆盖/追加/按主键 upsert，保留术语、自定义口径、示例、看板和关系；看板的“刷新并配置本周周报”内置报告生成，配置后点击“生成综合报告”，支持合并或按数据集分别导出
 - 完整结果导出：任意 turn 或看板卡片可下载安全受限的 CSV / XLSX，绕开 500 行图表展示上限
 - 运营分析原语：留存热力、事件漏斗、帕累托 CR80、标准同环比表；同一 `ChartSpec` 摘要驱动前端、简报、综合报告和 AI 诊断；原语洞察支持模型基于代码摘要输出业务解释与追问建议
 - Planner 值域感知：低基数维度可附带 Top 10 实际样本；严格出境模式默认不发真实枚举，原语 AI 洞察复用摘要候选接地
@@ -34,7 +36,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 209 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 215 · Vitest + RTL 79 · Playwright 12（系统 Chrome） |
 
 ## 快速开始
 
@@ -101,6 +103,7 @@ npm run start          # 3000（standalone）
 | [`docs/ai-phase2-context-values-retrieval.md`](docs/ai-phase2-context-values-retrieval.md) | AI Phase 2：上下文策略、空结果纠偏、负向记忆与评测覆盖 |
 | [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding / 混合检索与自适应 Step-2 |
 | [`docs/hardening-2026-12-16.md`](docs/hardening-2026-12-16.md) | 数据列表分页、测试隔离、任务一致性、更新恢复与启动安全 |
+| [`docs/frontend-redesign-wren-chatgpt.md`](docs/frontend-redesign-wren-chatgpt.md) | Wren 式视觉系统、ChatGPT 式对话壳层、会话历史与首页提问 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
@@ -210,18 +213,18 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 209 项
+.venv\Scripts\python -m pytest tests -q      # 215 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，69 项
+npm test            # Vitest + RTL，79 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
 # 真实浏览器（先起 8000 + 3000；使用系统 Chrome）
-npm run e2e         # 8 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 综合报告 / 监控 / 多表项目
+npm run e2e         # 12 条：核心闭环 / 刷新恢复 / 移动端 / 2 步诊断 / cohort 留存 / 报告 / 监控 / 项目 / 首页提问 / 历史抽屉 / 置顶删除
 node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 ```
 
@@ -247,6 +250,8 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 
 界面截图由本地 Playwright 会话生成到 `screens/`；该目录在 `.gitignore` 中，不随仓库分发，避免 README 引用不存在的图片。
 
+当前界面采用 Wren 式平静工作区与 ChatGPT 式对话结构：顶栏保留全局导航，工作台左侧按“置顶 / 今天 / 本周 / 更早”展示最近对话，支持三点菜单置顶/删除；首页不再重复展示中央最近对话，只保留提问框与内置数据源，上传数据集通过“管理上传数据”对话框集中打开、更新；会话页取消常驻数据集侧栏，改为顶部上下文条与“数据集与推荐问题”对话框。视觉上使用 Geist 字体、近白背景、细边线、统一语义色与克制的进度轨迹。设计说明见 [`docs/frontend-redesign-wren-chatgpt.md`](docs/frontend-redesign-wren-chatgpt.md)。
+
 ## 安全边界
 
 - 只允许单条 `SELECT`；表名白名单；禁用 `read_csv/read_parquet/attach/install/copy/pragma` 等函数；顶层结果分支（含 UNION 各分支）必须带 `LIMIT`；解析失败即拒绝（fail closed）。CTE/中间子查询作为计算层保留，由只读沙箱、超时和行数预算约束。
@@ -269,7 +274,7 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。单表更新会保留初始 `uploads.object_key`，归档排除并清理被替换的 `raw.*` 源文件。
 - **完整导出**：默认最多 100000 行 / 50MB，超过明确返回 413；导出不等于无限制下载，仍受 SQL guard 与只读沙箱约束。
 - **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度；某周期缺失维度按 0 显示，Pareto CR80 对象占比使用全量对象数。Planner 当前为 v13。离线 Mock 仅在标准表信号或可解析时间存在时优先选择 `period_compare`，趋势词优先；构造失败会回落普通查询。
-- **TOS 上传目录**：首页只读取数据库分页后的上传记录；本地缓存缺失时返回轻量占位卡，不在首页请求中扫描目录或逐个下载解压；进入会话或更新弹框时按需恢复。
+- **TOS 上传目录**：数据源列表与管理上传数据对话框只读取数据库分页后的上传记录；本地缓存缺失时返回轻量占位卡，不在列表请求中扫描目录或逐个下载解压；进入会话或更新弹框时按需恢复。
 - **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。标准四列表请使用 `period_compare`。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。

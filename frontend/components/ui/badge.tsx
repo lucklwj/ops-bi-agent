@@ -4,10 +4,10 @@ type Tone = "neutral" | "primary" | "success" | "warning" | "danger";
 
 const TONES: Record<Tone, string> = {
   neutral: "border-line bg-surface-muted text-ink-soft",
-  primary: "border-[#bfd3fb] bg-primary-soft text-primary",
-  success: "border-[#a7f3d0] bg-success-soft text-[#047857]",
-  warning: "border-[#fde68a] bg-warning-soft text-warning",
-  danger: "border-[#fecaca] bg-danger-soft text-danger",
+  primary: "border-primary-border bg-primary-soft text-primary",
+  success: "border-success-border bg-success-soft text-success",
+  warning: "border-warning-border bg-warning-soft text-warning",
+  danger: "border-danger-border bg-danger-soft text-danger",
 };
 
 export function Badge({

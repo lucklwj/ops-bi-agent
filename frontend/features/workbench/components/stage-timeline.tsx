@@ -14,11 +14,11 @@ const ICONS = {
 } as const;
 
 const TONES: Record<string, string> = {
-  start: "border-[#bfd3fb] bg-primary-soft text-primary",
-  done: "border-[#a7f3d0] bg-success-soft text-[#047857]",
-  retry: "border-[#fde68a] bg-warning-soft text-warning",
-  error: "border-[#fecaca] bg-danger-soft text-danger",
-  skip: "border-line bg-surface-muted text-muted",
+  start: "text-primary",
+  done: "text-success",
+  retry: "text-warning",
+  error: "text-danger",
+  skip: "text-faint",
 };
 
 function collapse(stages: StageEvent[]): StageEvent[] {
@@ -34,16 +34,21 @@ export function StageTimeline({ stages }: { stages: StageEvent[] }) {
     visible.find((stage) => stage.status === "error")?.detail;
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-surface-muted px-4 py-2.5">
-      <ul className="flex flex-wrap items-center gap-1.5" aria-live="polite" aria-atomic="false">
+    <div className="border-b border-line/70 px-1 pb-2 sm:px-3">
+      <ul
+        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-1.5"
+        aria-live="polite"
+        aria-atomic="false"
+      >
+        <li className="text-[11px] font-medium tracking-[0.06em] text-faint uppercase">
+          分析过程
+        </li>
         {visible.map((stage) => {
           const Icon = ICONS[stage.status];
           return (
             <li
               key={stage.stage}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11.5px] font-semibold ${
-                TONES[stage.status]
-              }`}
+              className={`inline-flex items-center gap-1.5 text-[11.5px] font-medium ${TONES[stage.status]}`}
             >
               <Icon
                 aria-hidden
@@ -55,7 +60,7 @@ export function StageTimeline({ stages }: { stages: StageEvent[] }) {
           );
         })}
       </ul>
-      {detail ? <p className="w-full text-[11.5px] text-muted">{detail}</p> : null}
+      {detail ? <p className="pb-1 text-[11.5px] text-muted">{detail}</p> : null}
     </div>
   );
 }

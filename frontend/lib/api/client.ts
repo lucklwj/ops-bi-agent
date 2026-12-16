@@ -25,6 +25,8 @@ import type {
   SemanticsCustomMetric,
   SemanticsTerm,
   SessionPayload,
+  SessionListPayload,
+  SessionPinPayload,
   SessionTurnsPayload,
   TurnDetail,
   UploadJobPayload,
@@ -181,6 +183,23 @@ export function getDatasets(options?: {
   if (options?.uploadOffset !== undefined) params.set("upload_offset", String(options.uploadOffset));
   const query = params.toString();
   return request<DatasetListPayload>(`/datasets${query ? `?${query}` : ""}`);
+}
+
+export function listSessions(limit = 30): Promise<SessionListPayload> {
+  return request<SessionListPayload>(`/sessions?limit=${limit}`);
+}
+
+export function setSessionPinned(sessionId: string, pinned: boolean): Promise<SessionPinPayload> {
+  return request<SessionPinPayload>(`/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    body: { pinned },
+  });
+}
+
+export function deleteSession(sessionId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(`/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function createSession(datasetId: string): Promise<SessionPayload> {

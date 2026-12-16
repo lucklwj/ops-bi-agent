@@ -71,7 +71,7 @@ export default function MonitorPage() {
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-baseline gap-2.5">
-        <h1 className="text-xl font-bold tracking-tight">运行监控</h1>
+        <h1 className="text-[22px] font-semibold tracking-[-0.03em]">运行监控</h1>
         <p className="text-[12.5px] text-muted">耗时 · Token · 自愈率</p>
         <div className="ml-auto">
           <label htmlFor="range" className="sr-only">
@@ -81,7 +81,7 @@ export default function MonitorPage() {
             id="range"
             value={days}
             onChange={(event) => setDays(Number(event.target.value))}
-            className="min-h-11 rounded-lg border border-line bg-surface px-2.5 text-[13px] md:min-h-9"
+            className="min-h-11 rounded-[10px] border border-line bg-surface px-2.5 text-[13px] md:min-h-9"
           >
             <option value={1}>近 1 天</option>
             <option value={7}>近 7 天</option>
@@ -190,7 +190,7 @@ export default function MonitorPage() {
                   key={failure.turn_id}
                   className="flex items-center gap-2 border-b border-dashed border-line/70 py-1 text-[12.5px] last:border-0"
                 >
-                  <span className="rounded-full border border-[#fde68a] bg-warning-soft px-2 py-0.5 text-[11px] text-warning">
+                  <span className="rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] text-warning">
                     {failure.status}
                   </span>
                   <span className="flex-1 truncate">{failure.question}</span>

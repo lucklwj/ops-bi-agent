@@ -16,7 +16,7 @@ from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 UPDATE_MODES = ("overwrite", "append", "upsert")
@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_spec TEXT,
     analysis_context TEXT,
     created_at TEXT,
-    updated_at TEXT
+    updated_at TEXT,
+    pinned_at TEXT
 );
 CREATE TABLE IF NOT EXISTS turns (
     turn_id TEXT PRIMARY KEY,
@@ -320,7 +321,7 @@ class Store:
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
         session_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(sessions)")}
-        for column in ("last_spec", "analysis_context", "updated_at"):
+        for column in ("last_spec", "analysis_context", "updated_at", "pinned_at"):
             if column not in session_columns:
                 self._conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
         if "owner_id" not in session_columns:
@@ -417,6 +418,9 @@ class Store:
             "ON reports(owner_id, client_request_id) WHERE client_request_id IS NOT NULL"
         )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_owner_pinned ON sessions(owner_id, pinned_at)"
+        )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_boards_owner ON boards(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_owner ON reports(owner_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_id)")
@@ -505,14 +509,79 @@ class Store:
         )
         return dict(rows[0]) if rows else None
 
-    def delete_session(self, session_id: str, owner_id: str | None = None) -> None:
-        if owner_id is None:
-            self.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+    def list_sessions(self, owner_id: str = "local", limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT s.session_id, s.dataset_id, s.dataset_name, s.kind, s.created_at, s.pinned_at, "
+            "COALESCE((SELECT t.question FROM turns t WHERE t.session_id = s.session_id "
+            "ORDER BY t.rowid ASC LIMIT 1), s.dataset_name, s.dataset_id) AS title, "
+            "(SELECT COUNT(*) FROM turns t WHERE t.session_id = s.session_id) AS turn_count, "
+            "COALESCE((SELECT MAX(t.created_at) FROM turns t WHERE t.session_id = s.session_id), "
+            "s.updated_at, s.created_at) AS last_activity_at "
+            "FROM sessions s WHERE s.owner_id = ? "
+            "AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id) "
+            "ORDER BY (s.pinned_at IS NULL) ASC, s.pinned_at DESC, last_activity_at DESC, "
+            "s.session_id DESC LIMIT ?",
+            (owner_id, max(1, limit)),
+        )
+        return [dict(row) for row in rows]
+
+    def set_session_pinned(
+        self, session_id: str, pinned: bool, owner_id: str = "local"
+    ) -> dict[str, Any] | None:
+        if self.get_session(session_id, owner_id) is None:
+            return None
+        if pinned:
+            self.execute(
+                "UPDATE sessions SET pinned_at = COALESCE(pinned_at, ?) "
+                "WHERE session_id = ? AND owner_id = ?",
+                (_now(), session_id, owner_id),
+            )
         else:
             self.execute(
-                "DELETE FROM sessions WHERE session_id = ? AND owner_id = ?",
+                "UPDATE sessions SET pinned_at = NULL WHERE session_id = ? AND owner_id = ?",
                 (session_id, owner_id),
             )
+        return self.get_session(session_id, owner_id)
+
+    def session_has_running_turn(self, session_id: str, owner_id: str = "local") -> bool:
+        rows = self.execute(
+            "SELECT 1 AS found FROM turns t JOIN sessions s ON s.session_id = t.session_id "
+            "WHERE t.session_id = ? AND s.owner_id = ? AND t.status = 'running' LIMIT 1",
+            (session_id, owner_id),
+        )
+        return bool(rows)
+
+    def delete_session(self, session_id: str, owner_id: str | None = None) -> bool:
+        with self.transaction():
+            rows = self.execute(
+                "SELECT owner_id FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            if not rows:
+                return False
+            resolved_owner = str(rows[0]["owner_id"] or "local")
+            if owner_id is not None and resolved_owner != owner_id:
+                return False
+            turn_ids = [
+                str(row["turn_id"])
+                for row in self.execute(
+                    "SELECT turn_id FROM turns WHERE session_id = ?", (session_id,)
+                )
+            ]
+            if turn_ids:
+                placeholders = ", ".join("?" for _ in turn_ids)
+                self.execute(
+                    f"DELETE FROM turn_stage WHERE turn_id IN ({placeholders})",
+                    tuple(turn_ids),
+                )
+            self.execute(
+                "DELETE FROM turn_stage WHERE session_id = ?", (session_id,)
+            )
+            self.execute("DELETE FROM turns WHERE session_id = ?", (session_id,))
+            deleted = self.execute_rowcount(
+                "DELETE FROM sessions WHERE session_id = ? AND owner_id = ?",
+                (session_id, resolved_owner),
+            )
+            return deleted > 0
 
     def update_session_spec(self, session_id: str, spec_json: str) -> None:
         self.execute(

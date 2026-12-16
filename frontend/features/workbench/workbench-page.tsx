@@ -3,9 +3,8 @@
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MessageSquare, RefreshCw, SlidersHorizontal } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, PanelHeading } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Dialog } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { ErrorState } from "@/components/ui/error-state";
@@ -41,11 +40,11 @@ import type {
   ChartPayload,
   Dataset,
   DatasetUpdate,
-  LlmMode,
   SessionPayload,
   UploadProject,
   UploadProjectSummary,
 } from "@/lib/api/types";
+import { notifySessionsChanged } from "@/lib/sessions";
 import { streamChat } from "@/lib/stream/chat";
 import {
   applyChart,
@@ -65,6 +64,7 @@ import {
 type SessionState = "idle" | "loading" | "ready" | "missing" | "failed";
 
 const UPLOAD_PAGE_SIZE = 24;
+const pendingAskKey = (sessionId: string) => `bi:pending-ask:${sessionId}`;
 
 async function loadDatasetsData(uploadOffset = 0) {
   return getDatasets({ uploadLimit: UPLOAD_PAGE_SIZE, uploadOffset });
@@ -76,8 +76,8 @@ export default function WorkbenchPage() {
   const sessionId = search.get("session");
 
   const [datasets, setDatasets] = useState<Dataset[]>([]);
-  const [mode, setMode] = useState<LlmMode | null>(null);
   const [datasetsLoading, setDatasetsLoading] = useState(true);
+  const [homeBusy, setHomeBusy] = useState(false);
   const [datasetsError, setDatasetsError] = useState("");
   const [uploadsTotal, setUploadsTotal] = useState(0);
   const [uploadsHasMore, setUploadsHasMore] = useState(false);
@@ -114,7 +114,6 @@ export default function WorkbenchPage() {
     try {
       const payload = await loadDatasetsData(0);
       setDatasets(payload.datasets);
-      setMode(payload.mode);
       setUploadsTotal(payload.uploads_total);
       setUploadsHasMore(payload.uploads_has_more);
       setUploadsOffset(payload.uploads_offset + payload.uploads_limit);
@@ -181,7 +180,6 @@ export default function WorkbenchPage() {
         ]);
         if (cancelled) return;
         setSession(payload);
-        setMode(payload.mode);
         setTurns(list.turns.map(fromSummary));
         setSessionState("ready");
         const lastChart = [...list.turns].reverse().find((item) => item.has_chart);
@@ -242,6 +240,27 @@ export default function WorkbenchPage() {
       router.replace(`/workbench?session=${payload.session_id}`);
     } catch (error) {
       setToast(normalizeError(error).userMessage);
+    }
+  }
+
+  async function startFromHome(dataset: Dataset, question: string) {
+    const text = question.trim();
+    if (!text || homeBusy) return;
+    setHomeBusy(true);
+    try {
+      const payload = await createSession(dataset.id);
+      try {
+        window.sessionStorage.setItem(pendingAskKey(payload.session_id), text);
+      } catch {
+        // sessionStorage can be blocked; the user still lands in a usable
+        // session without the one-shot question.
+      }
+      notifySessionsChanged();
+      router.replace(`/workbench?session=${payload.session_id}`);
+    } catch (error) {
+      setToast(normalizeError(error).userMessage);
+    } finally {
+      setHomeBusy(false);
     }
   }
 
@@ -375,8 +394,23 @@ export default function WorkbenchPage() {
               },
             },
       );
+      notifySessionsChanged();
     }
   }
+
+  useEffect(() => {
+    if (!sessionId || sessionState !== "ready" || !session || busy) return;
+    const key = pendingAskKey(sessionId);
+    let pending: string;
+    try {
+      pending = window.sessionStorage.getItem(key) ?? "";
+      if (pending) window.sessionStorage.removeItem(key);
+    } catch {
+      return;
+    }
+    if (pending) void ask(pending);
+    // Ask is intentionally consumed once; sessionStorage is removed before use.
+  }, [sessionId, sessionState, session, busy]);
 
   async function pin(turn: UiTurn, stepId?: string) {
     if (!turn.chart) return;
@@ -459,12 +493,12 @@ export default function WorkbenchPage() {
       <>
         <DatasetPicker
           datasets={datasets}
-          mode={mode}
           loading={false}
           error={datasetsError}
-          busy={uploading}
+          busy={uploading || homeBusy}
           onRetry={() => void loadDatasets()}
           onSelect={(dataset) => void startDataset(dataset)}
+          onAsk={(dataset, question) => void startFromHome(dataset, question)}
           onUpload={(files) => void handleUploadFiles(files)}
           onUpdate={(dataset) => setUpdateDataset(dataset)}
           uploadsTotal={uploadsTotal}
@@ -556,115 +590,128 @@ export default function WorkbenchPage() {
   const dataset = session.dataset;
 
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
-      <aside className="hidden space-y-4 lg:sticky lg:top-[78px] lg:block" aria-label="数据集与推荐问题">
-        <Card>
-          <PanelHeading
-            aside={
-              <Button variant="ghost" onClick={switchDataset} className="px-2 text-[11.5px]">
-                <RefreshCw aria-hidden className="h-3 w-3" />
-                切换
-              </Button>
-            }
-          >
-            当前数据集
-          </PanelHeading>
-          <div className="px-4 pb-4">
-            <DatasetSummary dataset={dataset} />
-          </div>
-          <div className="flex flex-wrap gap-1.5 border-t border-line px-4 py-3">
-            <Button onClick={() => setSemanticsOpen(true)}>业务术语与口径</Button>
-            <Button onClick={() => setExamplesOpen(true)}>示例库</Button>
-            {dataset.id.startsWith("up_") ? (
-              <Button onClick={() => setUpdateDataset(dataset)}>更新数据</Button>
-            ) : null}
-          </div>
-        </Card>
-
-        <Card>
-          <InspectionPanel
-            datasetId={dataset.id}
-            onAsk={(question, spec) => void ask(question, spec)}
-            onShowProfile={(field) => {
-              setHighlightField(field);
-              setInfoOpen(true);
-              setToast(`字段 ${field} 已在字段概览中高亮`);
-            }}
-          />
-        </Card>
-
-        <Card>
-          <PanelHeading>试试这样问</PanelHeading>
-          <QuestionChips questions={dataset.questions} disabled={busy} onAsk={(question) => void ask(question.text, question.spec)} />
-        </Card>
-
-        <Card>
-          <PanelHeading aside={<Badge>{dataset.columns.length} 列</Badge>}>字段概览</PanelHeading>
-          <ProfilePanel dataset={dataset} highlightField={highlightField} />
-        </Card>
-      </aside>
-
-      <section className="flex min-w-0 flex-col gap-3.5" aria-label="对话分析区">
-        <div className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 lg:hidden">
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-[13px] font-semibold">{dataset.name}</p>
-            <p className="text-[11px] text-faint">
-              {dataset.rows.toLocaleString("zh-CN")} 行 · 截至 {dataset.anchor ?? "—"}
+    <div className="mx-auto flex w-full max-w-[860px] flex-col gap-4">
+      <header className="flex flex-wrap items-center gap-3 rounded-[14px] border border-line bg-surface/85 px-3.5 py-2.5 backdrop-blur">
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[13.5px] font-semibold text-ink">{dataset.name}</p>
+          <p className="truncate text-[11px] text-faint">
+            {dataset.subtitle ? `${dataset.subtitle} · ` : ""}
+            {dataset.rows.toLocaleString("zh-CN")} 行 · 截至 {dataset.anchor ?? "—"}
+          </p>
+          {dataset.id.startsWith("up_") && dataset.columns.length ? (
+            <p
+              className="mt-0.5 truncate text-[11px] text-faint"
+              title={dataset.columns.map((column) => column.label || column.name).join(" · ")}
+            >
+              字段：
+              {dataset.columns
+                .slice(-3)
+                .map((column) => column.label || column.name)
+                .join(" · ")}
             </p>
-          </div>
-          <Button onClick={() => setInfoOpen(true)} aria-label="打开数据集信息与推荐问题">
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {dataset.id.startsWith("up_") ? (
+            <Button
+              variant="ghost"
+              onClick={() => setUpdateDataset(dataset)}
+              aria-label={`更新数据：${dataset.name}`}
+              className="min-h-9 px-2.5 text-[12px]"
+            >
+              更新数据
+            </Button>
+          ) : null}
+          <Button
+            variant="ghost"
+            onClick={() => setInfoOpen(true)}
+            aria-label="打开数据集信息与推荐问题"
+            className="min-h-9 px-2.5 text-[12px]"
+          >
             <SlidersHorizontal aria-hidden className="h-3.5 w-3.5" />
-            数据集与问题
+            数据集与推荐问题
+          </Button>
+          <Button
+            variant="ghost"
+            onClick={switchDataset}
+            aria-label="切换数据集"
+            className="min-h-9 px-2.5 text-[12px]"
+          >
+            <RefreshCw aria-hidden className="h-3.5 w-3.5" />
+            切换
           </Button>
         </div>
-        {turns.length === 0 ? (
-          <Card>
-            <EmptyState
-              icon={<MessageSquare aria-hidden className="h-5 w-5" />}
-              title={`数据已就绪：${dataset.rows.toLocaleString("zh-CN")} 行`}
-              description={
-                <>
-                  点左侧推荐问题冷启动，或直接用日常话提问，例如「
-                  {dataset.questions[0]?.text ?? "各维度对比"}」。
-                </>
-              }
+      </header>
+
+      {turns.length === 0 ? (
+        <section className="rounded-[18px] border border-line bg-surface/70 px-5 py-10 text-center">
+          <span className="mx-auto grid h-11 w-11 place-items-center rounded-[14px] bg-surface-muted text-muted">
+            <MessageSquare aria-hidden className="h-5 w-5" />
+          </span>
+          <h1 className="mt-4 text-[20px] font-semibold tracking-[-0.03em] text-ink">
+            数据已就绪：{dataset.rows.toLocaleString("zh-CN")} 行
+          </h1>
+          <p className="mx-auto mt-1.5 max-w-[540px] text-[13px] leading-relaxed text-muted">
+            从下面的问题开始，或直接在下方用日常话提问。
+          </p>
+          <div className="mx-auto mt-5 max-w-[680px]">
+            <QuestionChips
+              questions={dataset.questions}
+              disabled={busy}
+              onAsk={(question) => void ask(question.text, question.spec)}
             />
-          </Card>
-        ) : null}
+          </div>
+        </section>
+      ) : null}
 
-        {turns.map((turn) => (
-          <ChatTurn
-            key={turn.id}
-            turn={turn}
-            onAsk={(text) => void ask(text)}
-            onOpenSql={(item) => item.chart && setDrawer({ payload: item.chart })}
-            onOpenStep={(item, stepId) =>
-              item.chart && setDrawer({ payload: item.chart, stepId })
-            }
-            onPin={(item, stepId) => void pin(item, stepId)}
-            onFeedback={(item, value) => void feedback(item, value)}
-            onClarify={(item, option) =>
-              void ask(`${item.question}（口径：${option.label}）`, option.spec)
-            }
-            onLoad={(item) => void loadHistory(item)}
-          />
-        ))}
-
-        <div ref={bottomRef} />
-
-        <Composer
-          value={input}
-          busy={busy}
-          disabled={uploading}
-          onChange={setInput}
-          onSubmit={() => void ask(input)}
-          onStop={() => abortRef.current?.abort()}
+      {turns.map((turn) => (
+        <ChatTurn
+          key={turn.id}
+          turn={turn}
+          onAsk={(text) => void ask(text)}
+          onOpenSql={(item) => item.chart && setDrawer({ payload: item.chart })}
+          onOpenStep={(item, stepId) =>
+            item.chart && setDrawer({ payload: item.chart, stepId })
+          }
+          onPin={(item, stepId) => void pin(item, stepId)}
+          onFeedback={(item, value) => void feedback(item, value)}
+          onClarify={(item, option) =>
+            void ask(`${item.question}（口径：${option.label}）`, option.spec)
+          }
+          onLoad={(item) => void loadHistory(item)}
         />
+      ))}
 
-        <p className="pl-1 text-[11.5px] text-faint">
-          Enter 发送 · Shift+Enter 换行 · 数据截至 {dataset.anchor ?? "—"}（相对时间以此为锚点）
-        </p>
-      </section>
+      {turns.length > 0 ? (
+        <section
+          aria-label="继续提问"
+          className="rounded-[14px] border border-line bg-surface px-3 py-2.5"
+        >
+          <p className="mb-1.5 text-[11px] font-medium tracking-[0.06em] text-faint uppercase">
+            试试这样问
+          </p>
+          <QuestionChips
+            questions={dataset.questions}
+            disabled={busy}
+            onAsk={(question) => void ask(question.text, question.spec)}
+          />
+        </section>
+      ) : null}
+
+      <div ref={bottomRef} />
+
+      <Composer
+        value={input}
+        busy={busy}
+        disabled={uploading}
+        onChange={setInput}
+        onSubmit={() => void ask(input)}
+        onStop={() => abortRef.current?.abort()}
+      />
+
+      <p className="pl-1 text-[11px] text-faint">
+        Enter 发送 · Shift+Enter 换行 · 数据截至 {dataset.anchor ?? "—"}（相对时间以此为锚点）
+      </p>
 
       {drawer ? (
         <SqlDrawer
@@ -696,6 +743,20 @@ export default function WorkbenchPage() {
           <section>
             <h3 className="mb-1.5 text-[12px] font-semibold text-muted">字段概览</h3>
             <ProfilePanel dataset={dataset} highlightField={highlightField} />
+          </section>
+          <section>
+            <h3 className="mb-2 text-[12px] font-semibold text-muted">数据体检</h3>
+            <InspectionPanel
+              datasetId={dataset.id}
+              onAsk={(question, spec) => {
+                setInfoOpen(false);
+                void ask(question, spec);
+              }}
+              onShowProfile={(field) => {
+                setHighlightField(field);
+                setToast(`字段 ${field} 已在字段概览中高亮`);
+              }}
+            />
           </section>
           <div className="flex flex-wrap gap-2">
             <Button

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Download, FileText, Pin, RotateCw, Trash2 } from "lucide-react";
+import { Download, Pin, RotateCw, Trash2 } from "lucide-react";
 import type { ChartCapture } from "@/components/charts/echart";
 import { triggerBlobDownload } from "@/features/workbench/export";
 import { Badge } from "@/components/ui/badge";
@@ -33,8 +33,67 @@ import type { BoardCard, ReportJob } from "@/lib/api/types";
 import { relativeTime } from "@/lib/format";
 
 type State = "loading" | "ready" | "failed";
+type ReportMode = "merged" | "per_dataset";
 const MAX_REPORT_CARDS = 20;
 const TERMINAL_REPORT_STATUSES = new Set(["ok", "error", "cancelled", "interrupted"]);
+
+interface DatasetGroup {
+  key: string;
+  label: string;
+  cards: BoardCard[];
+}
+
+function datasetKey(card: BoardCard): string {
+  return card.dataset_id || card.dataset_name || "__unknown__";
+}
+
+function datasetLabel(card: BoardCard): string {
+  return card.dataset_name?.trim() || card.dataset_id || "未标记数据集";
+}
+
+function groupCardsByDataset(cards: BoardCard[]): DatasetGroup[] {
+  const groups = new Map<string, DatasetGroup>();
+  for (const card of cards) {
+    const key = datasetKey(card);
+    const current = groups.get(key);
+    if (current) {
+      current.cards.push(card);
+    } else {
+      groups.set(key, { key, label: datasetLabel(card), cards: [card] });
+    }
+  }
+  return Array.from(groups.values());
+}
+
+function TriStateCheckbox({
+  checked,
+  indeterminate,
+  onChange,
+  label,
+  disabled,
+}: {
+  checked: boolean;
+  indeterminate: boolean;
+  onChange: () => void;
+  label: string;
+  disabled?: boolean;
+}) {
+  const ref = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      disabled={disabled}
+      onChange={onChange}
+      aria-label={label}
+      className="h-4 w-4 rounded border-line accent-primary"
+    />
+  );
+}
 
 function newRequestId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -70,29 +129,53 @@ export default function BoardPage() {
   const [pendingDelete, setPendingDelete] = useState<BoardCard | null>(null);
   const [toast, setToast] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [datasetFilter, setDatasetFilter] = useState("all");
   const [exportingCard, setExportingCard] = useState<string | null>(null);
   const [exportingFull, setExportingFull] = useState<string | null>(null);
   const [weeklyBusy, setWeeklyBusy] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
+  const [reportMode, setReportMode] = useState<ReportMode>("merged");
   const [reportTitle, setReportTitle] = useState("运营数据分析综合报告");
   const [reportSubtitle, setReportSubtitle] = useState("");
   const [reportScenario, setReportScenario] = useState("经营复盘、问题诊断、策略评审");
   const [reportJob, setReportJob] = useState<ReportJob | null>(null);
   const [reportError, setReportError] = useState("");
   const [captureProgress, setCaptureProgress] = useState("");
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchProgress, setBatchProgress] = useState("");
   const [pollNonce, setPollNonce] = useState(0);
   const [pollExhausted, setPollExhausted] = useState(false);
   const captureRefs = useRef<Record<string, ChartCapture | null>>({});
   const downloadedReport = useRef<string | null>(null);
   const pollFailures = useRef(0);
+  const batchActiveRef = useRef(false);
+  const batchCancelledRef = useRef(false);
 
   const validSelectedIds = selectedIds.filter((id) => cards.some((card) => card.card_id === id));
+  const datasetGroups = groupCardsByDataset(cards);
+  const filteredGroup = datasetGroups.find((group) => group.key === datasetFilter);
+  const visibleCards =
+    datasetFilter === "all" || !filteredGroup
+      ? datasetGroups.flatMap((group) => group.cards)
+      : filteredGroup.cards;
+  const orderedSelectedIds = datasetGroups.flatMap((group) => {
+    const ids = new Set(group.cards.map((card) => card.card_id));
+    return validSelectedIds.filter((id) => ids.has(id));
+  });
+  const selectedDatasetGroups = datasetGroups
+    .map((group) => {
+      const ids = new Set(group.cards.map((card) => card.card_id));
+      return { ...group, ids: orderedSelectedIds.filter((id) => ids.has(id)) };
+    })
+    .filter((group) => group.ids.length > 0);
   const selectionKey = validSelectedIds.join(",");
-  const selectableCount = Math.min(cards.length, MAX_REPORT_CARDS);
-  const allSelected = selectableCount > 0 && validSelectedIds.length === selectableCount;
+  const allSelected =
+    visibleCards.length > 0 &&
+    visibleCards.every((card) => validSelectedIds.includes(card.card_id));
   const reportActive =
-    reportJob !== null &&
-    (reportJob.status === "queued" || reportJob.status === "running");
+    batchBusy ||
+    (reportJob !== null &&
+      (reportJob.status === "queued" || reportJob.status === "running"));
 
   const toggleSelect = (cardId: string) => {
     if (reportActive) return;
@@ -107,7 +190,35 @@ export default function BoardPage() {
   };
 
   const toggleSelectAll = () => {
-    setSelectedIds(allSelected ? [] : cards.slice(0, MAX_REPORT_CARDS).map((card) => card.card_id));
+    if (reportActive) return;
+    const visibleIds = visibleCards.map((card) => card.card_id);
+    if (allSelected) {
+      setSelectedIds((current) => current.filter((id) => !visibleIds.includes(id)));
+      return;
+    }
+    const missing = visibleIds.filter((id) => !validSelectedIds.includes(id));
+    const room = MAX_REPORT_CARDS - validSelectedIds.length;
+    if (missing.length > room) {
+      setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
+      return;
+    }
+    setSelectedIds((current) => [...current, ...missing]);
+  };
+
+  const toggleDatasetSelection = (group: DatasetGroup) => {
+    if (reportActive) return;
+    const groupIds = group.cards.map((card) => card.card_id);
+    const allInGroupSelected = groupIds.every((id) => validSelectedIds.includes(id));
+    if (allInGroupSelected) {
+      setSelectedIds((current) => current.filter((id) => !groupIds.includes(id)));
+      return;
+    }
+    const missing = groupIds.filter((id) => !validSelectedIds.includes(id));
+    if (validSelectedIds.length + missing.length > MAX_REPORT_CARDS) {
+      setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
+      return;
+    }
+    setSelectedIds((current) => [...current, ...missing]);
   };
 
   const exportSingleCard = async (card: BoardCard) => {
@@ -137,58 +248,136 @@ export default function BoardPage() {
     }
   };
 
-  const generateReport = async (idsOverride?: string[], titleOverride?: string) => {
-    const targetIds = idsOverride ?? validSelectedIds;
-    if (targetIds.length === 0 || reportActive) return;
-    if (targetIds.length > MAX_REPORT_CARDS) {
-      setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
-      return;
+  const submitReportJob = async (targetIds: string[], titleOverride?: string): Promise<ReportJob> => {
+    if (targetIds.length === 0) {
+      throw new Error("没有可纳入报告的看板");
     }
+    if (targetIds.length > MAX_REPORT_CARDS) {
+      throw new Error(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
+    }
+    const images: Record<string, string> = {};
+    for (let index = 0; index < targetIds.length; index += 1) {
+      const cardId = targetIds[index];
+      setCaptureProgress(`正在截取图表 ${index + 1}/${targetIds.length}`);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const png = captureRefs.current[cardId]?.() ?? null;
+      if (png) {
+        const resized = (await downscalePng(png)) ?? png;
+        // The backend rejects >2MB decoded PNG; skip the figure instead of
+        // failing the whole report.
+        if (resized.length <= 2_600_000) images[cardId] = resized;
+      }
+    }
+    setCaptureProgress("正在提交报告任务");
+    const health = await getHealth();
+    const imageKeys: Record<string, string> = {};
+    let imageDraftId: string | undefined;
+    if (health.upload_mode === "presigned" && Object.keys(images).length > 0) {
+      setCaptureProgress("正在上传报告图表");
+      const targets = await presignReportImages(Object.keys(images));
+      imageDraftId = targets.draft_id;
+      for (const target of targets.images) {
+        const source = images[target.card_id];
+        if (!source) continue;
+        const blob = await (await fetch(source)).blob();
+        await putToPresigned(target.url, blob, target.headers);
+        imageKeys[target.card_id] = target.key;
+      }
+    }
+    return createReportJob({
+      card_ids: targetIds,
+      title: titleOverride || reportTitle.trim() || "运营数据分析综合报告",
+      subtitle: reportSubtitle.trim() || undefined,
+      scenario: reportScenario.trim() || undefined,
+      ...(health.upload_mode === "presigned"
+        ? { image_keys: imageKeys, image_draft_id: imageDraftId }
+        : { images }),
+      client_request_id: newRequestId(),
+    });
+  };
+
+  const waitForReportJob = async (initial: ReportJob): Promise<ReportJob> => {
+    let current = initial;
+    while (!TERMINAL_REPORT_STATUSES.has(current.status)) {
+      if (batchCancelledRef.current) return current;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      current = await getReportJob(current.report_id);
+      setReportJob(current);
+    }
+    return current;
+  };
+
+  const generatePerDatasetReports = async (titleOverride?: string) => {
+    if (reportActive || selectedDatasetGroups.length === 0) return;
+    batchActiveRef.current = true;
+    batchCancelledRef.current = false;
+    setBatchBusy(true);
     setReportError("");
     setReportJob(null);
     setPollExhausted(false);
     pollFailures.current = 0;
     downloadedReport.current = null;
     try {
-      const images: Record<string, string> = {};
-      for (let index = 0; index < targetIds.length; index += 1) {
-        const cardId = targetIds[index];
-        setCaptureProgress(`正在截取图表 ${index + 1}/${targetIds.length}`);
-        await new Promise((resolve) => requestAnimationFrame(resolve));
-        const png = captureRefs.current[cardId]?.() ?? null;
-        if (png) {
-          const resized = (await downscalePng(png)) ?? png;
-          // The backend rejects >2MB decoded PNG; skip the figure instead of
-          // failing the whole report.
-          if (resized.length <= 2_600_000) images[cardId] = resized;
+      for (let index = 0; index < selectedDatasetGroups.length; index += 1) {
+        if (batchCancelledRef.current) break;
+        const group = selectedDatasetGroups[index];
+        setBatchProgress(
+          `正在生成数据集报告 ${index + 1}/${selectedDatasetGroups.length}：${group.label}`,
+        );
+        const baseTitle = titleOverride || reportTitle.trim() || "运营数据分析综合报告";
+        const job = await submitReportJob(
+          group.ids,
+          `${baseTitle} · ${group.label}`.slice(0, 100),
+        );
+        setReportJob(job);
+        if (batchCancelledRef.current) {
+          try {
+            await cancelReportJob(job.report_id);
+          } catch {
+            // The batch is already cancelled; cleanup is best effort.
+          }
+          break;
         }
-      }
-      setCaptureProgress("正在提交报告任务");
-      const health = await getHealth();
-      const imageKeys: Record<string, string> = {};
-      let imageDraftId: string | undefined;
-      if (health.upload_mode === "presigned" && Object.keys(images).length > 0) {
-        setCaptureProgress("正在上传报告图表");
-        const targets = await presignReportImages(Object.keys(images));
-        imageDraftId = targets.draft_id;
-        for (const target of targets.images) {
-          const source = images[target.card_id];
-          if (!source) continue;
-          const blob = await (await fetch(source)).blob();
-          await putToPresigned(target.url, blob, target.headers);
-          imageKeys[target.card_id] = target.key;
+        const completed = await waitForReportJob(job);
+        if (batchCancelledRef.current || completed.status === "cancelled") break;
+        if (completed.status !== "ok") {
+          throw new Error(completed.error || "报告生成失败");
         }
+        downloadedReport.current = completed.report_id;
+        await downloadReport(completed);
       }
-      const job = await createReportJob({
-        card_ids: targetIds,
-        title: titleOverride || reportTitle.trim() || "运营数据分析综合报告",
-        subtitle: reportSubtitle.trim() || undefined,
-        scenario: reportScenario.trim() || undefined,
-        ...(health.upload_mode === "presigned"
-          ? { image_keys: imageKeys, image_draft_id: imageDraftId }
-          : { images }),
-        client_request_id: newRequestId(),
-      });
+      if (!batchCancelledRef.current) {
+        setToast(`已生成 ${selectedDatasetGroups.length} 份数据集报告`);
+      }
+    } catch (error) {
+      setReportError(normalizeError(error).userMessage);
+    } finally {
+      batchActiveRef.current = false;
+      setBatchBusy(false);
+      setBatchProgress("");
+      setCaptureProgress("");
+    }
+  };
+
+  const generateReport = async (idsOverride?: string[], titleOverride?: string) => {
+    if (reportActive) return;
+    setReportError("");
+    setPollExhausted(false);
+    pollFailures.current = 0;
+    downloadedReport.current = null;
+    if (reportMode === "per_dataset") {
+      await generatePerDatasetReports(titleOverride);
+      return;
+    }
+    const targetIds = idsOverride ?? orderedSelectedIds;
+    if (targetIds.length === 0) return;
+    if (targetIds.length > MAX_REPORT_CARDS) {
+      setToast(`综合报告最多选择 ${MAX_REPORT_CARDS} 张看板`);
+      return;
+    }
+    setReportJob(null);
+    try {
+      const job = await submitReportJob(targetIds, titleOverride);
       setReportJob(job);
       setToast(`报告任务已提交（${targetIds.length} 张看板）`);
     } catch (error) {
@@ -198,9 +387,11 @@ export default function BoardPage() {
     }
   };
 
-  const refreshAllAndGenerateWeekly = async () => {
+  const refreshAndConfigureWeekly = async () => {
     if (reportActive || weeklyBusy) return;
-    const targetIds = (validSelectedIds.length ? validSelectedIds : cards.slice(0, MAX_REPORT_CARDS).map((card) => card.card_id));
+    const targetIds = (validSelectedIds.length
+      ? orderedSelectedIds
+      : cards.slice(0, MAX_REPORT_CARDS).map((card) => card.card_id));
     if (!targetIds.length) return;
     setWeeklyBusy(true);
     try {
@@ -224,12 +415,11 @@ export default function BoardPage() {
         }),
       );
       if (!validSelectedIds.length) setSelectedIds(targetIds);
+      setReportMode("merged");
+      setReportTitle("本周运营周报");
+      setReportJob(null);
+      setReportError("");
       setReportOpen(true);
-      // Let refreshed charts mount and register their capture callbacks before
-      // taking report screenshots.
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      await generateReport(targetIds, "本周运营周报");
     } catch (error) {
       setToast(`刷新失败：${normalizeError(error).userMessage}`);
     } finally {
@@ -251,6 +441,7 @@ export default function BoardPage() {
   };
 
   const cancelReport = async () => {
+    if (batchActiveRef.current) batchCancelledRef.current = true;
     if (!reportJob) return;
     try {
       const job = await cancelReportJob(reportJob.report_id);
@@ -262,6 +453,7 @@ export default function BoardPage() {
   };
 
   useEffect(() => {
+    if (batchActiveRef.current) return;
     if (!reportJob || TERMINAL_REPORT_STATUSES.has(reportJob.status)) return;
     let cancelled = false;
     const delay = Math.min(1200 * 2 ** Math.min(pollFailures.current, 2), 5000);
@@ -301,6 +493,7 @@ export default function BoardPage() {
   };
 
   useEffect(() => {
+    if (batchActiveRef.current) return;
     if (
       reportJob?.status !== "ok" ||
       !reportJob.download_url ||
@@ -417,10 +610,12 @@ export default function BoardPage() {
 
   return (
     <div>
-      <header className="mb-4 flex flex-wrap items-center gap-2.5">
+      <header className="mb-5 flex flex-wrap items-end gap-3">
         <div className="flex flex-wrap items-baseline gap-2.5">
-          <h1 className="text-xl font-bold tracking-tight">分析看板</h1>
-          <p className="text-[12.5px] text-muted">{cards.length} 张卡片 · 固定的是口径，可随时重算</p>
+          <h1 className="text-[22px] font-semibold tracking-[-0.03em]">分析看板</h1>
+          <p className="text-[12.5px] text-muted">
+            {cards.length} 张卡片 · {datasetGroups.length} 个数据集 · 固定的是口径，可随时重算
+          </p>
         </div>
         {cards.length > 0 ? (
           <div className="ml-auto flex flex-wrap items-center gap-2">
@@ -428,25 +623,12 @@ export default function BoardPage() {
               {allSelected ? "取消全选" : `全选（最多 ${MAX_REPORT_CARDS}）`}
             </Button>
             <Button
-              onClick={() => void refreshAllAndGenerateWeekly()}
+              variant="primary"
+              onClick={() => void refreshAndConfigureWeekly()}
               disabled={reportActive || weeklyBusy}
             >
               <RotateCw aria-hidden className="h-3.5 w-3.5" />
-              {weeklyBusy ? "刷新并生成中…" : "全部刷新并生成本周周报"}
-            </Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                if (!reportActive) {
-                  setReportJob(null);
-                  setReportError("");
-                }
-                setReportOpen(true);
-              }}
-              disabled={validSelectedIds.length === 0}
-            >
-              <FileText aria-hidden className="h-3.5 w-3.5" />
-              生成综合报告（{validSelectedIds.length}）
+              {weeklyBusy ? "刷新中…" : "刷新并配置本周周报"}
             </Button>
           </div>
         ) : null}
@@ -461,94 +643,132 @@ export default function BoardPage() {
           />
         </Card>
       ) : (
-        <div className="grid gap-4 xl:grid-cols-2">
-          {cards.map((card) => {
-            const selected = validSelectedIds.includes(card.card_id);
-            const selectedOrder = selected ? validSelectedIds.indexOf(card.card_id) + 1 : null;
-            return (
-              <Card
-                key={card.card_id}
-                className={`overflow-hidden transition-colors ${selected ? "ring-2 ring-primary/60" : ""}`}
+        <div>
+          <div
+            role="group"
+            aria-label="按数据集筛选"
+            className="mb-4 flex flex-wrap items-center gap-1.5"
+          >
+            <button
+              type="button"
+              aria-pressed={datasetFilter === "all"}
+              onClick={() => setDatasetFilter("all")}
+              className={`inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors ${
+                datasetFilter === "all"
+                  ? "border-primary-border bg-primary-soft text-primary"
+                  : "border-line bg-surface text-ink-soft hover:bg-surface-muted"
+              }`}
+            >
+              全部
+              <span className="text-[11px] opacity-70">{cards.length}</span>
+            </button>
+            {datasetGroups.map((group) => (
+              <button
+                key={group.key}
+                type="button"
+                aria-pressed={datasetFilter === group.key}
+                onClick={() => setDatasetFilter(group.key)}
+                className={`inline-flex min-h-9 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors ${
+                  datasetFilter === group.key
+                    ? "border-primary-border bg-primary-soft text-primary"
+                    : "border-line bg-surface text-ink-soft hover:bg-surface-muted"
+                }`}
               >
-                <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
-                  <label className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center -ml-2 md:min-h-8 md:min-w-8 md:-ml-1">
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      disabled={reportActive}
-                      onChange={() => toggleSelect(card.card_id)}
-                      aria-label={`选择看板「${card.title}」纳入综合报告`}
-                      className="h-4 w-4 rounded border-line accent-primary"
-                    />
-                  </label>
-                  <h2 className="text-[14px] font-semibold">{card.title}</h2>
-                  {selectedOrder !== null ? (
-                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
-                      第 {selectedOrder} 节
+                {group.label}
+                <span className="text-[11px] opacity-70">{group.cards.length}</span>
+              </button>
+            ))}
+          </div>
+          <div className="grid gap-4 xl:grid-cols-2">
+            {visibleCards.map((card) => {
+              const selected = validSelectedIds.includes(card.card_id);
+              const orderedIndex = orderedSelectedIds.indexOf(card.card_id);
+              const selectedOrder = selected && orderedIndex >= 0 ? orderedIndex + 1 : null;
+              return (
+                <Card
+                  key={card.card_id}
+                  className={`overflow-hidden transition-colors ${selected ? "ring-2 ring-primary/60" : ""}`}
+                >
+                  <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+                    <label className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center -ml-2 md:min-h-8 md:min-w-8 md:-ml-1">
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        disabled={reportActive}
+                        onChange={() => toggleSelect(card.card_id)}
+                        aria-label={`选择看板「${card.title}」纳入综合报告`}
+                        className="h-4 w-4 rounded border-line accent-primary"
+                      />
+                    </label>
+                    <h2 className="text-[14px] font-semibold">{card.title}</h2>
+                    {selectedOrder !== null ? (
+                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                        第 {selectedOrder} 节
+                      </span>
+                    ) : null}
+                    <span className="ml-auto text-[11.5px] text-faint">
+                      {datasetLabel(card)} · {relativeTime(card.created_at)}
                     </span>
-                  ) : null}
-                  <span className="ml-auto text-[11.5px] text-faint">
-                    {card.dataset_name ?? card.dataset_id} · {relativeTime(card.created_at)}
-                  </span>
-                </div>
-                <div className="px-4 py-3">
-                  {card.chart && card.result ? (
-                    <ChartCard
-                      chart={card.chart}
-                      columns={card.result.columns}
-                      rows={card.result.rows}
-                      hideTitle={card.chart.title === card.title}
-                      onCaptureReady={(capture) => {
-                        captureRefs.current[card.card_id] = capture;
-                      }}
-                    />
-                  ) : (
-                    <p className="py-8 text-center text-sm text-muted">缺少数据快照，请点「按最新口径重算」。</p>
-                  )}
-                  {card.insight ? <InsightBlock insight={card.insight} compact /> : null}
-                </div>
-                <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
-                  <Button onClick={() => void refresh(card)} disabled={busy === card.card_id}>
-                    <RotateCw aria-hidden className="h-3.5 w-3.5" />
-                    {busy === card.card_id ? "重算中…" : "按最新口径重算"}
-                  </Button>
-                  <Button
-                    onClick={() => void exportSingleCard(card)}
-                    disabled={exportingCard === card.card_id}
-                  >
-                    <Download aria-hidden className="h-3.5 w-3.5" />
-                    {exportingCard === card.card_id ? "导出中…" : "导出简报"}
-                  </Button>
-                  <Button
-                    onClick={() => void exportFullCard(card, "csv")}
-                    disabled={exportingFull !== null}
-                    aria-label={`导出完整结果 CSV ${card.title}`}
-                  >
-                    {exportingFull === `${card.card_id}:csv` ? "导出中…" : "完整 CSV"}
-                  </Button>
-                  <Button
-                    onClick={() => void exportFullCard(card, "xlsx")}
-                    disabled={exportingFull !== null}
-                    aria-label={`导出完整结果 Excel ${card.title}`}
-                  >
-                    {exportingFull === `${card.card_id}:xlsx` ? "导出中…" : "完整 Excel"}
-                  </Button>
-                  <span className="flex-1" />
-                  <Button variant="danger" onClick={() => setPendingDelete(card)}>
-                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                    删除
-                  </Button>
-                </div>
-              </Card>
-            );
-          })}
+                  </div>
+                  <div className="px-4 py-3">
+                    {card.chart && card.result ? (
+                      <ChartCard
+                        chart={card.chart}
+                        columns={card.result.columns}
+                        rows={card.result.rows}
+                        hideTitle={card.chart.title === card.title}
+                        onCaptureReady={(capture) => {
+                          captureRefs.current[card.card_id] = capture;
+                        }}
+                      />
+                    ) : (
+                      <p className="py-8 text-center text-sm text-muted">缺少数据快照，请点「按最新口径重算」。</p>
+                    )}
+                    {card.insight ? <InsightBlock insight={card.insight} compact /> : null}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 border-t border-line bg-surface-muted px-4 py-2.5">
+                    <Button onClick={() => void refresh(card)} disabled={busy === card.card_id}>
+                      <RotateCw aria-hidden className="h-3.5 w-3.5" />
+                      {busy === card.card_id ? "重算中…" : "按最新口径重算"}
+                    </Button>
+                    <Button
+                      onClick={() => void exportSingleCard(card)}
+                      disabled={exportingCard === card.card_id}
+                    >
+                      <Download aria-hidden className="h-3.5 w-3.5" />
+                      {exportingCard === card.card_id ? "导出中…" : "导出简报"}
+                    </Button>
+                    <Button
+                      onClick={() => void exportFullCard(card, "csv")}
+                      disabled={exportingFull !== null}
+                      aria-label={`导出完整结果 CSV ${card.title}`}
+                    >
+                      {exportingFull === `${card.card_id}:csv` ? "导出中…" : "完整 CSV"}
+                    </Button>
+                    <Button
+                      onClick={() => void exportFullCard(card, "xlsx")}
+                      disabled={exportingFull !== null}
+                      aria-label={`导出完整结果 Excel ${card.title}`}
+                    >
+                      {exportingFull === `${card.card_id}:xlsx` ? "导出中…" : "完整 Excel"}
+                    </Button>
+                    <span className="flex-1" />
+                    <Button variant="danger" onClick={() => setPendingDelete(card)}>
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      删除
+                    </Button>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
         </div>
       )}
 
       <Dialog
         open={reportOpen}
         onClose={() => setReportOpen(false)}
-        title="生成综合数据分析报告"
+        title="配置本周周报"
         footer={
           <>
             {reportActive ? (
@@ -556,32 +776,116 @@ export default function BoardPage() {
             ) : (
               <Button onClick={() => setReportOpen(false)}>关闭</Button>
             )}
-            {reportJob?.status === "ok" ? (
+            {reportJob?.status === "ok" && reportMode === "merged" ? (
               <Button onClick={() => void downloadReport(reportJob)}>下载报告</Button>
             ) : null}
             <Button
               variant="primary"
               onClick={() => void generateReport()}
-              disabled={
-                validSelectedIds.length === 0 ||
-                reportActive
-              }
+              disabled={validSelectedIds.length === 0 || reportActive}
             >
               {reportActive
                 ? "报告生成中…"
                 : reportJob?.status === "ok"
-                  ? "重新生成并下载"
-                  : "生成并下载报告"}
+                  ? reportMode === "merged"
+                    ? "重新生成综合报告"
+                    : "重新按数据集生成综合报告"
+                  : reportMode === "per_dataset"
+                    ? `生成综合报告（按数据集 ${selectedDatasetGroups.length} 份）`
+                    : "生成综合报告"}
             </Button>
           </>
         }
       >
         <div className="space-y-4 text-sm">
           <p className="text-xs text-muted">
-            已按勾选顺序纳入 {validSelectedIds.length} 张看板卡片及其图表，生成自包含 HTML
-            综合报告（支持浏览器直接打印为 PDF）。最多 {MAX_REPORT_CARDS} 张。
+            已按数据集分组纳入 {validSelectedIds.length} 张看板卡片及其图表。
+            {reportMode === "per_dataset"
+              ? `将按数据集生成 ${selectedDatasetGroups.length} 份独立 HTML 报告并逐个下载。`
+              : "生成一份自包含 HTML 报告，报告内按数据集分章节（支持浏览器直接打印为 PDF）。"}
+            最多 {MAX_REPORT_CARDS} 张。
           </p>
+          <fieldset className="space-y-1.5">
+            <legend className="mb-1 text-xs font-semibold text-ink-soft">导出方式</legend>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-3 py-2 transition-colors hover:bg-surface-muted">
+              <input
+                type="radio"
+                name="report-mode"
+                checked={reportMode === "merged"}
+                disabled={reportActive}
+                onChange={() => {
+                  setReportMode("merged");
+                  if (!reportActive) {
+                    setReportJob(null);
+                    setReportError("");
+                  }
+                }}
+                className="mt-0.5 accent-primary"
+              />
+              <span>
+                <span className="block font-medium text-ink">合并报告</span>
+                <span className="block text-[11.5px] text-muted">一份报告，按数据集分章节输出。</span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line px-3 py-2 transition-colors hover:bg-surface-muted">
+              <input
+                type="radio"
+                name="report-mode"
+                checked={reportMode === "per_dataset"}
+                disabled={reportActive}
+                onChange={() => {
+                  setReportMode("per_dataset");
+                  if (!reportActive) {
+                    setReportJob(null);
+                    setReportError("");
+                  }
+                }}
+                className="mt-0.5 accent-primary"
+              />
+              <span>
+                <span className="block font-medium text-ink">按数据集分别导出</span>
+                <span className="block text-[11.5px] text-muted">
+                  每个数据集单独生成一份周报文件，逐个下载。
+                </span>
+              </span>
+            </label>
+          </fieldset>
+          <div>
+            <p className="mb-1.5 text-xs font-semibold text-ink-soft">数据集范围</p>
+            <div className="space-y-1 rounded-lg border border-line bg-surface px-2 py-1.5">
+              {datasetGroups.map((group) => {
+                const groupSelectedCount = group.cards.filter((card) =>
+                  validSelectedIds.includes(card.card_id),
+                ).length;
+                const allSelected = groupSelectedCount === group.cards.length;
+                const partial =
+                  groupSelectedCount > 0 && groupSelectedCount < group.cards.length;
+                return (
+                  <label
+                    key={group.key}
+                    className="flex min-h-9 cursor-pointer items-center gap-2 rounded-md px-1.5 text-[12.5px] hover:bg-surface-muted"
+                  >
+                    <TriStateCheckbox
+                      checked={allSelected}
+                      indeterminate={partial}
+                      disabled={reportActive}
+                      onChange={() => toggleDatasetSelection(group)}
+                      label={`报告包含数据集「${group.label}」的全部卡片`}
+                    />
+                    <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                    <span className="shrink-0 text-[11px] text-faint">
+                      {groupSelectedCount}/{group.cards.length}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <p className="mt-1 text-[11px] text-faint">
+              勾选数据集会同步看板卡片勾选；未勾选的数据集不进入本次报告。
+            </p>
+          </div>
           <div role="status" aria-live="polite" aria-busy={reportActive} className="rounded-lg border border-line bg-surface-muted px-3 py-2 text-xs">
+            {batchProgress ? <p className="text-muted">{batchProgress}</p> : null}
             {captureProgress ? <p className="text-muted">{captureProgress}</p> : null}
             {reportJob ? (
               <p className="font-medium text-ink-soft">
@@ -649,14 +953,19 @@ export default function BoardPage() {
               className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink outline-none focus:border-primary"
             />
           </div>
-          <div>
-            <p className="mb-1.5 text-xs font-semibold text-ink-soft">纳入顺序</p>
-            <ol className="list-decimal space-y-1 pl-5 text-xs text-muted">
-              {validSelectedIds.map((id) => {
-                const matched = cards.find((item) => item.card_id === id);
-                return <li key={id}>{matched?.title ?? id}</li>;
-              })}
-            </ol>
+          <div className="space-y-3">
+            <p className="text-xs font-semibold text-ink-soft">纳入顺序（按数据集分组）</p>
+            {selectedDatasetGroups.map((group) => (
+              <div key={group.key}>
+                <p className="mb-1 text-[12px] font-medium text-ink-soft">{group.label}</p>
+                <ol className="list-decimal space-y-1 pl-5 text-xs text-muted">
+                  {group.ids.map((id) => {
+                    const matched = cards.find((item) => item.card_id === id);
+                    return <li key={id}>{matched?.title ?? id}</li>;
+                  })}
+                </ol>
+              </div>
+            ))}
           </div>
         </div>
       </Dialog>

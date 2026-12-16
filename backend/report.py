@@ -176,6 +176,21 @@ def _render_kpi_grid(card: dict[str, Any]) -> str:
     return f'<div class="kpi-grid">{"".join(items)}</div>'
 
 
+def _group_cards_by_dataset(
+    cards: list[dict[str, Any]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Keep the first-seen dataset order while grouping chapters by data source."""
+    labels: dict[str, str] = {}
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for card in cards:
+        key = str(card.get("dataset_id") or card.get("dataset_name") or "__unknown__")
+        if key not in buckets:
+            buckets[key] = []
+            labels[key] = str(card.get("dataset_name") or card.get("dataset_id") or "未标记数据集")
+        buckets[key].append(card)
+    return [(labels[key], buckets[key]) for key in buckets]
+
+
 def _extract_overview_metrics(cards: list[dict[str, Any]]) -> list[tuple[str, str, str, str]]:
     """Build rows for section '2.1 核心指标总览' from the selected cards."""
     rows_out: list[tuple[str, str, str, str]] = []
@@ -452,9 +467,18 @@ def render_board_report_html(
     period_text = periods[0] if len(set(periods)) == 1 and periods else f"基于 {len(cards)} 项分析看板最新口径"
 
     narratives = {item.card_id: item.narrative for item in synthesis.card_narratives}
+    card_groups = _group_cards_by_dataset(cards)
+    ordered_cards: list[tuple[str | None, dict[str, Any]]] = []
+    previous_dataset = None
+    for dataset_heading, dataset_cards in card_groups:
+        for card in dataset_cards:
+            ordered_cards.append(
+                (dataset_heading if dataset_heading != previous_dataset else None, card)
+            )
+            previous_dataset = dataset_heading
 
     # Section 2.1: Overview metrics table
-    overview_rows = _extract_overview_metrics(cards)
+    overview_rows = _extract_overview_metrics([card for _, card in ordered_cards])
     overview_table_html = ""
     if overview_rows:
         trs = "".join(
@@ -474,7 +498,12 @@ def render_board_report_html(
     topic_blocks: list[str] = []
     appendix_blocks: list[str] = []
 
-    for card in cards:
+    for dataset_heading, card in ordered_cards:
+        if dataset_heading:
+            topic_blocks.append(
+                f'<div class="dataset-divider"><span>数据集</span>'
+                f"<strong>{_esc(dataset_heading)}</strong></div>"
+            )
         card_id = str(card.get("card_id", ""))
         card_title = str(card.get("title") or "专题分析")
         chart = card.get("chart") or {}
@@ -661,6 +690,25 @@ def render_board_report_html(
     }}
     .chapter {{
       margin-bottom: 30px;
+    }}
+    .dataset-divider {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 34px 0 6px;
+      padding: 10px 0;
+      border-top: 2px solid #dbe4f3;
+      break-after: avoid;
+    }}
+    .dataset-divider span {{
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      color: #64748b;
+      text-transform: uppercase;
+    }}
+    .dataset-divider strong {{
+      font-size: 15px;
+      color: #0f172a;
     }}
     h2 {{
       margin: 28px 0 14px;

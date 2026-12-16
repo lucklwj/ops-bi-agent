@@ -123,7 +123,7 @@ export function SqlDrawer({
             {(spec.assumptions ?? []).map((assumption, index) => (
               <span
                 key={`assumption-${index}`}
-                className="rounded-full border border-[#fde68a] bg-warning-soft px-2 py-0.5 text-[11.5px] text-warning"
+                className="rounded-full border border-warning-border bg-warning-soft px-2 py-0.5 text-[11.5px] text-warning"
               >
                 说明 · {assumption}
               </span>
@@ -133,7 +133,7 @@ export function SqlDrawer({
 
         <section>
           <h3 className="mb-1.5 text-[12px] text-muted">只读 SQL（与实际执行完全一致）</h3>
-          <pre className="overflow-auto rounded-xl bg-[#0f172a] px-4 py-3 font-mono text-[12px] leading-7 whitespace-pre-wrap break-words text-slate-200">
+          <pre className="overflow-auto rounded-xl bg-ink px-4 py-3 font-mono text-[12px] leading-7 whitespace-pre-wrap break-words text-slate-200">
             {sql}
           </pre>
         </section>
