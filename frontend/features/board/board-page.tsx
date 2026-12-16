@@ -166,9 +166,11 @@ export default function BoardPage() {
       setCaptureProgress("正在提交报告任务");
       const health = await getHealth();
       const imageKeys: Record<string, string> = {};
+      let imageDraftId: string | undefined;
       if (health.upload_mode === "presigned" && Object.keys(images).length > 0) {
         setCaptureProgress("正在上传报告图表");
         const targets = await presignReportImages(Object.keys(images));
+        imageDraftId = targets.draft_id;
         for (const target of targets.images) {
           const source = images[target.card_id];
           if (!source) continue;
@@ -182,7 +184,9 @@ export default function BoardPage() {
         title: titleOverride || reportTitle.trim() || "运营数据分析综合报告",
         subtitle: reportSubtitle.trim() || undefined,
         scenario: reportScenario.trim() || undefined,
-        ...(health.upload_mode === "presigned" ? { image_keys: imageKeys } : { images }),
+        ...(health.upload_mode === "presigned"
+          ? { image_keys: imageKeys, image_draft_id: imageDraftId }
+          : { images }),
         client_request_id: newRequestId(),
       });
       setReportJob(job);

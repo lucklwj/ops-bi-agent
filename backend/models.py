@@ -153,7 +153,10 @@ class FilterSpec(BaseModel):
             key = value.strip().lower()
             if key in {"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "like", "not_null", "is_null"}:
                 return key
-            return OP_ALIASES.get(key, "eq")
+            alias = OP_ALIASES.get(key)
+            if alias is None:
+                raise ValueError(f"未知过滤操作符：{value!r}")
+            return alias
         return value
 
     @field_validator("field", mode="before")
@@ -214,7 +217,10 @@ class QuerySpec(BaseModel):
                 "cohort", "funnel", "pareto", "period_compare",
             }:
                 return key
-            return INTENT_ALIASES.get(key, "kpi")
+            alias = INTENT_ALIASES.get(key)
+            if alias is None:
+                raise ValueError(f"未知查询意图：{value!r}")
+            return alias
         return value
 
     @field_validator("sort", mode="before")
@@ -224,7 +230,10 @@ class QuerySpec(BaseModel):
             key = value.strip().lower()
             if key in {"metric_desc", "metric_asc", "dim"}:
                 return key
-            return SORT_ALIASES.get(key, "metric_desc")
+            alias = SORT_ALIASES.get(key)
+            if alias is None:
+                raise ValueError(f"未知排序方式：{value!r}")
+            return alias
         return value
 
     @field_validator("chart", mode="before")
@@ -236,8 +245,11 @@ class QuerySpec(BaseModel):
             key = value.strip().lower()
             if key in {"line", "bar", "pie", "kpi", "table", "funnel", "heatmap", "pareto"}:
                 return key
-            return CHART_ALIASES.get(key)
-        return None
+            alias = CHART_ALIASES.get(key)
+            if alias is None:
+                raise ValueError(f"未知图表类型：{value!r}")
+            return alias
+        return value
 
     @field_validator("limit", mode="before")
     @classmethod
@@ -448,6 +460,8 @@ class DatasetMeta(BaseModel):
     subtitle: str = ""
     table: str
     views: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    source_aliases: dict[str, str] = Field(default_factory=dict)
+    source_roles: dict[str, Any] = Field(default_factory=dict)
     rows: int = 0
     anchor: date | None = None
     capabilities: dict[str, Any] = Field(default_factory=dict)

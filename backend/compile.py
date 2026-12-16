@@ -49,10 +49,32 @@ def _allowed_fields(meta: DatasetMeta, source: str) -> set[str]:
     return set(view.get("columns", []))
 
 
+def _canonical_source(meta: DatasetMeta, source: str) -> str:
+    if source in {meta.table, *meta.views}:
+        return source
+    return meta.source_aliases.get(str(source).strip().lower(), source)
+
+
+def _role_sources(meta: DatasetMeta, role: str) -> set[str]:
+    value = meta.source_roles.get(role)
+    if isinstance(value, str) and value:
+        return {value}
+    if isinstance(value, (list, tuple, set)):
+        return {str(item) for item in value if item}
+    return set()
+
+
+def _is_cohort_view(meta: DatasetMeta, source: str) -> bool:
+    return source in _role_sources(meta, "cohort_view") and bool(
+        meta.capabilities.get("cohort", False)
+    )
+
+
 def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRef]) -> QuerySpec:
     """Validate a spec against the dataset and fill in derived fields (time, source)."""
     resolved = spec.model_copy(deep=True)
     resolved.dataset_id = meta.id
+    resolved.source = _canonical_source(meta, resolved.source)
 
     if meta.anchor is None:
         raise SpecError("数据集尚未准备完成，无法执行查询", "DATASET_NOT_READY")
@@ -68,7 +90,7 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
                 raise SpecError("漏斗需要 entity_field、time_field 和 step_field", "ANALYSIS_FIELDS_MISSING")
             if len([step for step in analysis.steps if str(step).strip()]) < 2:
                 raise SpecError("漏斗至少需要两个步骤", "ANALYSIS_STEPS_REQUIRED")
-        elif not (resolved.source == "cohort_retention" and meta.capabilities.get("cohort", False)):
+        elif not _is_cohort_view(meta, resolved.source):
             if not analysis.entity_field or not analysis.time_field:
                 raise SpecError("留存需要 entity_field 和 time_field", "ANALYSIS_FIELDS_MISSING")
         if resolved.source not in {meta.table, *meta.views}:
@@ -111,16 +133,9 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
 
     # Tolerate the planner naming the table loosely ("orders" for order_items).
     if resolved.source not in {meta.table, *meta.views}:
-        if resolved.source.strip().lower() in {
-            "order",
-            "orders",
-            "order_item",
-            "order_items",
-            "sales",
-            "transactions",
-            "retail",
-        }:
-            resolved.source = meta.table
+        alias = meta.source_aliases.get(resolved.source.strip().lower())
+        if alias:
+            resolved.source = alias
 
     where_sets = {tuple(sorted(metric.required_where)) for metric in refs}
     if len(where_sets) > 1:
@@ -137,9 +152,15 @@ def resolve_spec(spec: QuerySpec, meta: DatasetMeta, metrics: dict[str, MetricRe
         if flt.field not in allowed:
             raise SpecError(f"过滤字段 {flt.field} 不在 {resolved.source} 中", "FIELD_UNKNOWN")
 
-    if not meta.capabilities.get("rfm", False) and resolved.source in {"customer_rfm", "customer_segments"}:
+    if (
+        not meta.capabilities.get("rfm", False)
+        and resolved.source in _role_sources(meta, "rfm_views")
+    ):
         raise SpecError("当前数据集没有 RFM 分层能力", "CAPABILITY_MISSING")
-    if resolved.source == "category_spend" and not meta.capabilities.get("category", False):
+    if (
+        resolved.source in _role_sources(meta, "category_source")
+        and not meta.capabilities.get("category", False)
+    ):
         raise SpecError("当前数据集没有品类字段，不能做品类分析", "CAPABILITY_MISSING")
 
     if resolved.intent in {"breakdown", "segment", "compare"} and not resolved.dimensions:
@@ -245,7 +266,7 @@ def _where_parts(spec: QuerySpec, metrics: list[MetricRef], meta: DatasetMeta) -
     for flt in spec.filters:
         parts.append(_filter_sql(flt))
     if spec.time and spec.time.range:
-        if spec.source == "cohort_retention":
+        if _is_cohort_view(meta, spec.source):
             field = "cohort_month"
         else:
             field = spec.time.field or meta.time_field
@@ -262,6 +283,11 @@ def _where_parts(spec: QuerySpec, metrics: list[MetricRef], meta: DatasetMeta) -
                 "TIME_FIELD_UNAVAILABLE",
             )
     return parts
+
+
+def _bounded_branch(sql: str, limit: int) -> str:
+    """Wrap one top-level UNION branch so SQLGuard can bound each result."""
+    return f"(\nSELECT * FROM (\n{sql}\n) AS _branch\nLIMIT {max(1, limit)}\n)"
 
 
 def _aggregate_block(
@@ -303,7 +329,7 @@ def _compile_cohort(resolved: QuerySpec, meta: DatasetMeta, limit: int) -> Compi
     grain = analysis.cohort_grain
     periods = analysis.cohort_periods
     allowed = _allowed_fields(meta, resolved.source)
-    if resolved.source == "cohort_retention" and meta.capabilities.get("cohort", False):
+    if _is_cohort_view(meta, resolved.source):
         retention_cols = []
         for index in range(1, periods + 1):
             source_col = f"retained_m{index}"
@@ -321,7 +347,7 @@ def _compile_cohort(resolved: QuerySpec, meta: DatasetMeta, limit: int) -> Compi
         sql = (
             'SELECT "cohort_month" AS "cohort", "cohort_size", '
             + ", ".join(retention_cols)
-            + ' FROM "cohort_retention"'
+            + f' FROM {_quote(resolved.source)}'
         )
         if where:
             sql += "\nWHERE " + "\n  AND ".join(where)
@@ -638,15 +664,26 @@ def compile_spec(
                 + "\n),\n"
                 + f"ranked_groups AS (SELECT {dims_sql} FROM this_period "
                 + f"ORDER BY {rank_order} LIMIT {limit})\n"
-                + f"SELECT * FROM this_period t WHERE EXISTS "
-                + f"(SELECT 1 FROM ranked_groups r WHERE {join})\n"
-                + "UNION ALL\n"
-                + f"SELECT * FROM previous_period t WHERE EXISTS "
-                + f"(SELECT 1 FROM ranked_groups r WHERE {join})\n"
-                + f'ORDER BY {dims_sql}, "period"\nLIMIT {limit * 2}'
+                + _bounded_branch(
+                    f"SELECT * FROM this_period t WHERE EXISTS "
+                    f"(SELECT 1 FROM ranked_groups r WHERE {join})",
+                    limit,
+                )
+                + "\nUNION ALL\n"
+                + _bounded_branch(
+                    f"SELECT * FROM previous_period t WHERE EXISTS "
+                    f"(SELECT 1 FROM ranked_groups r WHERE {join})",
+                    limit,
+                )
+                + f'\nORDER BY {dims_sql}, "period"\nLIMIT {limit * 2}'
             )
         else:
-            sql = f"{first}\nUNION ALL\n{second}\nORDER BY \"period\"\nLIMIT {limit * 2}"
+            sql = (
+                f"{_bounded_branch(first, limit * 2)}"
+                "\nUNION ALL\n"
+                f"{_bounded_branch(second, limit * 2)}"
+                f'\nORDER BY "period"\nLIMIT {limit * 2}'
+            )
         return CompiledQuery(
             sql=sql,
             columns=resolved.dimensions + ["period"] + resolved.metrics,

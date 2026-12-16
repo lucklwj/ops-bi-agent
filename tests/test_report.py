@@ -10,6 +10,7 @@ import time
 import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -401,6 +402,61 @@ def test_render_card_brief_vs_board_report_html() -> None:
     assert "图 1" in report_html
     assert png in report_html
     assert "<details" in report_html
+
+
+def test_report_image_keys_are_bound_to_issued_draft(monkeypatch):
+    class FakeStorage:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+
+        def presign_put(self, key: str, *, content_type: str, expires_in: int = 900) -> str:
+            return f"https://tos.fake/{key}"
+
+        def download_file(self, key: str, local_path) -> None:
+            Path(local_path).write_bytes(self.objects[key])
+
+        def delete(self, key: str) -> None:
+            self.objects.pop(key, None)
+
+    storage = FakeStorage()
+    monkeypatch.setattr(api_module, "storage_enabled", lambda settings: True)
+    monkeypatch.setattr(api_module, "get_storage", lambda: storage)
+    monkeypatch.setattr(api_module, "submit_report_job", lambda *_args, **_kwargs: None)
+    card_id = STORE.add_card(_sample_cards()[0])
+    client = TestClient(app)
+    try:
+        draft = client.post("/api/boards/reports/images/presign", json={"card_ids": [card_id]})
+        assert draft.status_code == 200, draft.text
+        draft_id = draft.json()["draft_id"]
+        key = draft.json()["images"][0]["key"]
+        raw = base64.b64decode(_make_png_data_url().split(",", 1)[1])
+        storage.objects[key] = raw
+
+        rejected = client.post(
+            "/api/boards/reports",
+            json={
+                "card_ids": [card_id],
+                "image_draft_id": draft_id,
+                "image_keys": {card_id: "report-images/local/other/other.png"},
+            },
+        )
+        assert rejected.status_code == 403
+        assert key in storage.objects
+
+        accepted = client.post(
+            "/api/boards/reports",
+            json={
+                "card_ids": [card_id],
+                "image_draft_id": draft_id,
+                "image_keys": {card_id: key},
+            },
+        )
+        assert accepted.status_code == 202, accepted.text
+        assert key not in storage.objects
+        assert STORE.get_report_image_draft(draft_id, "local") is None
+    finally:
+        STORE.delete_card(card_id)
+        STORE.execute("DELETE FROM reports WHERE card_ids LIKE ?", (f'%"{card_id}"%',))
 
 
 def _wait_report(client: TestClient, report_id: str, timeout: float = 10.0) -> dict:

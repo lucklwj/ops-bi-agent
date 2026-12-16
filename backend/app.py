@@ -51,7 +51,12 @@ async def lifespan(_: FastAPI):
     state = get_state()
     backup = start_backup()
     ready = [meta.id for meta in state.registry.list() if meta.ready]
-    LOG.info("datasets ready: %s | llm=%s", ", ".join(ready) or "none", state.llm_fallback_reason or type(state.llm).__name__)
+    LOG.info(
+        "datasets ready: %s | llm=%s",
+        ", ".join(ready) or "none",
+        state.llm_fallback_reason
+        or getattr(state.llm, "name", type(state.llm).__name__),
+    )
     try:
         yield
     finally:

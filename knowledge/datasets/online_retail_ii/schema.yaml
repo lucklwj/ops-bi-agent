@@ -18,6 +18,17 @@ capabilities:
   category: false
   rfm: true
   cohort: true
+source_aliases:
+  order: order_items
+  orders: order_items
+  order_item: order_items
+  order_items: order_items
+  sales: order_items
+  transactions: order_items
+  retail: order_items
+source_roles:
+  rfm_views: [customer_rfm, customer_segments]
+  cohort_view: cohort_retention
 views:
   customer_rfm:
     row_grain: 一行一个客户（RFM 五等分）

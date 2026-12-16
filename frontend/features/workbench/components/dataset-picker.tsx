@@ -30,6 +30,10 @@ export function DatasetPicker({
   onUpload,
   onUpdate,
   pending,
+  uploadsTotal = 0,
+  uploadsHasMore = false,
+  uploadsLoading = false,
+  onLoadMore,
 }: {
   datasets: Dataset[];
   mode: LlmMode | null;
@@ -41,6 +45,10 @@ export function DatasetPicker({
   onUpload: (files: File[]) => void;
   onUpdate?: (dataset: Dataset) => void;
   pending?: ReactNode;
+  uploadsTotal?: number;
+  uploadsHasMore?: boolean;
+  uploadsLoading?: boolean;
+  onLoadMore?: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -141,6 +149,17 @@ export function DatasetPicker({
               </div>
             </Fragment>
           ))}
+
+          {uploadsHasMore && onLoadMore ? (
+            <div className="col-span-full flex flex-wrap items-center justify-center gap-3 border-t border-line pt-4">
+              <span className="text-[12px] text-faint">
+                已加载 {datasets.filter((dataset) => dataset.id.startsWith("up_")).length} / {uploadsTotal} 个上传数据集
+              </span>
+              <Button onClick={onLoadMore} disabled={uploadsLoading || busy}>
+                {uploadsLoading ? "正在加载…" : "加载更多上传"}
+              </Button>
+            </div>
+          ) : null}
 
           <label
             htmlFor="csv-upload"

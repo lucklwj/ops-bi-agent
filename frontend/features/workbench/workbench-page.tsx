@@ -64,8 +64,10 @@ import {
 
 type SessionState = "idle" | "loading" | "ready" | "missing" | "failed";
 
-async function loadDatasetsData() {
-  return getDatasets();
+const UPLOAD_PAGE_SIZE = 24;
+
+async function loadDatasetsData(uploadOffset = 0) {
+  return getDatasets({ uploadLimit: UPLOAD_PAGE_SIZE, uploadOffset });
 }
 
 export default function WorkbenchPage() {
@@ -77,6 +79,10 @@ export default function WorkbenchPage() {
   const [mode, setMode] = useState<LlmMode | null>(null);
   const [datasetsLoading, setDatasetsLoading] = useState(true);
   const [datasetsError, setDatasetsError] = useState("");
+  const [uploadsTotal, setUploadsTotal] = useState(0);
+  const [uploadsHasMore, setUploadsHasMore] = useState(false);
+  const [uploadsLoading, setUploadsLoading] = useState(false);
+  const [uploadsOffset, setUploadsOffset] = useState(0);
 
   const [session, setSession] = useState<SessionPayload | null>(null);
   const [sessionState, setSessionState] = useState<SessionState>("idle");
@@ -106,15 +112,35 @@ export default function WorkbenchPage() {
     setDatasetsLoading(true);
     setDatasetsError("");
     try {
-      const payload = await loadDatasetsData();
+      const payload = await loadDatasetsData(0);
       setDatasets(payload.datasets);
       setMode(payload.mode);
+      setUploadsTotal(payload.uploads_total);
+      setUploadsHasMore(payload.uploads_has_more);
+      setUploadsOffset(payload.uploads_offset + payload.uploads_limit);
     } catch (error) {
       setDatasetsError(normalizeError(error).userMessage);
     } finally {
       setDatasetsLoading(false);
     }
   }, []);
+
+  const loadMoreUploads = useCallback(async () => {
+    if (uploadsLoading || !uploadsHasMore) return;
+    setUploadsLoading(true);
+    setDatasetsError("");
+    try {
+      const payload = await loadDatasetsData(uploadsOffset);
+      setDatasets((current) => [...current, ...payload.datasets.filter((item) => item.id.startsWith("up_"))]);
+      setUploadsTotal(payload.uploads_total);
+      setUploadsHasMore(payload.uploads_has_more);
+      setUploadsOffset(payload.uploads_offset + payload.uploads_limit);
+    } catch (error) {
+      setDatasetsError(normalizeError(error).userMessage);
+    } finally {
+      setUploadsLoading(false);
+    }
+  }, [uploadsHasMore, uploadsLoading, uploadsOffset]);
 
   const loadPendingProjects = useCallback(async () => {
     try {
@@ -441,6 +467,10 @@ export default function WorkbenchPage() {
           onSelect={(dataset) => void startDataset(dataset)}
           onUpload={(files) => void handleUploadFiles(files)}
           onUpdate={(dataset) => setUpdateDataset(dataset)}
+          uploadsTotal={uploadsTotal}
+          uploadsHasMore={uploadsHasMore}
+          uploadsLoading={uploadsLoading}
+          onLoadMore={() => void loadMoreUploads()}
           pending={
             <PendingProjects
               projects={pendingProjects}

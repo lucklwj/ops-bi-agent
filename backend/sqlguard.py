@@ -1,7 +1,12 @@
 """Read-only SQL guard: fail closed on anything that is not one SELECT.
 
-Defence in depth. The compiler only emits SELECTs, but a guard that runs before
-every execution means a future code path cannot quietly bypass the rules.
+The compiler only emits SELECTs, but the guard runs before every execution so a
+future code path cannot quietly bypass table/function restrictions.  Every
+top-level result branch (including each UNION/INTERSECT/EXCEPT branch) must
+carry a LIMIT.  CTE and intermediate subquery SELECTs are deliberately exempt:
+truncating them would change aggregation semantics; they remain protected by
+the table allowlist, blocked functions, read-only DuckDB connection, timeout
+and result-row budget.
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ FORBIDDEN_NODES = (
     exp.Drop,
     exp.Alter,
     exp.Command,
+    exp.Pragma,
     exp.Set,
     exp.CurrentDate,
     exp.CurrentTimestamp,
@@ -112,8 +118,18 @@ def guard_sql(sql: str, allowed_tables: set[str]) -> GuardResult:
     if blocked:
         return _deny("FUNCTION_BLOCKED", f"函数被禁用：{', '.join(sorted(blocked))}")
 
-    if statement.args.get("limit") is None:
-        return _deny("MISSING_LIMIT", "查询必须带 LIMIT")
+    def result_branches(node):
+        while isinstance(node, exp.Subquery):
+            node = node.this
+        if isinstance(node, (exp.Union, exp.Intersect, exp.Except)):
+            yield from result_branches(node.this)
+            yield from result_branches(node.expression)
+            return
+        yield node
+
+    for branch in result_branches(statement):
+        if not isinstance(branch, exp.Select) or branch.args.get("limit") is None:
+            return _deny("MISSING_LIMIT", "查询结果分支必须带 LIMIT")
 
     return GuardResult(ok=True, tables=tables, functions=functions)
 

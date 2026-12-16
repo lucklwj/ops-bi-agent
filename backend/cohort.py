@@ -15,10 +15,17 @@ COHORT_RE = re.compile(r"首购|新客|新客户|cohort|留存|回来购买|回�
 COHORT_MONTHS = 12
 
 
+def _cohort_view(meta: DatasetMeta) -> str | None:
+    value = meta.source_roles.get("cohort_view")
+    if isinstance(value, str) and value in meta.views:
+        return value
+    return None
+
+
 def should_cohort(question: str, meta: DatasetMeta) -> bool:
     if not meta.capabilities.get("cohort", False):
         return False
-    if "cohort_retention" not in meta.views:
+    if _cohort_view(meta) is None:
         return False
     return bool(COHORT_RE.search(question or ""))
 
@@ -29,11 +36,12 @@ def cohort_metrics(metrics: dict[str, MetricRef]) -> list[str]:
 
 
 def cohort_spec(meta: DatasetMeta, metrics: dict[str, MetricRef]) -> QuerySpec | None:
-    if "cohort_retention" not in meta.views or not meta.capabilities.get("cohort", False):
+    source = _cohort_view(meta)
+    if source is None or not meta.capabilities.get("cohort", False):
         return None
     return QuerySpec(
         dataset_id=meta.id,
-        source="cohort_retention",
+        source=source,
         intent="cohort",
         metrics=[],
         analysis={"kind": "cohort", "cohort_periods": COHORT_MONTHS},

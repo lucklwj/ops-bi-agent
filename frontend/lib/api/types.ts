@@ -334,6 +334,10 @@ export interface DatasetUpdate {
 export interface DatasetListPayload {
   mode: LlmMode;
   datasets: Dataset[];
+  uploads_total: number;
+  uploads_offset: number;
+  uploads_limit: number;
+  uploads_has_more: boolean;
 }
 
 export interface SessionPayload {
@@ -507,6 +511,7 @@ export interface BoardReportRequest {
   scenario?: string;
   images?: Record<string, string>;
   image_keys?: Record<string, string>;
+  image_draft_id?: string;
   client_request_id?: string;
 }
 

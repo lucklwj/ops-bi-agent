@@ -35,9 +35,9 @@ cases:
         2,2026-01-02,cart,0
         3,2026-01-01,visit,0
     reference_sql: |
-      SELECT 1 AS step_order, 'visit' AS step, 3 AS entities
-      UNION ALL SELECT 2, 'cart', 2
-      UNION ALL SELECT 3, 'pay', 1
+      (SELECT 1 AS step_order, 'visit' AS step, 3 AS entities LIMIT 10)
+      UNION ALL (SELECT 2, 'cart', 2 LIMIT 10)
+      UNION ALL (SELECT 3, 'pay', 1 LIMIT 10)
       LIMIT 10
 
   - id: upload_negative_memory_bad_example

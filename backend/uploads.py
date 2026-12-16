@@ -576,13 +576,18 @@ def _archive_upload(
             for path in folder.rglob("*"):
                 if not path.is_file():
                     continue
+                relative = path.relative_to(folder)
+                # Dataset-update uploads/staging are transient.  They must never
+                # be included in the canonical dataset archive.
+                if "_updates" in relative.parts:
+                    continue
                 # Multi-file projects keep raw sources as independent TOS
                 # objects; avoid duplicating them in the project archive.
                 if exclude_sources and path.name.startswith("source."):
                     continue
                 if exclude_raw and path.name.startswith("raw."):
                     continue
-                bundle.write(path, path.relative_to(folder))
+                bundle.write(path, relative)
         get_storage().upload_file(archive, key, content_type="application/zip")
 
 
@@ -605,6 +610,34 @@ def _restore_upload(upload_id: str, owner_id: str) -> Path | None:
                     raise UploadError("上传归档包含非法路径")
             bundle.extractall(folder)
     return folder
+
+
+def register_local_uploads(owner_id: str = "local", *, apply: bool = True) -> int:
+    """Backfill the uploads index from legacy local folders; never used per request."""
+    from .store import STORE
+
+    added = 0
+    for upload_id in local_upload_ids(owner_id):
+        if STORE.get_upload(upload_id, owner_id) is not None:
+            continue
+        try:
+            loaded = load_upload(upload_id, owner_id)
+        except Exception:  # noqa: BLE001 - skip corrupt legacy folders
+            continue
+        if loaded is None:
+            continue
+        if apply:
+            STORE.register_upload(
+                upload_id,
+                owner_id,
+                loaded["meta"].name,
+                "",
+                status="ok",
+                dataset_id=upload_id,
+                kind="single",
+            )
+        added += 1
+    return added
 
 
 def local_upload_ids(owner_id: str = "local") -> list[str]:

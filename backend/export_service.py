@@ -20,6 +20,35 @@ from .models import DatasetMeta, MetricRef, QuerySpec
 from .sqlguard import allowed_tables_for, guard_sql
 
 LOG = logging.getLogger("bi.export")
+EXPORT_TMP_TTL_SECONDS = 24 * 60 * 60
+
+
+def _export_root() -> Path:
+    root = SETTINGS.data_dir / "tmp" / "exports"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def cleanup_export_temps(max_age_seconds: int = EXPORT_TMP_TTL_SECONDS) -> int:
+    """Remove export temp dirs left behind by disconnected downloads."""
+    now = time.time()
+    removed = 0
+    roots = [SETTINGS.data_dir, SETTINGS.data_dir / "tmp" / "exports"]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.glob("export-*"):
+            if not path.is_dir():
+                continue
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                continue
+            if age < max_age_seconds:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 class ExportError(ValueError):
@@ -87,7 +116,7 @@ def export_spec(
         raise ExportError(guard.reason, guard.code, 409)
 
     labels_map = _labels(meta, labels)
-    temp_dir = Path(tempfile.mkdtemp(prefix="export-", dir=SETTINGS.data_dir))
+    temp_dir = Path(tempfile.mkdtemp(prefix="export-", dir=_export_root()))
     suffix = ".csv" if fmt == "csv" else ".xlsx"
     path = temp_dir / f"{_safe_filename(base_name)}{suffix}"
     rows_written = 0

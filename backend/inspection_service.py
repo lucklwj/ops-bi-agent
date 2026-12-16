@@ -12,9 +12,11 @@ from .inspection import inspect_dataset
 from .locks import dataset_lock
 from .models import DatasetMeta, MetricRef
 from .store import STORE
+from .task_tracker import TaskTracker
 
 LOG = logging.getLogger("bi.inspection")
 INSPECTION_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inspection")
+INSPECTION_TASKS = TaskTracker()
 _LOCK = threading.Lock()
 _ACTIVE: set[tuple[str, str]] = set()
 
@@ -63,8 +65,12 @@ def schedule_inspection(
             with _LOCK:
                 _ACTIVE.discard(key)
 
+    def tracked_run() -> None:
+        with INSPECTION_TASKS.track("inspection"):
+            run()
+
     try:
-        INSPECTION_EXECUTOR.submit(run)
+        INSPECTION_EXECUTOR.submit(tracked_run)
     except Exception:
         with _LOCK:
             _ACTIVE.discard(key)

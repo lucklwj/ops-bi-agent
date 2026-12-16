@@ -327,12 +327,9 @@ def test_v7_turns_table_migrates_without_losing_rows(tmp_path):
     assert row["question"] == "旧问题"
     assert row["status"] == "ok"
     assert row["clarification"] is None
-    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 12
-    assert (tmp_path / "old.sqlite3.pre-v8.bak").exists()
-    assert (tmp_path / "old.sqlite3.pre-v9.bak").exists()
-    assert (tmp_path / "old.sqlite3.pre-v10.bak").exists()
-    assert (tmp_path / "old.sqlite3.pre-v11.bak").exists()
-    assert (tmp_path / "old.sqlite3.pre-v12.bak").exists()
+    assert store.execute("SELECT MAX(version) AS v FROM schema_version")[0]["v"] == 13
+    assert (tmp_path / "old.sqlite3.pre-v13.bak").exists()
+    assert not (tmp_path / "old.sqlite3.pre-v8.bak").exists()
     store.close()
 
 

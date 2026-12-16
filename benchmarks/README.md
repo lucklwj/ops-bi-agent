@@ -68,7 +68,7 @@ Rules for live runs:
 
 ## Latest recorded live run
 
-Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
+Recorded 2026-12-16 (UTC) against `deepseek-flash`, current prompt versions
 `planner v13` / `insight v8` / `report v3` / `router v1`:
 
 | Metric | Result |
@@ -80,12 +80,12 @@ Recorded 2026-12-15 (UTC) against `deepseek-flash`, current prompt versions
 | Capability-gap handling | **100.0%** (2/2) |
 | Clarification accuracy | **100.0%** (5/5) |
 | False clarification / refusal | **0.0% / 0.0%** |
-| Hallucination/grounding violation rate (answerable) | **7.5%** (3/40, dropped-claim proxy) |
-| Latency p50 / p95 | **3,964 / 10,884 ms** |
-| Tokens in / out | 314,238 / 23,970 |
-| Estimated cost | **$0.1230** (~$0.00262/case) |
+| Hallucination/grounding violation rate (answerable) | **10.0%** (4/40, dropped-claim proxy) |
+| Latency p50 / p95 | **4,991 / 9,822 ms** |
+| Tokens in / out | 314,507 / 23,673 |
+| Estimated cost | **$0.1228** (~$0.00261/case) |
 
-Raw artifacts: [`results/2026-12-15-deepseek-flash-v13.json`](results/2026-12-15-deepseek-flash-v13.json)
+Raw artifacts: [`results/2026-12-16-deepseek-flash-v13.json`](results/2026-12-16-deepseek-flash-v13.json)
 and its Markdown companion. The 47-case corpus includes three two-turn
 follow-ups (including reset and omitted-metric follow-up), upload/project
 fixtures, funnel, negative-memory bad-example and Value Linking clarification;

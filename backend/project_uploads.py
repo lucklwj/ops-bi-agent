@@ -23,7 +23,7 @@ from .config import SETTINGS
 from .duck import create_project_database
 from .storage import get_storage, storage_enabled
 from .store import STORE
-from .upload_service import UPLOAD_EXECUTOR
+from .upload_service import submit_upload_job
 from .uploads import (
     UPLOAD_ROOT,
     _archive_upload,
@@ -229,10 +229,18 @@ def complete_project(owner_id: str, project_id: str) -> dict[str, Any]:
             missing.append(file.get("filename"))
     if missing:
         raise ProjectError(f"以下文件尚未上传：{', '.join(str(item) for item in missing)}", "FILES_MISSING", 409)
-    STORE.update_upload(project_id, status="processing", error=None)
-    for file in files:
-        STORE.update_upload_file(file["file_id"], status="processing", error=None)
-    UPLOAD_EXECUTOR.submit(process_project_job, project_id, owner_id)
+    with STORE.transaction():
+        if not STORE.transition_upload(
+            project_id, owner_id, "pending", "processing", error=None
+        ):
+            raise ProjectError("项目状态不允许提交", "NOT_PENDING", 409)
+        for file in files:
+            STORE.update_upload_file(file["file_id"], status="processing", error=None)
+    try:
+        submit_upload_job(process_project_job, project_id, owner_id)
+    except Exception:
+        STORE.update_upload(project_id, status="error", error="任务提交失败")
+        raise
     return {"project_id": project_id, "status": "processing"}
 
 

@@ -33,6 +33,13 @@ class ModelError(RuntimeError):
         self.code = code
 
 
+def _is_auth_error(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) in {401, 403} or type(exc).__name__ in {
+        "AuthenticationError",
+        "PermissionDeniedError",
+    }
+
+
 @dataclass
 class LLMResult:
     data: dict[str, Any]
@@ -826,6 +833,9 @@ class MockLLM:
             items.append(f"按 {spec.dimensions[0]} 看趋势")
         return [item for item in items if item][:2]
 
+    def route_diagnostic(self, *_args, **_kwargs) -> LLMResult:
+        return LLMResult({"step2": False, "reason": "offline"}, model="mock")
+
 
 def _summarize_card_offline(card: dict[str, Any]) -> str:
     """Build a concise deterministic summary for one card, even if insight was cleared on refresh."""
@@ -1017,6 +1027,21 @@ class DeepSeekLLM:
             max_retries=1,
         )
 
+    def probe_auth(self) -> None:
+        """Cheap startup auth probe; only 401/403 means the key is unusable."""
+        models = getattr(self.client, "models", None)
+        lister = getattr(models, "list", None)
+        if not callable(lister):
+            return
+        try:
+            lister(timeout=min(self.settings.llm_probe_timeout_seconds, self.settings.llm_timeout))
+        except Exception as exc:  # noqa: BLE001
+            if _is_auth_error(exc):
+                raise ModelError(f"模型鉴权失败：{exc}", "MODEL_AUTH_FAILED") from exc
+            # A network/5xx/endpoint-shape problem must not permanently force
+            # the offline engine; the first real call can retry/fallback.
+            return
+
     def _chat(self, system: str, user: str, *, json_mode: bool = True) -> LLMResult:
         started = time.time()
         kwargs: dict[str, Any] = {
@@ -1035,11 +1060,15 @@ class DeepSeekLLM:
         try:
             response = self.client.chat.completions.create(**kwargs)
         except Exception as first_error:  # noqa: BLE001
+            if _is_auth_error(first_error):
+                raise ModelError(f"模型鉴权失败：{first_error}", "MODEL_AUTH_FAILED") from first_error
             # A non-DeepSeek OpenAI-compatible endpoint may reject extra_body.
             kwargs.pop("extra_body", None)
             try:
                 response = self.client.chat.completions.create(**kwargs)
-            except Exception:  # noqa: BLE001
+            except Exception as second_error:  # noqa: BLE001
+                if _is_auth_error(second_error):
+                    raise ModelError(f"模型鉴权失败：{second_error}", "MODEL_AUTH_FAILED") from second_error
                 raise ModelError(f"模型调用失败：{first_error}", "MODEL_CALL_FAILED") from first_error
         content = response.choices[0].message.content or ""
         usage = getattr(response, "usage", None)
@@ -1170,7 +1199,7 @@ class DeepSeekLLM:
             metrics,
             result,
             issues,
-            include_rows=SETTINGS.data_egress != "strict" if include_rows is None else include_rows,
+            include_rows=self.settings.data_egress != "strict" if include_rows is None else include_rows,
             analysis_kind=analysis_kind,
             model_summary=model_summary,
         )
@@ -1191,7 +1220,7 @@ class DeepSeekLLM:
         )
 
     def write_diagnostic_insight(self, meta: DatasetMeta, steps: list[dict[str, Any]]) -> LLMResult:
-        include_rows = SETTINGS.data_egress != "strict"
+        include_rows = self.settings.data_egress != "strict"
         payload = {
             "dataset": meta.name,
             "data_anchor": str(meta.anchor),
@@ -1229,6 +1258,51 @@ class DeepSeekLLM:
         )
 
 
+class ResilientLLM:
+    """Use Mock for the current call if a live provider loses authentication."""
+
+    def __init__(self, primary: Any, fallback: Any) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self._fallback_only = False
+        self._fallback_reason: str | None = None
+
+    @property
+    def name(self) -> str:
+        return self.fallback.name if self._fallback_only else self.primary.name
+
+    @property
+    def fallback_reason(self) -> str | None:
+        return self._fallback_reason
+
+    def _dispatch(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        if self._fallback_only:
+            return getattr(self.fallback, method)(*args, **kwargs)
+        try:
+            return getattr(self.primary, method)(*args, **kwargs)
+        except ModelError as exc:
+            if exc.code != "MODEL_AUTH_FAILED":
+                raise
+            self._fallback_only = True
+            self._fallback_reason = "模型鉴权失败，已回退离线规则模式"
+            target = getattr(self.fallback, method, None)
+            if not callable(target):
+                raise
+            return target(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        value = getattr(self.primary, name)
+        if not callable(value):
+            return value
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            return self._dispatch(name, *args, **kwargs)
+
+        return call
+
+
 def build_llm(settings: Settings = SETTINGS):
     if settings.resolved_provider == "mock":
         return MockLLM()
@@ -1236,7 +1310,7 @@ def build_llm(settings: Settings = SETTINGS):
 
 
 def llm_mode_banner(settings: Settings = SETTINGS, fallback_reason: str | None = None) -> dict[str, Any]:
-    mode = settings.resolved_provider
+    mode = "mock" if fallback_reason else settings.resolved_provider
     message = (
         "已连接 DeepSeek，可用自然语言提问"
         if mode == "deepseek"

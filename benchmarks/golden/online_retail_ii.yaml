@@ -176,7 +176,9 @@ cases:
           AND invoice_ts >= TIMESTAMP '2011-11-22 00:00:00'
           AND invoice_ts < TIMESTAMP '2011-12-01 00:00:00'
       )
-      SELECT * FROM current_period UNION ALL SELECT * FROM previous_period
+      (SELECT * FROM current_period LIMIT 4)
+      UNION ALL
+      (SELECT * FROM previous_period LIMIT 4)
       ORDER BY period LIMIT 4
 
   - id: retail_uk_orders_12m

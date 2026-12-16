@@ -12,6 +12,9 @@ data/sessions/
 data/uploads/
 data/trajectories/
 data/reports/
+data/tmp/
+data/export-*/
+data/tmp*/
 data/*.duckdb
 data/*.sqlite3
 data/*.bak

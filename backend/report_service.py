@@ -17,6 +17,7 @@ from .llm import MockLLM
 from .models import ReportSynthesis
 from .report import PNG_PREFIX, render_board_report_html, validate_png_data_url
 from .store import STORE
+from .task_tracker import TaskTracker
 from .validate import strip_ungrounded_report
 
 LOG = logging.getLogger("bi.report")
@@ -24,6 +25,16 @@ LOG = logging.getLogger("bi.report")
 # Two concurrent reports keep the single-user MVP responsive without unbounded
 # model cost; extra submissions stay queued in SQLite.
 REPORT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="report")
+REPORT_TASKS = TaskTracker()
+
+
+def _run_tracked_report(report_id: str, llm: Any) -> None:
+    with REPORT_TASKS.track("report"):
+        process_report_job(report_id, llm)
+
+
+def submit_report_job(report_id: str, llm: Any) -> None:
+    REPORT_EXECUTOR.submit(_run_tracked_report, report_id, llm)
 
 
 def normalize_report_payload(data: Any) -> dict[str, Any]:

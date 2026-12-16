@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ from .project_uploads import (
 )
 from .storage import get_storage, storage_enabled
 from .store import STORE
-from .upload_service import UPLOAD_EXECUTOR
+from .upload_service import submit_upload_job
 from .uploads import (
     UPLOAD_ROOT,
     _archive_upload,
@@ -163,6 +164,11 @@ def update_targets(owner_id: str, dataset_id: str) -> dict[str, Any]:
 
 
 def create_update(owner_id: str, dataset_id: str, files: list[dict[str, Any]]) -> dict[str, Any]:
+    # Initialize process state before creating a pending row; get_state() runs
+    # startup recovery and stale-status cleanup exactly once.
+    from .api import get_state
+
+    get_state()
     record = _dataset_record(owner_id, dataset_id)
     if not files:
         raise ProjectError("至少需要一个更新文件", "NO_FILES", 400)
@@ -316,10 +322,18 @@ def complete_update(owner_id: str, dataset_id: str, update_id: str) -> dict[str,
             missing.append(file.get("filename"))
     if missing:
         raise ProjectError(f"以下文件尚未上传：{', '.join(str(item) for item in missing)}", "FILES_MISSING", 409)
-    STORE.update_dataset_update(update_id, status="processing", error=None)
-    for file in files:
-        STORE.update_dataset_update_file(file["file_id"], status="processing", error=None)
-    UPLOAD_EXECUTOR.submit(process_update_job, dataset_id, update_id, owner_id)
+    with STORE.transaction():
+        if not STORE.transition_dataset_update(
+            update_id, owner_id, "pending", "processing", error=None
+        ):
+            raise ProjectError("更新任务状态不可提交", "NOT_PENDING", 409)
+        for file in files:
+            STORE.update_dataset_update_file(file["file_id"], status="processing", error=None)
+    try:
+        submit_upload_job(process_update_job, dataset_id, update_id, owner_id)
+    except Exception:
+        STORE.update_dataset_update(update_id, status="error", error="任务提交失败")
+        raise
     return {"update_id": update_id, "dataset_id": dataset_id, "status": "processing"}
 
 
@@ -452,6 +466,107 @@ def _evict_sessions(owner_id: str, dataset_id: str) -> None:
         session.duck.close()
 
 
+_RECOVERY_DIR = ".recovery"
+_ACTIVE_UPDATES: set[tuple[str, str]] = set()
+_ACTIVE_UPDATES_LOCK = threading.Lock()
+
+
+def _recovery_manifest_path(staging_root: Path) -> Path:
+    return staging_root / _RECOVERY_DIR / "manifest.json"
+
+
+def _prepare_update_recovery(staging_root: Path, folder: Path, targets: list[Path]) -> None:
+    """Back up every file that will be replaced before the first os.replace."""
+    recovery_root = staging_root / _RECOVERY_DIR
+    shutil.rmtree(recovery_root, ignore_errors=True)
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for target in targets:
+        relative = target.relative_to(folder)
+        key = relative.as_posix()
+        if key in seen:
+            continue
+        seen.add(key)
+        backup_relative = Path(_RECOVERY_DIR) / relative
+        backup = staging_root / backup_relative
+        existed = target.exists()
+        if existed:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, backup)
+        entries.append(
+            {
+                "path": key,
+                "backup": backup_relative.as_posix(),
+                "existed": existed,
+            }
+        )
+    recovery_root.mkdir(parents=True, exist_ok=True)
+    _recovery_manifest_path(staging_root).write_text(
+        json.dumps({"files": entries}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _restore_update_recovery(staging_root: Path, folder: Path) -> bool:
+    """Restore files from a recovery manifest; returns False if no manifest."""
+    manifest_path = _recovery_manifest_path(staging_root)
+    if not manifest_path.exists():
+        return False
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in payload.get("files", []):
+        target = folder / str(entry["path"])
+        if entry.get("existed"):
+            backup = staging_root / str(entry["backup"])
+            if not backup.exists():
+                raise FileNotFoundError(f"recovery backup missing: {backup}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.with_name(target.name + ".restore")
+            shutil.copy2(backup, temp)
+            os.replace(temp, target)
+        else:
+            target.unlink(missing_ok=True)
+    return True
+
+
+def recover_dataset_updates() -> int:
+    """Roll back interrupted updates before stale-status cleanup runs."""
+    recovered = 0
+    for update in STORE.list_incomplete_dataset_updates():
+        dataset_id = str(update.get("dataset_id") or "")
+        update_id = str(update.get("update_id") or "")
+        owner_id = str(update.get("owner_id") or "local")
+        if not dataset_id or not update_id:
+            continue
+        with _ACTIVE_UPDATES_LOCK:
+            if (dataset_id, update_id) in _ACTIVE_UPDATES:
+                continue
+        folder = _folder(dataset_id)
+        staging_root = _update_folder(dataset_id, update_id)
+        reason = "服务重启导致数据更新中断，已回滚未完成文件替换"
+        try:
+            if _restore_update_recovery(staging_root, folder):
+                reason = "服务重启导致数据更新中断，已回滚未完成文件替换"
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("failed to restore interrupted update %s/%s", dataset_id, update_id)
+            reason = f"服务重启后恢复更新失败：{type(exc).__name__}"
+        with STORE.transaction():
+            for file in STORE.list_dataset_update_files(update_id, owner_id):
+                if file.get("status") in {"pending", "processing", "ready"}:
+                    STORE.update_dataset_update_file(
+                        file["file_id"], status="error", error=reason
+                    )
+            STORE.update_dataset_update(update_id, status="error", error=reason)
+            STORE.audit(
+                "",
+                "dataset_update_recovery",
+                f"{dataset_id}:{update_id}:{reason}",
+                owner_id,
+            )
+        shutil.rmtree(staging_root, ignore_errors=True)
+        recovered += 1
+    return recovered
+
+
 def process_update_job(dataset_id: str, update_id: str, owner_id: str) -> None:
     update = STORE.get_dataset_update(update_id, owner_id, dataset_id)
     if update is None or update.get("status") != "processing":
@@ -464,6 +579,8 @@ def process_update_job(dataset_id: str, update_id: str, owner_id: str) -> None:
     folder = _folder(dataset_id)
     kind = str(record.get("kind") or "single")
     staging_root = _update_folder(dataset_id, update_id)
+    with _ACTIVE_UPDATES_LOCK:
+        _ACTIVE_UPDATES.add((dataset_id, update_id))
     staged_parquet: dict[str, Path] = {}
     staged_labels: dict[str, dict[str, str]] = {}
     update_rows: dict[str, int] = {}
@@ -571,6 +688,20 @@ def process_update_job(dataset_id: str, update_id: str, owner_id: str) -> None:
                 raise ProjectError("数据集正在执行数据巡检，请稍后重试", "DATASET_BUSY", 409)
             _evict_sessions(owner_id, dataset_id)
 
+            target_paths: list[Path] = [
+                folder / "session.duckdb",
+                folder / "meta.json",
+            ]
+            if kind == "project":
+                target_files = _target_files(dataset_id, owner_id)
+                for table in staged_parquet:
+                    target_file = target_files[table]
+                    target_paths.append(folder / target_file["file_id"] / "data.parquet")
+                    target_paths.append(folder / target_file["file_id"] / "labels.json")
+            else:
+                target_paths.append(folder / "data.parquet")
+            _prepare_update_recovery(staging_root, folder, target_paths)
+
             if kind == "project":
                 for table, path in staged_parquet.items():
                     target_file = _target_files(dataset_id, owner_id)[table]
@@ -592,54 +723,71 @@ def process_update_job(dataset_id: str, update_id: str, owner_id: str) -> None:
             (_folder(dataset_id) / "meta.json").write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            if kind == "project":
-                for file in files:
-                    target = str(file["target_table"])
-                    upload_file = _target_files(dataset_id, owner_id)[target]
-                    STORE.update_upload_file(
-                        upload_file["file_id"],
-                        filename=file.get("filename"),
-                        object_key=file.get("object_key"),
-                        status="ready",
-                        rows=update_rows.get(target, 0),
-                        error=None,
-                    )
-            else:
-                for file in files:
+            with STORE.transaction():
+                if kind == "project":
+                    for file in files:
+                        target = str(file["target_table"])
+                        upload_file = _target_files(dataset_id, owner_id)[target]
+                        STORE.update_upload_file(
+                            upload_file["file_id"],
+                            filename=file.get("filename"),
+                            object_key=file.get("object_key"),
+                            status="ready",
+                            rows=update_rows.get(target, 0),
+                            error=None,
+                        )
+                else:
                     STORE.update_upload(dataset_id, status="ok", error=None)
-            version = STORE.increment_data_version(dataset_id, owner_id, update_id)
-            STORE.clear_analysis_contexts_for_dataset(owner_id, dataset_id)
-            # The staged sources/DB are no longer needed; removing them also
-            # keeps project archives free of duplicate staging artifacts.
-            shutil.rmtree(staging_root, ignore_errors=True)
+                version = STORE.increment_data_version(dataset_id, owner_id, update_id)
+                STORE.clear_analysis_contexts_for_dataset(owner_id, dataset_id)
+                STORE.update_dataset_update(update_id, status="ok", error=None)
+                STORE.audit(
+                    "",
+                    "dataset_update",
+                    f"{dataset_id}:{update_id}:v{version}:{','.join(staged_parquet)}",
+                    owner_id,
+                )
             if kind == "single":
                 for raw in _folder(dataset_id).glob("raw.*"):
                     try:
                         raw.unlink(missing_ok=True)
                     except OSError:
                         LOG.warning("could not remove superseded raw upload: %s", raw)
-            _archive_upload(
-                dataset_id,
-                _folder(dataset_id),
-                owner_id,
-                exclude_sources=(kind == "project"),
-                exclude_raw=(kind == "single"),
-            )
-            STORE.update_dataset_update(update_id, status="ok", error=None)
-            STORE.audit(
-                "",
-                "dataset_update",
-                f"{dataset_id}:{update_id}:v{version}:{','.join(staged_parquet)}",
-                owner_id,
-            )
+            try:
+                _archive_upload(
+                    dataset_id,
+                    _folder(dataset_id),
+                    owner_id,
+                    exclude_sources=(kind == "project"),
+                    exclude_raw=(kind == "single"),
+                )
+            except Exception as exc:  # noqa: BLE001 - local commit already won
+                LOG.exception("dataset archive failed after update %s/%s", dataset_id, update_id)
+                STORE.audit(
+                    "",
+                    "dataset_update_archive_error",
+                    f"{dataset_id}:{update_id}:{type(exc).__name__}",
+                    owner_id,
+                )
     except Exception as exc:  # noqa: BLE001
         LOG.exception("dataset update failed: %s/%s", dataset_id, update_id)
         reason = _error_text(exc)
+        try:
+            if _restore_update_recovery(staging_root, folder):
+                reason = f"{reason}（已回滚文件替换）"
+        except Exception:  # noqa: BLE001
+            LOG.exception("dataset update rollback failed: %s/%s", dataset_id, update_id)
         for file in STORE.list_dataset_update_files(update_id, owner_id):
             if file.get("status") == "processing":
                 STORE.update_dataset_update_file(file["file_id"], status="error", error=reason)
         STORE.update_dataset_update(update_id, status="error", error=reason)
         STORE.audit("", "dataset_update_error", f"{dataset_id}:{update_id}:{reason}", owner_id)
+    finally:
+        # Staging is never part of the dataset archive and must not outlive a
+        # failed or interrupted update attempt.
+        shutil.rmtree(staging_root, ignore_errors=True)
+        with _ACTIVE_UPDATES_LOCK:
+            _ACTIVE_UPDATES.discard((dataset_id, update_id))
 
 
 def update_payload(owner_id: str, dataset_id: str, update_id: str) -> dict[str, Any]:

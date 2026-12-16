@@ -19,6 +19,7 @@ import time
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -42,13 +43,14 @@ from .dataset_updates import (
     create_update,
     direct_upload_update,
     list_updates,
+    recover_dataset_updates,
     update_payload,
     update_targets,
 )
 from .errors import ApiError
-from .export_service import ExportError, export_spec
+from .export_service import ExportError, cleanup_export_temps, export_spec
 from .inspection_service import schedule_inspection
-from .llm import MockLLM, build_llm, llm_mode_banner
+from .llm import DeepSeekLLM, MockLLM, ModelError, ResilientLLM, build_llm, llm_mode_banner
 from .locks import dataset_lock
 from .metadata import DatasetRegistry
 from .models import DatasetMeta, MetricRef, QuerySpec
@@ -64,7 +66,7 @@ from .project_uploads import (
     suggest_relations,
 )
 from .report import PNG_PREFIX, render_card_brief_html, validate_png_data_url
-from .report_service import REPORT_EXECUTOR, cleanup_old_reports, process_report_job
+from .report_service import cleanup_old_reports, submit_report_job
 from .semantics import (
     SemanticsError,
     list_semantics,
@@ -78,11 +80,10 @@ from .store import STORE
 from .upload_service import presign_upload, submit_upload
 from .uploads import (
     ALLOWED_SUFFIXES,
+    UPLOAD_ROOT,
     UploadError,
     is_upload_id,
     load_upload,
-    local_upload_has_meta,
-    local_upload_ids,
     save_upload_file,
 )
 from .validate import validate_result
@@ -183,6 +184,7 @@ class SessionState:
     metrics: dict[str, MetricRef]
     duck: DuckSession
     kind: str
+    data_version: int = 0
     owner_id: str = "local"
     last_spec: QuerySpec | None = None
     analysis_context: dict[str, Any] = field(default_factory=dict)
@@ -264,6 +266,20 @@ def get_state() -> AppState:
         fallback_reason = None
         try:
             llm = build_llm()
+            if (
+                isinstance(llm, DeepSeekLLM)
+                and SETTINGS.llm_probe_on_startup
+                and SETTINGS.llm_api_key
+            ):
+                try:
+                    llm.probe_auth()
+                except ModelError as exc:
+                    if exc.code != "MODEL_AUTH_FAILED":
+                        raise
+                    fallback_reason = "DeepSeek 鉴权失败，已回退离线规则模式"
+                    llm = MockLLM()
+            if isinstance(llm, DeepSeekLLM):
+                llm = ResilientLLM(llm, MockLLM())
         except Exception as exc:  # noqa: BLE001 - SDK init must never break startup
             llm = MockLLM()
             fallback_reason = f"模型客户端初始化失败（{type(exc).__name__}），已回退离线规则模式"
@@ -280,6 +296,9 @@ def get_state() -> AppState:
         interrupted_reports = STORE.interrupt_stale_reports()
         if interrupted_reports:
             STORE.audit("system", "resume", f"把 {interrupted_reports} 个中断报告标记为 interrupted")
+        recovered_updates = recover_dataset_updates()
+        if recovered_updates:
+            STORE.audit("system", "resume", f"回滚 {recovered_updates} 个中断数据更新")
         interrupted_uploads = STORE.interrupt_stale_uploads()
         if interrupted_uploads:
             STORE.audit("system", "resume", f"把 {interrupted_uploads} 个中断上传标记为 error")
@@ -289,11 +308,18 @@ def get_state() -> AppState:
         removed = cleanup_old_reports()
         if removed:
             STORE.audit("system", "cleanup", f"清理 {removed} 个过期报告目录")
+        expired_drafts = _cleanup_report_image_drafts()
+        if expired_drafts:
+            STORE.audit("system", "cleanup", f"清理 {expired_drafts} 个过期报告图片草稿")
+        stale_exports = cleanup_export_temps()
+        if stale_exports:
+            STORE.audit("system", "cleanup", f"清理 {stale_exports} 个过期导出临时目录")
     return _STATE
 
 
 def _mode(state: AppState) -> dict[str, Any]:
-    return llm_mode_banner(fallback_reason=state.llm_fallback_reason)
+    fallback_reason = state.llm_fallback_reason or getattr(state.llm, "fallback_reason", None)
+    return llm_mode_banner(fallback_reason=fallback_reason)
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +428,13 @@ def _session_dataset_id(session_id: str, owner_id: str) -> str | None:
     return str(row["dataset_id"]) if row else None
 
 
+def _current_data_version(dataset_id: str, owner_id: str) -> int:
+    if not is_upload_id(dataset_id):
+        return 0
+    record = STORE.get_upload(dataset_id, owner_id)
+    return int(record.get("data_version") or 1) if record else 0
+
+
 def _load_session(session_id: str, owner_id: str = "local") -> SessionState | None:
     """Memory first, then rebuild from SQLite so a restart does not lose the conversation."""
     state = get_state()
@@ -422,6 +455,26 @@ def _load_session(session_id: str, owner_id: str = "local") -> SessionState | No
         if session is not None:
             if session.owner_id != owner_id:
                 return None
+            current_version = _current_data_version(session.meta.id, owner_id)
+            if (
+                session.data_version != current_version
+                and not session.active_turn
+            ):
+                try:
+                    meta, metrics, duck_path, kind = _resolve_dataset(
+                        session.meta.id, owner_id
+                    )
+                except HTTPException:
+                    return session
+                old_duck = session.duck
+                session.meta = meta
+                session.metrics = metrics
+                session.duck = DuckSession(duck_path, read_only=True)
+                session.kind = kind
+                session.data_version = current_version
+                session.last_spec = None
+                session.analysis_context = {}
+                old_duck.close()
             state.touch(session)
             return session
         row = STORE.get_session(session_id, owner_id)
@@ -444,6 +497,7 @@ def _load_session(session_id: str, owner_id: str = "local") -> SessionState | No
             metrics=metrics,
             duck=DuckSession(duck_path, read_only=True),
             kind=kind,
+            data_version=_current_data_version(str(row["dataset_id"]), owner_id),
             last_spec=last_spec,
             analysis_context=load_context(row.get("analysis_context")),
         )
@@ -508,39 +562,31 @@ def health() -> dict[str, Any]:
     }
 
 
-def _upload_dataset_cards(owner: str) -> list[dict[str, Any]]:
+def _upload_dataset_cards(owner: str, *, limit: int, offset: int) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     seen: set[str] = set()
-
-    def add(dataset_id: str) -> None:
-        if dataset_id in seen or not is_upload_id(dataset_id):
-            return
-        try:
-            loaded = load_upload(dataset_id, owner)
-        except (UploadError, StorageError) as exc:
-            LOG.warning("skip unavailable upload %s: %s", dataset_id, type(exc).__name__)
-            return
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("skip broken upload %s: %s", dataset_id, type(exc).__name__)
-            return
-        if loaded is None:
-            return
-        seen.add(dataset_id)
-        cards.append(dataset_payload(loaded["meta"], loaded["metrics"]))
-
-    for record in STORE.list_uploads(owner):
-        kind = record.get("kind") or "single"
-        if kind == "project" and not record.get("relations_confirmed"):
-            continue
+    for record in STORE.list_uploads_page(owner, limit=limit, offset=offset):
         dataset_id = str(record.get("dataset_id") or record.get("upload_id") or "")
         if not is_upload_id(dataset_id) or dataset_id in seen:
             continue
-        if local_upload_has_meta(dataset_id, owner):
-            add(dataset_id)
+        seen.add(dataset_id)
+        meta_path = UPLOAD_ROOT / dataset_id / "meta.json"
+        if meta_path.is_file():
+            try:
+                loaded = load_upload(dataset_id, owner)
+            except (UploadError, StorageError) as exc:
+                LOG.warning("skip unavailable upload %s: %s", dataset_id, type(exc).__name__)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("skip broken upload %s: %s", dataset_id, type(exc).__name__)
+                continue
+            if loaded is not None:
+                cards.append(dataset_payload(loaded["meta"], loaded["metrics"]))
             continue
+        # Never restore from TOS on the home-page listing.  Missing local
+        # caches become a lightweight placeholder and restore when opened.
         if not storage_enabled(SETTINGS):
             continue
-        seen.add(dataset_id)
         cards.append(
             {
                 "id": dataset_id,
@@ -565,40 +611,29 @@ def _upload_dataset_cards(owner: str) -> list[dict[str, Any]]:
                 "metrics": [],
             }
         )
-
-    for upload_id in local_upload_ids(owner):
-        if upload_id in seen:
-            continue
-        if STORE.get_upload(upload_id, owner) is None:
-            try:
-                loaded = load_upload(upload_id, owner)
-            except (UploadError, StorageError):
-                continue
-            if loaded is None:
-                continue
-            STORE.register_upload(
-                upload_id,
-                owner,
-                loaded["meta"].name,
-                "",
-                status="ok",
-                dataset_id=upload_id,
-                kind="single",
-            )
-        add(upload_id)
     return cards
 
 
 @ROUTER.get("/datasets", response_model=schemas.DatasetListOut, responses=schemas.ERROR_RESPONSES)
-def list_datasets(http_request: Request) -> dict[str, Any]:
+def list_datasets(
+    http_request: Request,
+    upload_limit: int = Query(default=24, ge=1, le=100),
+    upload_offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
     state = get_state()
     owner = _owner(http_request)
+    uploads_total = STORE.count_uploads(owner)
+    uploads = _upload_dataset_cards(owner, limit=upload_limit, offset=upload_offset)
     return {
         "mode": _mode(state),
         "datasets": [
             *(dataset_payload(meta, state.registry.metrics(meta.id)) for meta in state.registry.list()),
-            *_upload_dataset_cards(owner),
+            *uploads,
         ],
+        "uploads_total": uploads_total,
+        "uploads_offset": upload_offset,
+        "uploads_limit": upload_limit,
+        "uploads_has_more": upload_offset + upload_limit < uploads_total,
     }
 
 
@@ -1413,7 +1448,13 @@ def create_session(request: schemas.CreateSessionRequest, http_request: Request)
         session_id = STORE.add_session(meta.id, meta.name, kind, owner)
         duck = DuckSession(duck_path, read_only=True)
         session = SessionState(
-            session_id=session_id, owner_id=owner, meta=meta, metrics=metrics, duck=duck, kind=kind
+            session_id=session_id,
+            owner_id=owner,
+            meta=meta,
+            metrics=metrics,
+            duck=duck,
+            kind=kind,
+            data_version=_current_data_version(meta.id, owner),
         )
         state.touch(session)
         state.evict()
@@ -2258,6 +2299,25 @@ def _report_out(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cleanup_report_image_drafts() -> int:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    removed = 0
+    for draft in STORE.list_expired_report_image_drafts(now):
+        owner = str(draft.get("owner_id") or "local")
+        draft_id = str(draft.get("draft_id") or "")
+        if storage_enabled(SETTINGS):
+            for card_id in draft.get("card_ids") or []:
+                try:
+                    get_storage().delete(
+                        f"report-images/{owner}/{draft_id}/{card_id}.png"
+                    )
+                except Exception:  # noqa: BLE001 - lifecycle rule is the fallback
+                    LOG.warning("failed to delete expired report image draft %s/%s", owner, draft_id)
+        if STORE.delete_report_image_draft(draft_id):
+            removed += 1
+    return removed
+
+
 @ROUTER.post(
     "/boards/reports/images/presign",
     response_model=schemas.ReportImagePresignOut,
@@ -2283,6 +2343,8 @@ def report_images_presign(
         images.append(
             {"card_id": card_id, "key": key, "url": url, "headers": {"Content-Type": "image/png"}}
         )
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(timespec="seconds")
+    STORE.create_report_image_draft(draft_id, owner, request.card_ids, expires_at)
     return {"draft_id": draft_id, "images": images}
 
 
@@ -2326,12 +2388,33 @@ def create_board_report(
             raise HTTPException(422, "图表截图必须是有效 PNG")
         validated_images.append((card_id, base64.b64decode(canonical[len(PNG_PREFIX) :])))
 
+    image_draft_id = request.image_draft_id if request.image_keys else None
+    if image_draft_id:
+        draft = STORE.get_report_image_draft(image_draft_id, owner)
+        if draft is None:
+            raise HTTPException(403, "报告图片草稿不存在、已过期或已使用")
+        try:
+            expires_at = datetime.fromisoformat(str(draft.get("expires_at") or ""))
+        except ValueError as exc:
+            raise HTTPException(403, "报告图片草稿已过期") from exc
+        if expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(403, "报告图片草稿已过期")
+        allowed_cards = set(draft.get("card_ids") or [])
+        if not set(request.image_keys) <= allowed_cards:
+            raise HTTPException(422, "image_keys 的卡片不属于本次图片草稿")
     for card_id, object_key in request.image_keys.items():
         if card_id not in ordered_ids:
             raise HTTPException(422, "image_keys 的卡片必须属于所选看板")
-        prefix = f"report-images/{owner}/"
-        if not object_key.startswith(prefix) or ".." in object_key:
-            raise HTTPException(403, "图片对象不属于当前用户")
+        expected_key = f"report-images/{owner}/{image_draft_id}/{card_id}.png"
+        if object_key != expected_key or ".." in object_key:
+            raise HTTPException(403, "图片对象不属于本次报告图片草稿")
+
+    # Invalid cards/images must not consume the high-cost-operation quota.
+    _check_report_rate(owner)
+    if image_draft_id and not STORE.mark_report_image_draft_used(image_draft_id, owner):
+        raise HTTPException(409, "报告图片草稿已被使用，请重新上传")
+
+    for card_id, object_key in request.image_keys.items():
         temp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(dir=SETTINGS.data_dir, suffix=".png", delete=False) as tmp:
@@ -2351,9 +2434,6 @@ def create_board_report(
         if validate_png_data_url(PNG_PREFIX + base64.b64encode(raw).decode("ascii")) is None:
             raise HTTPException(422, "TOS 中的图表截图不是有效 PNG")
         validated_images.append((card_id, raw))
-
-    # Invalid cards/images must not consume the high-cost-operation quota.
-    _check_report_rate(owner)
 
     report_id = uuid4().hex[:12]
     report_dir = SETTINGS.reports_dir / report_id
@@ -2397,7 +2477,7 @@ def create_board_report(
         raise
 
     STORE.audit("", "report_queued", f"{report_id} cards={len(ordered_ids)}", owner)
-    REPORT_EXECUTOR.submit(process_report_job, report_id, state.llm)
+    submit_report_job(report_id, state.llm)
     report = STORE.get_report(report_id, owner)
     return _report_out(report or {"report_id": report_id, "status": "queued"})
 

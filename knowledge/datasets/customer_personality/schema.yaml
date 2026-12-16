@@ -17,6 +17,8 @@ capabilities:
   returns: false
   category: true
   rfm: false
+source_roles:
+  category_source: category_spend
 views:
   campaign_responses:
     row_grain: 客户 × 活动轮次

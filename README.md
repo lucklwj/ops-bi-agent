@@ -34,7 +34,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 193 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
+| 测试 | pytest 209 · Vitest + RTL 69 · Playwright 9（系统 Chrome） |
 
 ## 快速开始
 
@@ -100,12 +100,13 @@ npm run start          # 3000（standalone）
 | [`docs/ai-phase1-insight-values-eval.md`](docs/ai-phase1-insight-values-eval.md) | AI Phase 1：原语 AI 洞察、值域样本与评测基线 |
 | [`docs/ai-phase2-context-values-retrieval.md`](docs/ai-phase2-context-values-retrieval.md) | AI Phase 2：上下文策略、空结果纠偏、负向记忆与评测覆盖 |
 | [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding / 混合检索与自适应 Step-2 |
+| [`docs/hardening-2026-12-16.md`](docs/hardening-2026-12-16.md) | 数据列表分页、测试隔离、任务一致性、更新恢复与启动安全 |
 | [`docs/smoke-real-2026-12-11.json`](docs/smoke-real-2026-12-11.json) | 真实模型冒烟原始记录（S1–S6，不含密钥） |
 | [`docs/architecture.md`](docs/architecture.md) | 架构方案 v0.6 |
 
 ## 离线评测摘要
 
-`deepseek-flash` · planner v13 / insight v8 / router v1 · 2026-12-15（UTC）· 47 题（40 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0% · 接地删除 3/40
+`deepseek-flash` · planner v13 / insight v8 / router v1 · 2026-12-16（UTC）· 47 题（40 可回答 + 2 能力缺口 + 5 模糊澄清）· 100% 结果集等价 · false clarify/refusal 0% · 接地删除 4/40
 
 | 指标 | 结果 |
 |---|---:|
@@ -114,8 +115,8 @@ npm run start          # 3000（standalone）
 | 自愈率 | 0.0%（本轮无需修复） |
 | 能力缺口处理 | **100.0%**（2/2，拒答或明确说明后的替代口径） |
 | 澄清准确率 | **100.0%**（5/5） |
-| 延迟 p50 / p95 | **3,964 / 10,884 ms** |
-| 估算成本 | **$0.1230**（约 $0.00262/题） |
+| 延迟 p50 / p95 | **4,991 / 9,822 ms** |
+| 估算成本 | **$0.1228**（约 $0.00261/题） |
 
 判分是**执行结果集等价**，不是 SQL 文本相似度；模型输出的是 `QuerySpec`，SQL 由代码编译。
 这是 47 道工程回归题的单次运行结果，不是统计意义上的准确率；完整方法、题库、限制和原始结果见
@@ -155,7 +156,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 健康检查 + 模型模式 + 数据集就绪状态 |
-| GET | `/api/datasets` | 内置数据集 + 当前 owner 的可用上传（含历史本地注册）卡片、字段概览、指标口径、推荐问题 |
+| GET | `/api/datasets?upload_limit=24&upload_offset=0` | 内置数据集 + 当前 owner 按页返回的上传卡片、字段概览、指标口径、推荐问题；不再扫描上传目录 |
 | POST | `/api/auth/login` | 邀请码换短期 HttpOnly Cookie；生产 `/api/*` 需登录 |
 | POST | `/api/auth/logout` | 清除登录 Cookie |
 | GET | `/api/auth/me` | 当前用户 |
@@ -209,7 +210,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 193 项
+.venv\Scripts\python -m pytest tests -q      # 209 项
 
 # 前端
 cd frontend
@@ -244,18 +245,11 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 
 ## 界面
 
-| 截图 | 说明 |
-|---|---|
-| `screens/01-home.png` | 数据集选择与上传 |
-| `screens/03-trend.png` | GMV 月度趋势 + 阶段进度 + 洞察 |
-| `screens/06-sql.png` | SQL 与明细抽屉（原生 dialog，焦点可回收） |
-| `screens/07-board.png` | 固定看板（重算 / 导出 / 删除确认） |
-| `screens/08-monitor.png` | 耗时 / Token / 自愈率 |
-| `screens/rwd-workbench-390.png` | 移动端：侧栏收进抽屉，核心流程可用 |
+界面截图由本地 Playwright 会话生成到 `screens/`；该目录在 `.gitignore` 中，不随仓库分发，避免 README 引用不存在的图片。
 
 ## 安全边界
 
-- 只允许单条 `SELECT`；表名白名单；禁用 `read_csv/read_parquet/attach/install/copy/pragma` 等函数；必须带 `LIMIT`；解析失败即拒绝（fail closed）。
+- 只允许单条 `SELECT`；表名白名单；禁用 `read_csv/read_parquet/attach/install/copy/pragma` 等函数；顶层结果分支（含 UNION 各分支）必须带 `LIMIT`；解析失败即拒绝（fail closed）。CTE/中间子查询作为计算层保留，由只读沙箱、超时和行数预算约束。
 - 会话以**只读**方式打开模板库，并关闭 DuckDB 外部文件访问：`FROM 'x.csv'` 与 `ATTACH` 都会被引擎拒绝。
 - 上传文件仅存本地 `data/uploads/`（或 TOS），单文件限制 50MB / 200 万行；多文件项目最多 5 个文件、总计 100MB、最多 2 个单列一跳关联；每轮 SQL 均写审计。
 - 多表项目只暴露只读 VIEW `upload`；基础表不进入 SQL guard 的表白名单，右侧关联键必须唯一且非空。
@@ -274,8 +268,8 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - **多表 v1 的边界**：最多 5 个文件、主表 + 最多 2 个一跳关联、仅单列关联键、仅 one-to-one / many-to-one、`left`/`inner` join；不做复合键、多对多、自关联、多跳或自动启用关联。确认关联前不能创建会话；关联变更会关闭空闲会话并清空追问上下文，详见 [`docs/phase2-multi-table.md`](docs/phase2-multi-table.md)。
 - **数据更新**：要求目标表列集合与类型族完全一致；不做自动 schema 迁移，不提供回滚 UI，只有更新历史与原子失败保护。当前只支持上传数据集，内置数据集不可原地更新。单表更新会保留初始 `uploads.object_key`，归档排除并清理被替换的 `raw.*` 源文件。
 - **完整导出**：默认最多 100000 行 / 50MB，超过明确返回 413；导出不等于无限制下载，仍受 SQL guard 与只读沙箱约束。
-- **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度；某周期缺失维度按 0 显示，Pareto CR80 对象占比使用全量对象数。Planner 当前为 v9。离线 Mock 仅在标准表信号或可解析时间存在时优先选择 `period_compare`，趋势词优先；构造失败会回落普通查询。
-- **TOS 上传目录**：本地缓存缺失时列表只返回轻量占位卡，不在首页请求中逐个下载解压；进入会话或更新弹框时按需恢复。
+- **分析原语**：留存/漏斗依赖明确的实体、时间字段；漏斗必须提供事件步骤，内置交易数据没有访问/加购事件，不虚构漏斗。`period_compare` 需要明确时间范围，v1 单指标、零或一个维度；某周期缺失维度按 0 显示，Pareto CR80 对象占比使用全量对象数。Planner 当前为 v13。离线 Mock 仅在标准表信号或可解析时间存在时优先选择 `period_compare`，趋势词优先；构造失败会回落普通查询。
+- **TOS 上传目录**：首页只读取数据库分页后的上传记录；本地缓存缺失时返回轻量占位卡，不在首页请求中扫描目录或逐个下载解压；进入会话或更新弹框时按需恢复。
 - **环比对比**：`compare` 查询会同时算本期与等长的上一期；有维度时按“本期/上期”分组柱状，无维度时用两行表格，不做涨跌 KPI 卡。标准四列表请使用 `period_compare`。
 - **会话缓存**：内存里最多 32 个会话、空闲 30 分钟自动关闭 DuckDB 句柄（`SESSION_MAX` / `SESSION_TTL_SECONDS` 可调）；同一会话同时只允许一个分析轮次。
 - 一次只查一个数据源（跨源指标混用会被拒绝并提示拆开问）。

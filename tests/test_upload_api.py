@@ -7,7 +7,9 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import uploads as uploads_module
 from backend.app import app
+from backend.store import STORE
 from backend.uploads import _read_table, _coerce_frame, save_upload
 
 
@@ -53,6 +55,35 @@ def test_health_and_datasets(client: TestClient):
     assert health["llm"]["mode"] in {"mock", "deepseek"}
     datasets = client.get("/api/datasets").json()["datasets"]
     assert {"customer_personality", "online_retail_ii"} <= {item["id"] for item in datasets}
+
+
+def test_dataset_list_paginates_without_scanning_legacy_directories(monkeypatch):
+    upload_ids = [f"up_{0x7A000000 + index:08x}" for index in range(30)]
+    for upload_id in upload_ids:
+        STORE.register_upload(
+            upload_id,
+            "local",
+            f"{upload_id}.csv",
+            "",
+            status="ok",
+            dataset_id=upload_id,
+        )
+
+    def forbidden_scan(*_args, **_kwargs):
+        raise AssertionError("dataset listing must not scan upload folders")
+
+    monkeypatch.setattr(uploads_module, "local_upload_ids", forbidden_scan)
+    try:
+        client = TestClient(app)
+        payload = client.get("/api/datasets?upload_limit=5&upload_offset=0").json()
+        assert payload["uploads_total"] >= 30
+        assert payload["uploads_limit"] == 5
+        assert payload["uploads_offset"] == 0
+        assert payload["uploads_has_more"] is True
+        assert len(payload["datasets"]) <= 2 + 5
+    finally:
+        for upload_id in upload_ids:
+            STORE.execute("DELETE FROM uploads WHERE upload_id = ?", (upload_id,))
 
 
 def test_session_and_streamed_turn(client: TestClient):

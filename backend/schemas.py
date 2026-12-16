@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .models import ChartSpec, Clarification, Insight
 
@@ -119,6 +119,10 @@ class HealthOut(BaseModel):
 class DatasetListOut(BaseModel):
     mode: LlmModeOut
     datasets: list[DatasetCardOut]
+    uploads_total: int = 0
+    uploads_offset: int = 0
+    uploads_limit: int = 24
+    uploads_has_more: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +480,7 @@ class BoardReportRequest(BaseModel):
     scenario: str | None = Field(default=None, max_length=120)
     images: dict[str, str] = Field(default_factory=dict)
     image_keys: dict[str, str] = Field(default_factory=dict)
+    image_draft_id: str | None = Field(default=None, max_length=64)
     client_request_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("card_ids")
@@ -514,6 +519,12 @@ class BoardReportRequest(BaseModel):
             if ".." in object_key or len(object_key) > 512:
                 raise ValueError("image_keys 路径非法")
         return value
+
+    @model_validator(mode="after")
+    def _require_image_draft(self):
+        if self.image_keys and not self.image_draft_id:
+            raise ValueError("使用 image_keys 时必须提供 image_draft_id")
+        return self
 
 
 class ReportJobOut(BaseModel):

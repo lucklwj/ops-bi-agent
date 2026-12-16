@@ -340,6 +340,8 @@ class DatasetRegistry:
             subtitle=schema.get("subtitle", ""),
             table=schema.get("table", ""),
             views=schema.get("views", {}) or {},
+            source_aliases=schema.get("source_aliases", {}) or {},
+            source_roles=schema.get("source_roles", {}) or {},
             rows=int(record.get("rows", 0)) if record else 0,
             anchor=anchor,
             capabilities=schema.get("capabilities", {}) or {},

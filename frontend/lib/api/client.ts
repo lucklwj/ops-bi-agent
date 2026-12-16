@@ -172,8 +172,15 @@ export function logout(): Promise<{ status: string }> {
   return request<{ status: string }>("/auth/logout", { method: "POST" });
 }
 
-export function getDatasets(): Promise<DatasetListPayload> {
-  return request<DatasetListPayload>("/datasets");
+export function getDatasets(options?: {
+  uploadLimit?: number;
+  uploadOffset?: number;
+}): Promise<DatasetListPayload> {
+  const params = new URLSearchParams();
+  if (options?.uploadLimit !== undefined) params.set("upload_limit", String(options.uploadLimit));
+  if (options?.uploadOffset !== undefined) params.set("upload_offset", String(options.uploadOffset));
+  const query = params.toString();
+  return request<DatasetListPayload>(`/datasets${query ? `?${query}` : ""}`);
 }
 
 export function createSession(datasetId: string): Promise<SessionPayload> {

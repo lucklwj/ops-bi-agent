@@ -7,15 +7,16 @@ import shutil
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .bootstrap import ensure_runtime
 from .config import SETTINGS
 from .startup import initialize_process
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 TURN_STATUSES = ("running", "ok", "error", "empty", "interrupted", "needs_clarification")
 UPDATE_MODES = ("overwrite", "append", "upsert")
@@ -255,6 +256,16 @@ CREATE TABLE IF NOT EXISTS dataset_inspections (
     updated_at TEXT,
     PRIMARY KEY(owner_id, dataset_id)
 );
+CREATE TABLE IF NOT EXISTS report_image_drafts (
+    draft_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL DEFAULT 'local',
+    card_ids_json TEXT NOT NULL,
+    created_at TEXT,
+    expires_at TEXT,
+    used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_uploads_catalog
+    ON uploads(owner_id, status, updated_at DESC, upload_id DESC);
 """
 
 
@@ -267,13 +278,15 @@ class Store:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._pre_migration_backup()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._tx_depth = 0
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._migrate()
             self._conn.commit()
+        self._prune_old_migration_backups()
 
     def _pre_migration_backup(self) -> None:
         """Keep one copy before each structural migration that needs it."""
@@ -288,26 +301,21 @@ class Store:
             version = int(rows[0][0]) if rows and rows[0][0] is not None else 0
         except Exception:  # noqa: BLE001 - legacy/partial DBs are handled by normal migration
             return
-        if version < 8:
-            backup = self.path.with_name(self.path.name + ".pre-v8.bak")
+        if version < SCHEMA_VERSION:
+            backup = self.path.with_name(self.path.name + f".pre-v{SCHEMA_VERSION}.bak")
             if not backup.exists():
                 shutil.copy2(self.path, backup)
-        if version < 9:
-            backup = self.path.with_name(self.path.name + ".pre-v9.bak")
-            if not backup.exists():
-                shutil.copy2(self.path, backup)
-        if version < 10:
-            backup = self.path.with_name(self.path.name + ".pre-v10.bak")
-            if not backup.exists():
-                shutil.copy2(self.path, backup)
-        if version < 11:
-            backup = self.path.with_name(self.path.name + ".pre-v11.bak")
-            if not backup.exists():
-                shutil.copy2(self.path, backup)
-        if version < 12:
-            backup = self.path.with_name(self.path.name + ".pre-v12.bak")
-            if not backup.exists():
-                shutil.copy2(self.path, backup)
+
+    def _prune_old_migration_backups(self) -> None:
+        """Keep only the current pre-migration backup next to the database."""
+        current = self.path.name + f".pre-v{SCHEMA_VERSION}.bak"
+        for candidate in self.path.parent.glob(self.path.name + ".pre-v*.bak"):
+            if candidate.name == current:
+                continue
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
 
     def _migrate(self) -> None:
         """Additive migrations for databases created before schema_version existed."""
@@ -433,11 +441,37 @@ class Store:
         )
 
     # -- primitives ------------------------------------------------------
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group several writes into one SQLite transaction.
+
+        Nested uses join the outer transaction; the outer block commits only
+        when it exits successfully.  File operations are handled separately by
+        the dataset-update recovery journal.
+        """
+        with self._lock:
+            outer = self._tx_depth == 0
+            if outer:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield
+            except Exception:
+                if outer:
+                    self._conn.rollback()
+                raise
+            else:
+                if outer:
+                    self._conn.commit()
+            finally:
+                self._tx_depth -= 1
+
     def execute(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
             cursor = self._conn.execute(sql, params)
             rows = cursor.fetchall()
-            self._conn.commit()
+            if self._tx_depth == 0:
+                self._conn.commit()
             return rows
 
     def execute_rowcount(self, sql: str, params: tuple = ()) -> int:
@@ -445,7 +479,8 @@ class Store:
         with self._lock:
             cursor = self._conn.execute(sql, params)
             count = cursor.rowcount
-            self._conn.commit()
+            if self._tx_depth == 0:
+                self._conn.commit()
             return count
 
     def close(self) -> None:
@@ -691,6 +726,78 @@ class Store:
         return self._decode_card(dict(rows[0])) if rows else None
 
     # -- reports ---------------------------------------------------------
+    def create_report_image_draft(
+        self,
+        draft_id: str,
+        owner_id: str,
+        card_ids: list[str],
+        expires_at: str,
+    ) -> None:
+        self.execute(
+            "INSERT INTO report_image_drafts "
+            "(draft_id, owner_id, card_ids_json, created_at, expires_at, used_at) "
+            "VALUES (?, ?, ?, ?, ?, NULL)",
+            (
+                draft_id,
+                owner_id,
+                json.dumps(card_ids, ensure_ascii=False),
+                _now(),
+                expires_at,
+            ),
+        )
+
+    def get_report_image_draft(
+        self, draft_id: str, owner_id: str
+    ) -> dict[str, Any] | None:
+        rows = self.execute(
+            "SELECT * FROM report_image_drafts "
+            "WHERE draft_id = ? AND owner_id = ? AND used_at IS NULL",
+            (draft_id, owner_id),
+        )
+        if not rows:
+            return None
+        record = dict(rows[0])
+        try:
+            record["card_ids"] = json.loads(record.get("card_ids_json") or "[]")
+        except json.JSONDecodeError:
+            record["card_ids"] = []
+        return record
+
+    def mark_report_image_draft_used(self, draft_id: str, owner_id: str) -> bool:
+        return (
+            self.execute_rowcount(
+                "UPDATE report_image_drafts SET used_at = ? "
+                "WHERE draft_id = ? AND owner_id = ? AND used_at IS NULL",
+                (_now(), draft_id, owner_id),
+            )
+            == 1
+        )
+
+    def list_expired_report_image_drafts(self, now: str, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM report_image_drafts "
+            "WHERE used_at IS NULL AND expires_at <= ? ORDER BY expires_at LIMIT ?",
+            (now, max(1, limit)),
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            try:
+                record["card_ids"] = json.loads(record.get("card_ids_json") or "[]")
+            except json.JSONDecodeError:
+                record["card_ids"] = []
+            out.append(record)
+        return out
+
+    def delete_report_image_draft(self, draft_id: str) -> bool:
+        return (
+            self.execute_rowcount(
+                "DELETE FROM report_image_drafts WHERE draft_id = ? AND used_at IS NULL",
+                (draft_id,),
+            )
+            == 1
+        )
+
     def create_report(self, record: dict[str, Any]) -> str:
         payload = dict(record)
         status = payload.get("status", "queued")
@@ -926,6 +1033,30 @@ class Store:
         )
         return [dict(row) for row in rows]
 
+    @staticmethod
+    def _upload_catalog_where(owner_id: str, status: str) -> tuple[str, tuple[Any, ...]]:
+        return (
+            "owner_id = ? AND status = ? "
+            "AND (COALESCE(kind, 'single') != 'project' OR relations_confirmed = 1)",
+            (owner_id, status),
+        )
+
+    def list_uploads_page(
+        self, owner_id: str, *, limit: int = 24, offset: int = 0, status: str = "ok"
+    ) -> list[dict[str, Any]]:
+        where, params = self._upload_catalog_where(owner_id, status)
+        rows = self.execute(
+            f"SELECT * FROM uploads WHERE {where} "
+            "ORDER BY updated_at DESC, upload_id DESC LIMIT ? OFFSET ?",
+            (*params, max(1, limit), max(0, offset)),
+        )
+        return [dict(row) for row in rows]
+
+    def count_uploads(self, owner_id: str, *, status: str = "ok") -> int:
+        where, params = self._upload_catalog_where(owner_id, status)
+        rows = self.execute(f"SELECT COUNT(*) AS n FROM uploads WHERE {where}", params)
+        return int(rows[0]["n"]) if rows else 0
+
     def get_upload(self, upload_id: str, owner_id: str | None = None) -> dict[str, Any] | None:
         if owner_id is None:
             rows = self.execute("SELECT * FROM uploads WHERE upload_id = ?", (upload_id,))
@@ -998,20 +1129,21 @@ class Store:
         project = self.get_upload(upload_id, owner_id)
         if project is None or project.get("kind") != "project":
             return False
-        self.execute(
-            "DELETE FROM upload_relations WHERE upload_id = ? AND owner_id = ?",
-            (upload_id, owner_id),
-        )
-        self.execute(
-            "DELETE FROM upload_files WHERE upload_id = ? AND owner_id = ?",
-            (upload_id, owner_id),
-        )
-        return bool(
-            self.execute_rowcount(
-                "DELETE FROM uploads WHERE upload_id = ? AND owner_id = ? AND kind = 'project'",
+        with self.transaction():
+            self.execute(
+                "DELETE FROM upload_relations WHERE upload_id = ? AND owner_id = ?",
                 (upload_id, owner_id),
             )
-        )
+            self.execute(
+                "DELETE FROM upload_files WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+            return bool(
+                self.execute_rowcount(
+                    "DELETE FROM uploads WHERE upload_id = ? AND owner_id = ? AND kind = 'project'",
+                    (upload_id, owner_id),
+                )
+            )
 
     def clear_upload_relations(self, upload_id: str, owner_id: str | None = None) -> None:
         if owner_id is None:
@@ -1103,6 +1235,12 @@ class Store:
         rows = self.execute(sql, tuple(params))
         return dict(rows[0]) if rows else None
 
+    def list_incomplete_dataset_updates(self) -> list[dict[str, Any]]:
+        rows = self.execute(
+            "SELECT * FROM dataset_updates WHERE status = 'processing' ORDER BY created_at"
+        )
+        return [dict(row) for row in rows]
+
     def list_dataset_updates(
         self, owner_id: str, dataset_id: str, limit: int = 20
     ) -> list[dict[str, Any]]:
@@ -1181,24 +1319,68 @@ class Store:
         )
         return [dict(row) for row in rows]
 
-    def increment_data_version(self, upload_id: str, owner_id: str, update_id: str) -> int:
-        rows = self.execute(
-            "SELECT data_version FROM uploads WHERE upload_id = ? AND owner_id = ?",
-            (upload_id, owner_id),
+    def transition_upload(
+        self,
+        upload_id: str,
+        owner_id: str,
+        expected_status: str,
+        new_status: str,
+        **fields: Any,
+    ) -> bool:
+        """Compare-and-set an upload's status; returns False on a lost race."""
+        if new_status not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid upload status: {new_status!r}")
+        fields["status"] = new_status
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        return (
+            self.execute_rowcount(
+                f"UPDATE uploads SET {assignments} "
+                "WHERE upload_id = ? AND owner_id = ? AND status = ?",
+                (*fields.values(), upload_id, owner_id, expected_status),
+            )
+            == 1
         )
+
+    def transition_dataset_update(
+        self,
+        update_id: str,
+        owner_id: str,
+        expected_status: str,
+        new_status: str,
+        **fields: Any,
+    ) -> bool:
+        """Compare-and-set a dataset-update status; returns False on a lost race."""
+        if new_status not in UPLOAD_STATUSES:
+            raise ValueError(f"invalid update status: {new_status!r}")
+        fields["status"] = new_status
+        fields["updated_at"] = _now()
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        return (
+            self.execute_rowcount(
+                f"UPDATE dataset_updates SET {assignments} "
+                "WHERE update_id = ? AND owner_id = ? AND status = ?",
+                (*fields.values(), update_id, owner_id, expected_status),
+            )
+            == 1
+        )
+
+    def increment_data_version(self, upload_id: str, owner_id: str, update_id: str) -> int:
+        with self.transaction():
+            rows = self.execute(
+                "UPDATE uploads SET data_version = COALESCE(data_version, 1) + 1, "
+                "last_update_id = ?, updated_at = ? "
+                "WHERE upload_id = ? AND owner_id = ? RETURNING data_version",
+                (update_id, _now(), upload_id, owner_id),
+            )
         if not rows:
             raise ValueError("dataset not found")
-        version = int(rows[0]["data_version"] or 1) + 1
-        self.execute(
-            "UPDATE uploads SET data_version = ?, last_update_id = ?, updated_at = ? "
-            "WHERE upload_id = ? AND owner_id = ?",
-            (version, update_id, _now(), upload_id, owner_id),
-        )
-        return version
+        return int(rows[0]["data_version"])
 
     def clear_analysis_contexts_for_dataset(self, owner_id: str, dataset_id: str) -> int:
+        """Clear both the cached spec and follow-up context after a data change."""
         return self.execute_rowcount(
-            "UPDATE sessions SET analysis_context = NULL, updated_at = ? "
+            "UPDATE sessions SET last_spec = NULL, analysis_context = NULL, updated_at = ? "
             "WHERE owner_id = ? AND dataset_id = ?",
             (_now(), owner_id, dataset_id),
         )

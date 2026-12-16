@@ -12,10 +12,22 @@ from uuid import uuid4
 from .config import SETTINGS
 from .storage import get_storage, storage_enabled
 from .store import STORE
+from .task_tracker import TaskTracker
 from .uploads import ALLOWED_SUFFIXES, UploadError, save_upload_file
 
 LOG = logging.getLogger("bi.upload")
 UPLOAD_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="upload")
+UPLOAD_TASKS = TaskTracker()
+
+
+def _run_tracked(task, *args) -> None:
+    with UPLOAD_TASKS.track(getattr(task, "__name__", "upload")):
+        task(*args)
+
+
+def submit_upload_job(task, *args) -> None:
+    """Submit one upload/project/update job through the shared tracker."""
+    UPLOAD_EXECUTOR.submit(_run_tracked, task, *args)
 
 
 def presign_upload(owner_id: str, filename: str, size: int) -> dict:
@@ -45,8 +57,15 @@ def submit_upload(upload_id: str, owner_id: str) -> bool:
         return False
     if not get_storage().exists(str(record.get("object_key") or "")):
         return False
-    STORE.update_upload(upload_id, status="processing", error=None)
-    UPLOAD_EXECUTOR.submit(process_upload_job, upload_id, owner_id)
+    if not STORE.transition_upload(
+        upload_id, owner_id, "pending", "processing", error=None
+    ):
+        return False
+    try:
+        submit_upload_job(process_upload_job, upload_id, owner_id)
+    except Exception:
+        STORE.update_upload(upload_id, status="error", error="任务提交失败")
+        raise
     return True
 
 

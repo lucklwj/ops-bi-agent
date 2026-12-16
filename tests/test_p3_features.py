@@ -26,7 +26,7 @@ from backend.metadata import describe_meta
 from backend.models import DatasetMeta, Insight, InsightFact, QuerySpec, ReportSynthesis, ResultSet
 from backend.prompt_loader import load_prompt
 from backend.store import STORE
-from backend.uploads import UPLOAD_ROOT, load_upload, save_upload
+from backend.uploads import UPLOAD_ROOT, load_upload, register_local_uploads, save_upload
 from backend.duck import DuckSession
 from backend.validate import strip_ungrounded, strip_ungrounded_report, summary_candidates
 from backend.value_link import build_value_clarification
@@ -181,6 +181,25 @@ def test_single_dataset_update_preserves_semantics_and_boards():
         assert rows == [[1.0, 15.0], [2.0, 20.0], [3.0, 30.0]]
     finally:
         STORE.delete_card(card_id, "local")
+
+
+def test_update_clears_last_spec_and_analysis_context():
+    client = TestClient(app)
+    dataset_id = _single(client, "id,amount\n1,10\n")
+    session_id = STORE.add_session(dataset_id, "data.csv", "upload", "local")
+    STORE.update_session_spec(
+        session_id,
+        json.dumps({"dataset_id": dataset_id, "source": "upload", "intent": "kpi", "metrics": ["sum_amount"]}),
+    )
+    STORE.update_session_context(session_id, json.dumps({"goal": "旧口径"}))
+    try:
+        updated = _update(client, dataset_id, "data_w2.csv", b"id,amount\n1,20\n", target="upload")
+        assert updated["status"] == "ok", updated
+        row = STORE.get_session(session_id, "local")
+        assert row["last_spec"] is None
+        assert row["analysis_context"] is None
+    finally:
+        STORE.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
 
 
 def test_project_update_preserves_relationship_and_configuration():
@@ -755,6 +774,12 @@ def test_datasets_list_includes_ready_and_legacy_uploads():
     assert dataset_id in ids
     legacy = save_upload("legacy.csv", b"id,amount\n2,20\n", owner_id="local")
     legacy_id = str(legacy["upload_id"])
+    # Listing is DB-indexed; legacy folders are backfilled by the explicit
+    # reconciliation step, never by scanning the data directory per request.
+    assert legacy_id not in {
+        item["id"] for item in client.get("/api/datasets").json()["datasets"]
+    }
+    assert register_local_uploads("local") >= 1
     ids = {item["id"] for item in client.get("/api/datasets").json()["datasets"]}
     assert legacy_id in ids
 
@@ -813,6 +838,9 @@ def test_archive_can_exclude_raw_source(monkeypatch, tmp_path):
     folder.mkdir()
     (folder / "raw.csv").write_text("old raw", encoding="utf-8")
     (folder / "meta.json").write_text("{}", encoding="utf-8")
+    staging = folder / "_updates" / "upd_test"
+    staging.mkdir(parents=True)
+    (staging / "stale.parquet").write_text("stale", encoding="utf-8")
     storage = FakeStorage()
     monkeypatch.setattr(uploads_module, "storage_enabled", lambda settings: True)
     monkeypatch.setattr(uploads_module, "get_storage", lambda: storage)
@@ -822,6 +850,30 @@ def test_archive_can_exclude_raw_source(monkeypatch, tmp_path):
         names = archive.namelist()
     assert "meta.json" in names
     assert "raw.csv" not in names
+    assert not any("_updates" in name for name in names)
+
+
+def test_failed_update_removes_staging_and_keeps_old_data(monkeypatch):
+    from backend import dataset_updates
+
+    client = TestClient(app)
+    dataset_id = _single(client, "id,amount\n1,10\n")
+
+    def fail_recovery(*_args, **_kwargs):
+        raise RuntimeError("simulated staging failure")
+
+    monkeypatch.setattr(dataset_updates, "_prepare_update_recovery", fail_recovery)
+    result = _update(client, dataset_id, "data_w2.csv", b"id,amount\n1,20\n", target="upload")
+    assert result["status"] == "error"
+    staging = UPLOAD_ROOT / dataset_id / "_updates" / result["update_id"]
+    assert not staging.exists()
+    loaded = load_upload(dataset_id, "local")
+    assert loaded is not None
+    duck = DuckSession(loaded["duck_path"])
+    try:
+        assert duck.query('SELECT SUM("amount") FROM upload').rows[0][0] == 10.0
+    finally:
+        duck.close()
 
 
 def test_insight_payload_and_summary_grounding():

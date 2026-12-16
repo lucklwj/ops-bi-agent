@@ -120,6 +120,10 @@ class Settings:
     llm_max_tokens: int = field(default_factory=lambda: _int("LLM_MAX_TOKENS", 2000))
     llm_timeout: float = field(default_factory=lambda: _float("LLM_TIMEOUT_SECONDS", 45.0))
     llm_thinking_disabled: bool = field(default_factory=lambda: _bool("LLM_THINKING_DISABLED", True))
+    llm_probe_on_startup: bool = field(default_factory=lambda: _bool("LLM_PROBE_ON_STARTUP", True))
+    llm_probe_timeout_seconds: float = field(
+        default_factory=lambda: _float("LLM_PROBE_TIMEOUT_SECONDS", 3.0)
+    )
 
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 50))
     max_upload_files: int = field(default_factory=lambda: _int("MAX_UPLOAD_FILES", 5))
@@ -209,7 +213,7 @@ class Settings:
 
     @property
     def auth_required(self) -> bool:
-        return self.is_prod
+        return self.is_prod or _bool("AUTH_REQUIRED", False)
 
     @property
     def resolved_provider(self) -> str:
