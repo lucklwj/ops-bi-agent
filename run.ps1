@@ -65,6 +65,9 @@ if (-not $SkipData) {
 
 $env:BACKEND_URL = "http://127.0.0.1:$BackendPort"
 $env:FRONTEND_URL = "http://127.0.0.1:$FrontendPort"
+# Local runs must keep the Next.js /api proxy. A production/veFaaS build may
+# have been produced with NEXT_DISABLE_REWRITES=1; never reuse that build here.
+$env:NEXT_DISABLE_REWRITES = "0"
 
 Push-Location frontend
 try {
@@ -79,6 +82,22 @@ try {
       Where-Object { $_.FullName -notmatch '\\node_modules\\|\\\.next\\' -and $_.LastWriteTimeUtc -gt $marker.LastWriteTimeUtc } |
       Select-Object -First 1
     $needsBuild = $null -ne $stale
+  }
+  if (-not $needsBuild -and -not $SkipBuild) {
+    try {
+      $routes = Get-Content ".next\routes-manifest.json" -Raw | ConvertFrom-Json
+      $expectedDestination = "$($env:BACKEND_URL)/api/:path*"
+      $hasLocalApiRewrite = @($routes.rewrites.afterFiles) | Where-Object {
+        $_.source -eq "/api/:path*" -and $_.destination -eq $expectedDestination
+      }
+      if (-not $hasLocalApiRewrite) {
+        Write-Host "frontend build has no local /api rewrite; rebuilding..." -ForegroundColor Cyan
+        $needsBuild = $true
+      }
+    } catch {
+      Write-Host "frontend routes manifest unreadable; rebuilding..." -ForegroundColor Yellow
+      $needsBuild = $true
+    }
   }
   if ($needsBuild) {
     Write-Host "building frontend (BACKEND_URL=$env:BACKEND_URL)..." -ForegroundColor Cyan
