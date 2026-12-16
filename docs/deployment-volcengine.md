@@ -195,19 +195,25 @@ curl https://<backend-gateway>/api/health
 
 ```bash
 cd frontend
-vefaas deploy \
+NEXT_DISABLE_REWRITES=1 vefaas deploy \
   --func ops-bi-frontend \
   --region cn-beijing \
-  --buildCommand "NEXT_DISABLE_REWRITES=1 npm run build" \
+  --buildCommand "npm run build" \
   --outputPath ".next/standalone" \
   --command "sh ./run.sh" \
   --port 3000 \
   --yes
 ```
 
-`prepare-standalone.mjs` 会把 `frontend/run.sh` 复制到输出目录；不要只在本地 shell
-设置 `NEXT_DISABLE_REWRITES=1` 而忽略平台实际构建环境。当前生产网关已经按 `/api`
-路径分流，更新已有 `ops-bi-frontend` 函数时不要使用 `--newApp`。
+Windows PowerShell 下不要写 Unix 环境变量前缀，先设置 `$env:NEXT_DISABLE_REWRITES='1'`，
+再运行 `vefaas deploy ... --buildCommand "npm run build"`；CLI 会在本地执行构建。
+`prepare-standalone.mjs` 会把 `frontend/run.sh` 复制到输出目录。当前生产网关已经按
+`/api` 路径分流，更新已有 `ops-bi-frontend` 函数时不要使用 `--newApp`。
+
+**SSE 重要配置：** API Gateway `/api` 路由的 `AdvancedSetting.TimeoutSetting.Enable`
+必须保持关闭。启用路由级超时（即使设为 300 秒）会让流式响应只返回第一个事件后被取消，
+前端表现为“上次分析被中断”。执行时长由后端函数的 `RequestTimeout` 控制；本次生产
+路由保持 `Enable=false`，并已在真实网关验证 SSE 完整流转。
 
 **备选：Next rewrites 代理**
 
@@ -231,7 +237,7 @@ vefaas deploy \
 
 ## 9. 上线验收
 
-1. 打开前端 HTTPS 地址，未登录应跳 `/login`。
+1. 打开前端 HTTPS 地址，未登录应跳 `/login`；真实提问能完整显示分析过程、图表和洞察，不能只收到首个 SSE 事件就中断。
 2. 错误邀请码 401；同一 IP/邀请码连续失败会返回 429；正确邀请码登录后进入工作台。
 3. 用户 A 登录，用户 B 不能读取 A 的 session/board/report/upload（返回 404）。
 4. 上传 >10MB CSV：走 TOS 直传，前端轮询直到数据集就绪；实例重启时 processing 任务会转 error，前端提示重新上传。
