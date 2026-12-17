@@ -18,6 +18,7 @@ export function UploadedDatasetsDialog({
   busy,
   onSelect,
   onUpdate,
+  onDelete,
   onLoadMore,
 }: {
   open: boolean;
@@ -29,6 +30,7 @@ export function UploadedDatasetsDialog({
   busy: boolean;
   onSelect: (dataset: Dataset) => void;
   onUpdate: (dataset: Dataset) => void;
+  onDelete?: (dataset: Dataset) => void;
   onLoadMore: () => void;
 }) {
   return (
@@ -44,7 +46,7 @@ export function UploadedDatasetsDialog({
     >
       <div className="space-y-3">
         <p className="text-[12.5px] leading-relaxed text-muted">
-          首页只保留内置数据源；已上传的数据集集中在这里打开、更新或继续提问。
+          首页只保留内置数据源；已上传的数据集集中在这里打开、更新、删除或继续提问。
         </p>
         {uploads.length ? (
           <div className="overflow-hidden rounded-[14px] border border-line bg-surface">
@@ -61,6 +63,14 @@ export function UploadedDatasetsDialog({
                   onClose();
                   onUpdate(item);
                 }}
+                onDelete={
+                  onDelete
+                    ? (item) => {
+                        onClose();
+                        onDelete(item);
+                      }
+                    : undefined
+                }
               />
             ))}
           </div>

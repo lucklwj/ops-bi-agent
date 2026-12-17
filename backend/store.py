@@ -1214,6 +1214,82 @@ class Store:
                 )
             )
 
+    def delete_upload_dataset(self, upload_id: str, owner_id: str) -> dict[str, int]:
+        """Hard-delete an uploaded dataset together with everything scoped to it.
+
+        Returns removed row counts, or an empty dict when the dataset does not exist.
+        """
+        upload = self.get_upload(upload_id, owner_id)
+        if upload is None:
+            return {}
+        counts: dict[str, int] = {}
+        with self.transaction():
+            session_ids = [
+                str(row["session_id"])
+                for row in self.execute(
+                    "SELECT session_id FROM sessions WHERE owner_id = ? AND dataset_id = ?",
+                    (owner_id, upload_id),
+                )
+            ]
+            if session_ids:
+                placeholders = ", ".join("?" for _ in session_ids)
+                turn_ids = [
+                    str(row["turn_id"])
+                    for row in self.execute(
+                        f"SELECT turn_id FROM turns WHERE session_id IN ({placeholders})",
+                        tuple(session_ids),
+                    )
+                ]
+                if turn_ids:
+                    turn_marks = ", ".join("?" for _ in turn_ids)
+                    self.execute(
+                        f"DELETE FROM turn_stage WHERE turn_id IN ({turn_marks})",
+                        tuple(turn_ids),
+                    )
+                self.execute(
+                    f"DELETE FROM turn_stage WHERE session_id IN ({placeholders})",
+                    tuple(session_ids),
+                )
+                self.execute(
+                    f"DELETE FROM turns WHERE session_id IN ({placeholders})",
+                    tuple(session_ids),
+                )
+                self.execute(
+                    f"DELETE FROM sessions WHERE session_id IN ({placeholders})",
+                    tuple(session_ids),
+                )
+            counts["sessions"] = len(session_ids)
+            counts["cards"] = self.execute_rowcount(
+                "DELETE FROM boards WHERE owner_id = ? AND dataset_id = ?",
+                (owner_id, upload_id),
+            )
+            for table in (
+                "dataset_terms",
+                "custom_metrics",
+                "fewshot_examples",
+                "planner_notes",
+                "dataset_inspections",
+                "dataset_update_files",
+                "dataset_updates",
+            ):
+                self.execute(
+                    f"DELETE FROM {table} WHERE owner_id = ? AND dataset_id = ?",
+                    (owner_id, upload_id),
+                )
+            self.execute(
+                "DELETE FROM upload_relations WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+            self.execute(
+                "DELETE FROM upload_files WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+            counts["uploads"] = self.execute_rowcount(
+                "DELETE FROM uploads WHERE upload_id = ? AND owner_id = ?",
+                (upload_id, owner_id),
+            )
+        return counts if counts["uploads"] else {}
+
     def clear_upload_relations(self, upload_id: str, owner_id: str | None = None) -> None:
         if owner_id is None:
             self.execute("DELETE FROM upload_relations WHERE upload_id = ?", (upload_id,))

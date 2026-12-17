@@ -41,13 +41,19 @@ export function DatasetUpdateDialog({
 
   function addFiles(files: FileList | null) {
     if (!files || !targets) return;
-    const incoming = Array.from(files).map((file, index) => ({
+    const list = Array.from(files);
+    // 单表数据集只有一个目标表，一次只接受一个文件；多选会被覆盖成同一张表。
+    const accepted = targets.kind === "single" ? list.slice(0, 1) : list;
+    if (!accepted.length) return;
+    const incoming = accepted.map((file, index) => ({
       file,
       target_table: targets.targets[Math.min(index, targets.targets.length - 1)]?.table ?? "",
       mode: "overwrite" as const,
       key_columns: [] as string[],
     }));
-    setEntries((current) => [...current, ...incoming]);
+    setEntries((current) =>
+      targets.kind === "single" ? incoming : [...current, ...incoming],
+    );
   }
 
   function updateEntry(index: number, patch: Partial<UpdateEntry>) {
@@ -103,9 +109,15 @@ export function DatasetUpdateDialog({
     >
       <div className="space-y-4">
         {targets ? (
-          <p className="text-[12.5px] text-muted">
-            数据结构必须与当前数据一致。更新保留现有数据集地址、业务术语、自定义指标、示例库、看板卡片和项目关联。
-          </p>
+          targets.kind === "single" ? (
+            <p className="text-[12.5px] text-muted">
+              「更新数据」只替换或追加当前表的数据，新文件的列必须与当前表完全一致。要关联多张表做跨表分析，请关闭本窗口，在数据源页的上传区一次选中多张表，系统会创建多表项目。
+            </p>
+          ) : (
+            <p className="text-[12.5px] text-muted">
+              数据结构必须与目标表一致。更新保留现有数据集地址、业务术语、自定义指标、示例库、看板卡片和项目关联；可为每张表各选一个文件。
+            </p>
+          )
         ) : (
           <p className="text-[12.5px] text-muted">正在读取可更新表…</p>
         )}
@@ -119,7 +131,7 @@ export function DatasetUpdateDialog({
               <input
                 id="update-files"
                 type="file"
-                multiple
+                multiple={targets.kind !== "single"}
                 accept=".csv,.tsv,.txt,.xlsx,.xls"
                 onChange={(event) => {
                   addFiles(event.target.files);
@@ -129,6 +141,12 @@ export function DatasetUpdateDialog({
                 className="text-[12px]"
               />
             </div>
+            {targets.kind === "single" && targets.targets[0] ? (
+              <p className="text-[11.5px] text-faint">
+                当前表列：{targets.targets[0].columns.slice(0, 12).map((column) => column.name).join("、") || "（无）"}
+                {targets.targets[0].columns.length > 12 ? " …" : ""}
+              </p>
+            ) : null}
             {entries.map((entry, index) => {
               const selectedTarget = targets.targets.find((item) => item.table === entry.target_table);
               return (

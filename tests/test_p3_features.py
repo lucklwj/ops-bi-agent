@@ -250,7 +250,10 @@ def test_dataset_update_rejects_schema_mismatch():
         target="upload",
     )
     assert failed["status"] == "error"
-    assert failed["error"]
+    error_text = failed["error"] or ""
+    assert "缺少列" in error_text and "other" in error_text
+    assert "多出列" in error_text and "amount" in error_text
+    assert "多表项目" in error_text
     loaded = load_upload(dataset_id, "local")
     duck = DuckSession(loaded["duck_path"])
     try:

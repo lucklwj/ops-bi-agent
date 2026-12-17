@@ -102,7 +102,7 @@ def test_multi_file_project_builds_upload_view_and_queries_cross_table():
     session = client.post("/api/sessions", json={"dataset_id": project_id}).json()
     assert session["dataset"]["table"] == "upload"
     labels = {column["name"]: column["label"] for column in session["dataset"]["columns"]}
-    assert labels["customers_name"] == "customers · name"
+    assert labels["customers_name"] == "name"
     spec = {
         "intent": "breakdown",
         "source": "upload",
@@ -188,7 +188,7 @@ def test_reserved_table_name_and_global_column_alias_dedupe():
     # joined customers.name -> customers_name already exists on the primary,
     # so the global inventory suffix must be _2.
     assert columns["customers_name"] == "customers_name"
-    assert columns["customers_name_2"] == "customers · name"
+    assert columns["customers_name_2"] == "name（customers）"
 
 
 def test_duplicate_right_key_is_rejected_with_diagnostic():
@@ -515,7 +515,7 @@ def test_two_hop_one_level_joins_and_query():
     assert confirm.status_code == 200, confirm.text
     session = client.post("/api/sessions", json={"dataset_id": project_id}).json()
     labels = {column["name"]: column["label"] for column in session["dataset"]["columns"]}
-    assert labels["products_product_name"] == "products · product_name"
+    assert labels["products_product_name"] == "product_name"
     spec = {
         "intent": "breakdown",
         "source": "upload",

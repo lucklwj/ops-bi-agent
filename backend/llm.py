@@ -552,10 +552,16 @@ class MockLLM:
                 "这个问题需要的字段（例如渠道、转化率、品类）不在该交易数据集里。"
                 "可以试：近 12 个月 GMV 趋势 / 销售额 Top 10 商品 / 各国销售占比 / 复购客户占比 / RFM 分层。"
             )
-        return (
-            "这个问题需要的字段不在客户画像数据集里。"
-            "可以试：各教育程度的人均消费 / 高收入客户的响应率 / 网站访问转化率 / 品类消费构成 / 复购客户占比。"
-        )
+        if meta.id == "customer_personality":
+            return (
+                "这个问题需要的字段不在客户画像数据集里。"
+                "可以试：各教育程度的人均消费 / 高收入客户的响应率 / 网站访问转化率 / 品类消费构成 / 复购客户占比。"
+            )
+        examples = [str(item.get("text") or "").strip() for item in meta.questions[:3]]
+        examples = [item for item in examples if item]
+        if examples:
+            return "这个问题需要的字段不在当前数据集里。可以试：" + " / ".join(examples)
+        return "这个问题需要的字段不在当前数据集里，可以换个问法，或先确认数据集的字段与指标。"
 
     def write_insight(
         self,

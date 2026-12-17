@@ -21,11 +21,13 @@ export function DatasetRow({
   busy,
   onSelect,
   onUpdate,
+  onDelete,
 }: {
   dataset: Dataset;
   busy: boolean;
   onSelect: (dataset: Dataset) => void;
   onUpdate?: (dataset: Dataset) => void;
+  onDelete?: (dataset: Dataset) => void;
 }) {
   const capabilities = Object.entries(dataset.capabilities)
     .filter(([key, value]) => Boolean(value) && key !== "upload")
@@ -78,17 +80,30 @@ export function DatasetRow({
           className="h-4 w-4 shrink-0 text-faint opacity-0 transition-opacity group-hover:opacity-100"
         />
       </button>
-      {dataset.id.startsWith("up_") && onUpdate ? (
-        <div className="flex items-center border-l border-line px-2">
-          <Button
-            variant="ghost"
-            onClick={() => onUpdate(dataset)}
-            disabled={busy}
-            aria-label={`更新数据：${dataset.name}`}
-            className="min-h-9 px-2 text-[11.5px]"
-          >
-            更新数据
-          </Button>
+      {dataset.id.startsWith("up_") && (onUpdate || onDelete) ? (
+        <div className="flex items-center gap-0.5 border-l border-line px-1.5">
+          {onUpdate ? (
+            <Button
+              variant="ghost"
+              onClick={() => onUpdate(dataset)}
+              disabled={busy}
+              aria-label={`更新数据：${dataset.name}`}
+              className="min-h-9 px-2 text-[11.5px]"
+            >
+              更新数据
+            </Button>
+          ) : null}
+          {onDelete ? (
+            <Button
+              variant="ghost"
+              onClick={() => onDelete(dataset)}
+              disabled={busy}
+              aria-label={`删除数据集：${dataset.name}`}
+              className="min-h-9 px-2 text-[11.5px] text-danger hover:bg-danger-soft hover:text-danger"
+            >
+              删除
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>

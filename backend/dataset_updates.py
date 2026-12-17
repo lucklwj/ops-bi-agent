@@ -344,6 +344,11 @@ def _error_text(exc: Exception) -> str:
     return message[:500]
 
 
+def _brief_column_list(columns: list[str], limit: int = 6) -> str:
+    shown = "、".join(columns[:limit])
+    return f"{shown} 等 {len(columns)} 列" if len(columns) > limit else shown
+
+
 def _pl_family(dtype: pl.DataType) -> str:
     if dtype.is_integer():
         return "int"
@@ -387,8 +392,15 @@ def _merge_frame(
     missing = [column for column in existing_columns if column not in incoming_columns]
     extra = [column for column in incoming_columns if column not in existing_columns]
     if missing or extra:
+        diff = []
+        if missing:
+            diff.append(f"缺少列：{_brief_column_list(missing)}")
+        if extra:
+            diff.append(f"多出列：{_brief_column_list(extra)}")
         raise ProjectError(
-            "更新文件列与当前表不一致",
+            "更新文件的列与当前表不一致（"
+            + "；".join(diff)
+            + "）。「更新数据」只能替换列结构相同的表；若要关联多张表，请在上传区一次选择多张表创建多表项目",
             "UPDATE_SCHEMA_MISMATCH",
             409,
             {"missing_columns": missing, "extra_columns": extra},

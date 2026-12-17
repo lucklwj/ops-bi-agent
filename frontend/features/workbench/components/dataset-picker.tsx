@@ -21,6 +21,7 @@ export function DatasetPicker({
   onAsk,
   onUpload,
   onUpdate,
+  onDelete,
   pending,
   uploadsTotal = 0,
   uploadsHasMore = false,
@@ -36,6 +37,7 @@ export function DatasetPicker({
   onAsk: (dataset: Dataset, question: string) => void | Promise<void>;
   onUpload: (files: File[]) => void;
   onUpdate?: (dataset: Dataset) => void;
+  onDelete?: (dataset: Dataset) => void;
   pending?: ReactNode;
   uploadsTotal?: number;
   uploadsHasMore?: boolean;
@@ -148,7 +150,7 @@ export function DatasetPicker({
                 {busy ? "正在解析…" : "导入 CSV / Excel"}
               </span>
               <span className="mt-0.5 block text-[11.5px] text-muted">
-                拖入或点击上传 · UTF-8 / GBK · ≤50MB · 支持多文件关联项目
+                拖入或点击上传 · UTF-8 / GBK · ≤50MB · 一次选中多个文件可创建多表项目
               </span>
             </span>
             <FileUp aria-hidden className="hidden h-4 w-4 shrink-0 text-faint sm:block" />
@@ -171,6 +173,7 @@ export function DatasetPicker({
         busy={busy}
         onSelect={onSelect}
         onUpdate={onUpdate ?? (() => {})}
+        onDelete={onDelete}
         onLoadMore={onLoadMore ?? (() => {})}
       />
     </div>

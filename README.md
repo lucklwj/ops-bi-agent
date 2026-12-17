@@ -15,6 +15,7 @@
 - 导出为自包含 HTML（内嵌图表 PNG）；看板可多选生成综合报告，异步任务可轮询/取消/下载
 - 多文件上传项目：自动探测同名关联键，用户确认主表与 join 后生成只读 VIEW，再进入同一套分析链路
 - 同构数据原地更新：覆盖/追加/按主键 upsert，保留术语、自定义口径、示例、看板和关系；看板的“刷新并配置本周周报”内置报告生成，配置后点击“生成综合报告”，支持合并或按数据集分别导出
+- 删除上传数据集：在“管理上传数据”中删除上传数据集及其上传源文件、关联会话、看板卡片、术语、自定义口径与更新记录；运行中的分析/更新/巡检会拦截删除，内置数据集不可删，已导出的 HTML 报告保留
 - 完整结果导出：任意 turn 或看板卡片可下载安全受限的 CSV / XLSX，绕开 500 行图表展示上限
 - 运营分析原语：留存热力、事件漏斗、帕累托 CR80、标准同环比表；同一 `ChartSpec` 摘要驱动前端、简报、综合报告和 AI 诊断；原语洞察支持模型基于代码摘要输出业务解释与追问建议
 - Planner 值域感知：低基数维度可附带 Top 10 实际样本；严格出境模式默认不发真实枚举，原语 AI 洞察复用摘要候选接地
@@ -36,7 +37,7 @@
 | 前端 | **Next.js 16 App Router + React 19 + TypeScript strict + Tailwind CSS 4 + Lucide**，ECharts 按需懒加载 |
 | 后端 | Python 3.12 + FastAPI，SSE（手写），DuckDB 2.0.1（只读沙箱），SQLite |
 | 模型 | DeepSeek `deepseek-flash`（JSON 模式）；无 Key 自动切离线规则引擎 |
-| 测试 | pytest 215 · Vitest + RTL 79 · Playwright 12（系统 Chrome） |
+| 测试 | pytest 219 · Vitest + RTL 82 · Playwright 12（系统 Chrome） |
 
 ## 快速开始
 
@@ -76,6 +77,14 @@ $env:BACKEND_URL="http://127.0.0.1:8000"   # rewrites 在构建时固化
 npm run build
 npm run start          # 3000（standalone）
 ```
+
+## 部署
+
+生产环境按 [`docs/deployment-volcengine.md`](docs/deployment-volcengine.md) 部署到火山引擎 veFaaS（后端 + 前端两个函数）与 API 网关，数据文件走 TOS 预签名直传，登录用邀请码换 HttpOnly Cookie。关键点：
+
+- 后端入口 `./run.sh`（端口 8000），前端入口 `sh ./run.sh`（端口 3000），前端构建时设 `NEXT_DISABLE_REWRITES=1`，由网关按 `/api` 与 `/` 分流。
+- 生产环境变量见 [`.env.example`](.env.example)，模型 Key、`AUTH_SECRET`、`INVITE_CODES` 与 TOS 凭据只通过平台环境变量或 Secret 注入，不进仓库。
+- 本地开发不需要登录，上传文件落在 `data/uploads/`；生产使用 TOS 对象存储，SQLite 定期备份到 TOS。
 
 ## 文档
 
@@ -213,13 +222,13 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 
 ```powershell
 # 后端
-.venv\Scripts\python -m pytest tests -q      # 215 项
+.venv\Scripts\python -m pytest tests -q      # 219 项
 
 # 前端
 cd frontend
 npm run lint        # ESLint
 npm run typecheck   # tsc --noEmit
-npm test            # Vitest + RTL，79 项
+npm test            # Vitest + RTL，82 项
 npm run build       # Next 生产构建
 npm run verify      # lint + typecheck + test + build
 
@@ -282,11 +291,12 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - 交易数据没有品类字段，商品维度只能用 `description` / `stock_code`。
 - 上传数据集默认提供通用指标（行数、数值列求和/均值）；可在“业务术语与口径”中为上传数据（单表或多表 VIEW 暴露的字段）定义受限自定义口径，业务含义仍由 owner 确认。
 
-## Git
+## Git 分支
 
-- 主分支：`feature/mvp-v1`（含标签 `v1.0-mvp`，Vite 版本可回退）
-- 前端迁移分支：`feature/frontend-nextjs`
-- `.gitignore` 已覆盖 `.env`、`data/`、`screens/`、`node_modules/`、`.venv/`、`.next/`
+- `main`：主分支，当前开发在 `fix/correctness-audit` 上继续（已包含最新修复与删除数据集功能）
+- `feature/mvp-v1`：早期 Vite 版本（含标签 `v1.0-mvp`，可回退）
+- `feature/frontend-nextjs`：前端迁移到 Next.js 时的分支
+- `.gitignore` 已覆盖 `.env`、`data/`、`screens/`、`node_modules/`、`.venv/`、`frontend/.next/`
 
 ## 数据来源与许可
 

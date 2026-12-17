@@ -85,6 +85,7 @@ from .uploads import (
     UploadError,
     is_upload_id,
     load_upload,
+    remove_upload_dataset,
     save_upload_file,
 )
 from .validate import validate_result
@@ -636,6 +637,77 @@ def list_datasets(
         "uploads_limit": upload_limit,
         "uploads_has_more": upload_offset + upload_limit < uploads_total,
     }
+
+
+@ROUTER.delete(
+    "/datasets/{dataset_id}",
+    response_model=schemas.OkOut,
+    responses=schemas.ERROR_RESPONSES,
+)
+def delete_dataset(dataset_id: str, http_request: Request) -> dict[str, str]:
+    owner = _owner(http_request)
+    if not is_upload_id(dataset_id):
+        raise ApiError(403, "DATASET_NOT_DELETABLE", "内置数据集不支持删除")
+    record = STORE.get_upload(dataset_id, owner)
+    if record is None:
+        raise HTTPException(404, "上传数据集不存在或已被清理")
+    with dataset_lock(dataset_id):
+        if str(record.get("status") or "") in {"pending", "processing"}:
+            raise ApiError(
+                409, "DATASET_BUSY", "数据集正在处理中，暂不能删除", {"blocker": "upload"}
+            )
+        if STORE.has_running_turn_for_dataset(owner, dataset_id):
+            raise ApiError(
+                409,
+                "DATASET_BUSY",
+                "该数据集有正在执行的分析，请等待结束后再删除",
+                {"blocker": "turn"},
+            )
+        state = get_state()
+        with state.lock:
+            cached = [
+                session
+                for session in state.sessions.values()
+                if session.owner_id == owner and session.meta.id == dataset_id
+            ]
+        if any(session.active_turn for session in cached):
+            raise ApiError(
+                409,
+                "DATASET_BUSY",
+                "该数据集有正在执行的分析，请等待结束后再删除",
+                {"blocker": "turn"},
+            )
+        inspection = STORE.get_inspection(owner, dataset_id)
+        if inspection and inspection.get("status") in {"pending", "running"}:
+            raise ApiError(
+                409, "DATASET_BUSY", "数据集正在执行数据巡检，暂不能删除", {"blocker": "inspection"}
+            )
+        if STORE.execute(
+            "SELECT 1 FROM dataset_updates WHERE owner_id = ? AND dataset_id = ? "
+            "AND status IN ('pending','processing') LIMIT 1",
+            (owner, dataset_id),
+        ):
+            raise ApiError(
+                409, "DATASET_BUSY", "数据集正在更新，请等待更新结束后再删除", {"blocker": "update"}
+            )
+        with state.lock:
+            for session in cached:
+                state.sessions.pop(session.session_id, None)
+        for session in cached:
+            try:
+                session.duck.close()
+            except Exception:  # noqa: BLE001
+                LOG.warning("failed to close session handle for deleted dataset %s", dataset_id)
+        try:
+            remove_upload_dataset(owner, dataset_id)
+        except UploadError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except StorageError as exc:
+            raise ApiError(
+                503, "STORAGE_UNAVAILABLE", "对象存储清理失败，请稍后重试"
+            ) from exc
+    STORE.audit("", "delete_dataset", f"{dataset_id}:{record.get('filename') or ''}", owner)
+    return {"status": "deleted"}
 
 
 def _refresh_sessions_for_dataset(owner: str, dataset_id: str) -> None:

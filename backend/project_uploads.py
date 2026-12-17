@@ -70,6 +70,19 @@ def _table_name(filename: str, used: set[str]) -> str:
     return candidate
 
 
+def _joined_label(label: str, table: str, used_labels: set[str]) -> str:
+    """Display label for a joined column: keep it bare, name the table only on collisions."""
+    display = label
+    if display in used_labels:
+        display = f"{label}（{table}）"
+        index = 2
+        while display in used_labels:
+            display = f"{label}（{table}_{index}）"
+            index += 1
+    used_labels.add(display)
+    return display
+
+
 def _project_folder(project_id: str) -> Path:
     return UPLOAD_ROOT / project_id
 
@@ -596,9 +609,11 @@ def build_project_snapshot(
         select_parts = [f'p."{name}" AS "{name}"' for name, _ in base[primary_table]]
         used = {name for name, _ in base[primary_table]}
         label_map: dict[str, str] = {}
+        used_labels: set[str] = set()
         primary_labels = labels_by_table.get(primary_table, {})
         for name, _ in base[primary_table]:
             label_map[name] = primary_labels.get(name, name)
+            used_labels.add(label_map[name])
         for index, relation in enumerate(relations):
             table = str(relation["right_table"])
             alias = f"j{index + 1}"
@@ -611,7 +626,7 @@ def build_project_snapshot(
                     suffix += 1
                 used.add(candidate)
                 select_parts.append(f'{alias}."{name}" AS "{candidate}"')
-                label_map[candidate] = f"{table} · {labels.get(name, name)}"
+                label_map[candidate] = _joined_label(labels.get(name, name), table, used_labels)
         join_sql = []
         for index, relation in enumerate(relations):
             alias = f"j{index + 1}"
@@ -821,10 +836,12 @@ def confirm_project_relations(
             select_parts = [f'p."{name}" AS "{name}"' for name, _ in base[primary_table]]
             used = {name for name, _ in base[primary_table]}
             label_map: dict[str, str] = {}
+            used_labels: set[str] = set()
             primary_file = by_table[primary_table]
             primary_labels = _file_labels(project_id, primary_file)
             for name, _ in base[primary_table]:
                 label_map[name] = primary_labels.get(name, name)
+                used_labels.add(label_map[name])
             for index, relation in enumerate(normalized):
                 table = relation["right_table"]
                 alias = f"j{index + 1}"
@@ -837,7 +854,7 @@ def confirm_project_relations(
                         suffix += 1
                     used.add(candidate)
                     select_parts.append(f'{alias}."{name}" AS "{candidate}"')
-                    label_map[candidate] = f"{table} · {labels.get(name, name)}"
+                    label_map[candidate] = _joined_label(labels.get(name, name), table, used_labels)
             join_sql = []
             for index, relation in enumerate(normalized):
                 alias = f"j{index + 1}"

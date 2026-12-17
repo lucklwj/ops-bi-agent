@@ -8,6 +8,11 @@ if (process.env.REQUIRE_BACKEND_URL === "1" && !process.env.BACKEND_URL) {
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  experimental: {
+    // Next.js 16 的 /api rewrite 默认只透传前 10MB 请求体，大文件会被截断，
+    // 后端随后解析失败并返回 500。上限覆盖后端 50MB 单文件限制并留足余量。
+    proxyClientMaxBodySize: 128 * 1024 * 1024,
+  },
   // Same-origin proxy keeps the browser on one origin and avoids CORS.
   async rewrites() {
     if (disableRewrites) return [];

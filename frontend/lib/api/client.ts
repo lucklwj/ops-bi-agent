@@ -185,6 +185,13 @@ export function getDatasets(options?: {
   return request<DatasetListPayload>(`/datasets${query ? `?${query}` : ""}`);
 }
 
+/** Hard-delete an uploaded dataset (single-table upload or confirmed project). */
+export function deleteDataset(datasetId: string): Promise<{ status: string }> {
+  return request<{ status: string }>(`/datasets/${encodeURIComponent(datasetId)}`, {
+    method: "DELETE",
+  });
+}
+
 export function listSessions(limit = 30): Promise<SessionListPayload> {
   return request<SessionListPayload>(`/sessions?limit=${limit}`);
 }
@@ -456,10 +463,11 @@ export async function uploadDatasetUpdate(
     );
     if (current.status === "ok") return current;
     if (current.status === "error") {
+      const raw = (current.error ?? "").trim();
       throw new AppError({
         code: "DATASET_UPDATE_FAILED",
-        message: current.error ?? "dataset update failed",
-        userMessage: current.error ?? "数据更新失败",
+        message: raw || "dataset update failed",
+        userMessage: raw.replace(/^\[[A-Z0-9_]+\]\s*/, "") || "数据更新失败",
         retryable: false,
       });
     }

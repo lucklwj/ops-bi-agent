@@ -26,7 +26,7 @@ from .config import SETTINGS
 from .duck import create_upload_database
 from .models import DatasetMeta, MetricRef
 from .prepare import _column_profile
-from .storage import get_storage, storage_enabled
+from .storage import StorageError, get_storage, storage_enabled
 
 UPLOAD_ROOT = SETTINGS.data_dir / "uploads"
 UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8}$")
@@ -343,7 +343,7 @@ def _generic_meta(
             expr=f'SUM("{name}")',
             format=column_format,
             default_chart="bar",
-            synonyms=[name, f"{label}合计"],
+            synonyms=list(dict.fromkeys(item for item in (name, f"{label}合计", label) if item)),
         )
         metrics[f"avg_{name}"] = MetricRef(
             id=f"avg_{name}",
@@ -353,16 +353,21 @@ def _generic_meta(
             expr=f'AVG("{name}")',
             format=column_format,
             default_chart="bar",
-            synonyms=[f"{label}均值", f"{label}平均"],
+            synonyms=list(dict.fromkeys(item for item in (f"{label}均值", f"{label}平均") if item)),
         )
 
     dimensions = [column for column in profile if 1 < column["distinct"] <= 200 and column["name"] != time_field]
     questions: list[dict[str, Any]] = []
+
+    def display_name(column: dict[str, Any]) -> str:
+        return column.get("label") or column["name"]
+
     if numeric and dimensions:
         dim, metric = dimensions[0], numeric[0]
+        dim_label, metric_label = display_name(dim), display_name(metric)
         questions.append(
             {
-                "text": f"各{dim.get('label') or dim['name']}的{metric['name']}对比",
+                "text": f"各{dim_label}的{metric_label}对比",
                 "spec": {
                     "intent": "breakdown",
                     "source": table,
@@ -375,7 +380,7 @@ def _generic_meta(
         )
         questions.append(
             {
-                "text": f"{metric['name']}最高的 10 个{dim['name']}",
+                "text": f"{metric_label}最高的 10 个{dim_label}",
                 "spec": {
                     "intent": "breakdown",
                     "source": table,
@@ -388,9 +393,10 @@ def _generic_meta(
             }
         )
     if numeric:
+        metric_label = display_name(numeric[0])
         questions.append(
             {
-                "text": f"{numeric[0]['name']}的整体合计与均值",
+                "text": f"{metric_label}的整体合计与均值",
                 "spec": {
                     "intent": "kpi",
                     "source": table,
@@ -591,6 +597,46 @@ def _archive_upload(
         get_storage().upload_file(archive, key, content_type="application/zip")
 
 
+def remove_upload_dataset(owner_id: str, dataset_id: str) -> dict[str, int]:
+    """Hard-delete an uploaded dataset: storage objects, local cache and DB rows.
+
+    Callers are responsible for closing cached DuckDB handles and for refusing
+    deletes while background jobs are still using the dataset.
+    """
+    from .store import STORE
+
+    record = STORE.get_upload(dataset_id, owner_id)
+    if record is None:
+        raise UploadError("上传数据集不存在或已被清理")
+    keys: set[str] = {f"uploads/{owner_id}/{dataset_id}.zip"}
+    for row in STORE.execute(
+        "SELECT object_key FROM upload_files WHERE upload_id = ? AND owner_id = ?",
+        (dataset_id, owner_id),
+    ):
+        if row["object_key"]:
+            keys.add(str(row["object_key"]))
+    for row in STORE.execute(
+        "SELECT object_key FROM dataset_update_files WHERE dataset_id = ? AND owner_id = ?",
+        (dataset_id, owner_id),
+    ):
+        if row["object_key"]:
+            keys.add(str(row["object_key"]))
+    if record.get("object_key"):
+        keys.add(str(record["object_key"]))
+    if storage_enabled(SETTINGS):
+        try:
+            storage = get_storage()
+            for key in sorted(keys):
+                storage.delete(key)
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError("对象存储清理失败") from exc
+    shutil.rmtree(UPLOAD_ROOT / dataset_id, ignore_errors=True)
+    counts = STORE.delete_upload_dataset(dataset_id, owner_id)
+    if not counts:
+        raise UploadError("上传数据集不存在或已被清理")
+    return counts
+
+
 def _restore_upload(upload_id: str, owner_id: str) -> Path | None:
     if not storage_enabled(SETTINGS):
         return None
@@ -676,6 +722,62 @@ def local_upload_has_meta(upload_id: str, owner_id: str = "local") -> bool:
     return str(payload.get("owner_id") or "local") == owner_id
 
 
+def _legacy_split_label(label: str, tables: set[str]) -> tuple[str, str]:
+    if " · " in label:
+        prefix, rest = label.split(" · ", 1)
+        if prefix in tables and rest:
+            return rest, prefix
+    return label, ""
+
+
+def _unique_display(base: str, table: str, used: set[str]) -> str:
+    candidate = base
+    if candidate in used:
+        candidate = f"{base}（{table}）"
+        index = 2
+        while candidate in used:
+            candidate = f"{base}（{table}_{index}）"
+            index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _normalize_legacy_project_labels(
+    meta: DatasetMeta, metrics: dict[str, MetricRef], tables: set[str]
+) -> None:
+    """Old project meta stored labels as「表名 · 列名」; strip that prefix when loading."""
+    used_columns: set[str] = set()
+    for column in meta.columns:
+        label = str(column.get("label") or "")
+        bare, table = _legacy_split_label(label, tables)
+        if table:
+            label = _unique_display(bare, table, used_columns)
+            column["label"] = label
+        elif label:
+            used_columns.add(label)
+        synonyms: list[str] = []
+        for item in column.get("synonyms") or []:
+            stripped, _ = _legacy_split_label(str(item), tables)
+            if stripped and stripped not in synonyms:
+                synonyms.append(stripped)
+        column["synonyms"] = synonyms
+
+    used_metrics: set[str] = set()
+    for metric in metrics.values():
+        bare, table = _legacy_split_label(metric.name, tables)
+        if not table:
+            used_metrics.add(metric.name)
+            continue
+        metric.name = _unique_display(bare, table, used_metrics)
+        synonyms: list[str] = []
+        for item in [metric.name, bare, *metric.synonyms]:
+            stripped, _ = _legacy_split_label(str(item), tables)
+            if stripped and stripped not in synonyms:
+                synonyms.append(stripped)
+        metric.synonyms = synonyms
+    meta.metrics = [metric.model_dump(mode="json") for metric in metrics.values()]
+
+
 def load_upload(upload_id: str, owner_id: str = "local") -> dict[str, Any] | None:
     if not is_upload_id(upload_id):
         return None
@@ -694,4 +796,16 @@ def load_upload(upload_id: str, owner_id: str = "local") -> dict[str, Any] | Non
         return None
     meta = DatasetMeta(**payload["meta"])
     metrics = {entry["id"]: MetricRef(**entry) for entry in payload.get("metrics", [])}
+    project = payload.get("project")
+    if isinstance(project, dict):
+        tables = {
+            str(value)
+            for value in [
+                project.get("primary_table"),
+                *[relation.get("right_table") for relation in project.get("relations") or []],
+            ]
+            if value
+        }
+        if tables:
+            _normalize_legacy_project_labels(meta, metrics, tables)
     return {"upload_id": upload_id, "meta": meta, "metrics": metrics, "duck_path": folder / "session.duckdb"}

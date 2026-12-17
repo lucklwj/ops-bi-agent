@@ -23,6 +23,7 @@ import { SemanticsDialog } from "@/features/workbench/components/semantics-dialo
 import { SqlDrawer } from "@/features/workbench/components/sql-drawer";
 import {
   createSession,
+  deleteDataset,
   deleteUploadProject,
   getDatasets,
   getSession,
@@ -104,6 +105,8 @@ export default function WorkbenchPage() {
   const [pendingProjects, setPendingProjects] = useState<UploadProjectSummary[]>([]);
   const [pendingBusyId, setPendingBusyId] = useState<string | null>(null);
   const [discardTarget, setDiscardTarget] = useState<UploadProjectSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Dataset | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -344,6 +347,23 @@ export default function WorkbenchPage() {
     }
   }
 
+  async function confirmDeleteDataset() {
+    if (!deleteTarget || deleteBusy) return;
+    const target = deleteTarget;
+    setDeleteBusy(true);
+    try {
+      await deleteDataset(target.id);
+      setDeleteTarget(null);
+      setToast(`已删除数据集「${target.name}」`);
+      notifySessionsChanged();
+      void loadDatasets();
+    } catch (error) {
+      setToast(`删除失败：${normalizeError(error).userMessage}`);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
   async function ask(text: string, spec?: Record<string, unknown>) {
     if (!session || busy) return;
     const question = text.trim();
@@ -501,6 +521,7 @@ export default function WorkbenchPage() {
           onAsk={(dataset, question) => void startFromHome(dataset, question)}
           onUpload={(files) => void handleUploadFiles(files)}
           onUpdate={(dataset) => setUpdateDataset(dataset)}
+          onDelete={(dataset) => setDeleteTarget(dataset)}
           uploadsTotal={uploadsTotal}
           uploadsHasMore={uploadsHasMore}
           uploadsLoading={uploadsLoading}
@@ -526,6 +547,31 @@ export default function WorkbenchPage() {
           onClose={() => setUpdateDataset(null)}
           onUpdated={onDatasetUpdated}
         />
+        <Dialog
+          open={Boolean(deleteTarget)}
+          onClose={() => {
+            if (!deleteBusy) setDeleteTarget(null);
+          }}
+          title="删除数据集"
+          footer={
+            <>
+              <Button onClick={() => setDeleteTarget(null)} disabled={deleteBusy}>
+                取消
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => void confirmDeleteDataset()}
+                disabled={deleteBusy}
+              >
+                {deleteBusy ? "正在删除…" : "确认删除"}
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] leading-relaxed text-muted">
+            将删除数据集「{deleteTarget?.name}」及其上传源文件，同时删除基于它创建的历史会话、看板卡片、术语和自定义指标，删除后不可恢复；已生成的 HTML 报告会保留。
+          </p>
+        </Dialog>
         <Dialog
           open={Boolean(discardTarget)}
           onClose={() => setDiscardTarget(null)}
