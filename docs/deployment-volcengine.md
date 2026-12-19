@@ -1,6 +1,6 @@
 # 火山引擎 veFaaS 上线指南
 
-> 对应《AI Agent 产品上线部署手册 V1.1》默认路线：veFaaS + API Gateway + TOS + SQLite（/tmp）+ 预留实例 + 定期备份。
+> 生产部署路线：veFaaS + API Gateway + TOS + SQLite（/tmp）+ 预留实例 + 定期备份。
 
 ## 1. 上线前必须知道的三件事
 

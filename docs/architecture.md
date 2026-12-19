@@ -1,10 +1,10 @@
 # 运营对话式自助 BI 助手 · 架构方案（v0.5 · 实施版）
 
-> 推导依据：`BI_worker.md`（PRD）+ `agent-blueprint/BLUEPRINT.md` 五步 SOP + `docs/handbook-v2.1.md`（工程底线）。
+> 推导依据：产品需求（PRD）与实现过程中的架构决策记录。
 > 状态：**v1 已实现并跑通**（M1–M3）。本文与代码同源，描述的是实际交付物而不是设想。
 > 版本：v0.5 · 2026-12-11。相对 v0.2 的关键修订见文末「决策记录」。
 
-**v0.5 修订（手册合规整改，详见 `docs/audit-2026-12-11.md`）**
+**v0.5 修订（接口契约与可恢复性整改）**
 
 1. **API 契约**：所有路由声明响应模型（`backend/schemas.py`）；错误统一为 `{"error":{"code","message","details"}}`，含 422 与 SSE `error`；堆栈只进日志。
 2. **SSE 契约**：`stage* → chart → insight →（notice）→ done | error`，`done` 带 `turn_id` 与 `result_url`。

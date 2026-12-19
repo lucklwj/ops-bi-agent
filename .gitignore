@@ -40,3 +40,15 @@ deploy-*.zip
 
 # TypeScript build cache
 *.tsbuildinfo
+
+# Local reference handbooks and internal working docs (not published)
+AI Agent 产品上线部署手册(1).md
+AI产品Vibe Coding通用技术栈手册(1).md
+AI产品Vibe Coding通用前端技术栈手册(1).md
+docs/handbook-v2.1.md
+docs/adaptation-statement.md
+docs/frontend-adaptation.md
+docs/stage-*.md
+docs/audit-*.md
+docs/analysis-v2.md
+docs/smoke-real-*.json

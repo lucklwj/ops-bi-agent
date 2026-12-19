@@ -252,7 +252,7 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 
 ## 文档
 
-`docs/` 保存了各阶段的开发、审计与部署记录，常用入口：
+`docs/` 保存了设计、部署与接口文档，常用入口：
 
 | 文件 | 内容 |
 |---|---|
@@ -269,7 +269,6 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 | [`docs/ai-phase3-embedding-hybrid.md`](docs/ai-phase3-embedding-hybrid.md) | AI Phase 3：可选 Embedding、混合检索与自适应 Step-2 |
 | [`docs/hardening-2026-12-16.md`](docs/hardening-2026-12-16.md) | 分页、测试隔离、任务一致性、更新恢复与启动安全 |
 | [`docs/frontend-redesign-wren-chatgpt.md`](docs/frontend-redesign-wren-chatgpt.md) | Wren 式视觉系统、对话壳层、会话历史与首页提问 |
-| [`docs/audit-2026-12-11.md`](docs/audit-2026-12-11.md) / [`docs/audit-fix-2026-12-12.md`](docs/audit-fix-2026-12-12.md) | 工程审计与整改记录 |
 
 ## Git 分支
 
