@@ -145,7 +145,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 | **客户画像与活动响应**（Customer Personality Analysis） | 2,240 行 × 36 列 | 一行一个客户（快照） | 客群画像、活动响应、品类消费、流失风险 |
 | **电商交易流水**（Online Retail II, UCI #502） | 1,033,036 行 × 13 列 | 一行一条订单明细 | GMV 趋势、商品/国家结构、复购、RFM 分层、退货率 |
 
-数据不提交进仓库：`scripts/fetch_datasets.py` 负责获取，`scripts/prepare_datasets.py` 做规范化与派生列。
+内置数据集由 `scripts/fetch_datasets.py` 获取，`scripts/prepare_datasets.py` 完成规范化与派生列。
 
 **内置口径护栏（结构性保证）**
 
@@ -159,7 +159,7 @@ Next.js 16 (3000)  ──/api/* 同源代理──▶  FastAPI (8000)
 生产环境按 [`docs/deployment-volcengine.md`](docs/deployment-volcengine.md) 部署到火山引擎 veFaaS（后端 + 前端两个函数）与 API 网关，数据文件走 TOS 预签名直传，登录用邀请码换 HttpOnly Cookie。关键点：
 
 - 后端入口 `./run.sh`（端口 8000），前端入口 `sh ./run.sh`（端口 3000）；前端构建时设 `NEXT_DISABLE_REWRITES=1`，由网关按 `/api` 与 `/` 分流。
-- 生产环境变量见 [`.env.example`](.env.example)；模型 Key、`AUTH_SECRET`、`INVITE_CODES` 与 TOS 凭据只通过平台环境变量或 Secret 注入，不进仓库。
+- 生产环境变量见 [`.env.example`](.env.example)；模型 Key、`AUTH_SECRET`、`INVITE_CODES` 与 TOS 凭据通过平台环境变量或 Secret 注入。
 - 本地开发不需要登录，上传文件落在 `data/uploads/`；生产使用 TOS 对象存储，SQLite 定期备份到 TOS。
 
 ## API
@@ -275,9 +275,8 @@ node scripts/screenshots.mjs   # 1440/1280/768/390 截图 + 溢出检查
 - `main`：主分支；当前开发在 `fix/correctness-audit` 上进行（包含最新修复与删除数据集功能）
 - `feature/mvp-v1`：早期 Vite 版本（含标签 `v1.0-mvp`，可回退）
 - `feature/frontend-nextjs`：前端迁移到 Next.js 时的分支
-- `.gitignore` 已覆盖 `.env`、`data/`、`screens/`、`node_modules/`、`.venv/`、`frontend/.next/`
 
 ## 数据来源与许可
 
 - Online Retail II：Daqing Chen, 2012, UCI Machine Learning Repository #502，CC BY 4.0。
-- Customer Personality Analysis：Kaggle 数据集（imakash3011），按其页面条款使用，仓库不分发。
+- Customer Personality Analysis：Kaggle 数据集（imakash3011），按其页面条款使用。
